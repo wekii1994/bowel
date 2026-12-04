@@ -1139,26 +1139,48 @@ class _HeroCard extends StatelessWidget {
     final value = n.delay > 0 ? '${n.delay}' : n.word('default');
     return SizedBox(
       height: 44,
-      child: Row(children: [
-        Shim(
-          active: busy,
-          child: FlyTag(
-            id: 'ms-default',
-            text: n.delay > 0 ? '${n.delay}ms' : value,
-            style: msStyle,
-            build: (x) => Text.rich(TextSpan(style: x, children: [TextSpan(text: value), if (n.delay > 0) TextSpan(text: ' ms', style: l.text(13, color: l.mute, lh: 32))]), strutStyle: strutOf(x!), maxLines: 1, softWrap: false),
+      child: LayoutBuilder(
+        builder: (context, c) => Row(children: [
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Shim(
+                    active: busy,
+                    child: FlyTag(
+                      id: 'ms-default',
+                      text: n.delay > 0 ? '${n.delay}ms' : value,
+                      style: msStyle,
+                      build: (x) => Text.rich(TextSpan(style: x, children: [TextSpan(text: value), if (n.delay > 0) TextSpan(text: ' ms', style: l.text(13, color: l.mute, lh: 32))]), strutStyle: strutOf(x!), maxLines: 1, softWrap: false),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Unroll(child: LatencyBars(n.history)),
+                ]),
+              ),
+            ),
           ),
-        ),
-        const SizedBox(width: 10),
-        Unroll(child: LatencyBars(n.history)),
-        const Spacer(),
-        Unroll(
-          step: 2,
-          child: Btn(tr('自动', 'Auto'), kind: r0.auto ? BtnKind.quiet : BtnKind.outline, leading: r0.auto ? Ic('check', size: 15, color: l.ink) : null, onTap: () => s.toggleAuto('default')),
-        ),
-        const SizedBox(width: 10),
-        Unroll(step: 4, child: Btn(tr('换节点', 'Change node'), kind: BtnKind.accent, onTap: () => s.open('hero'))),
-      ]),
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: c.maxWidth * .62),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Unroll(
+                  step: 2,
+                  child: Btn(tr('自动', 'Auto'), kind: r0.auto ? BtnKind.quiet : BtnKind.outline, leading: r0.auto ? Ic('check', size: 15, color: l.ink) : null, onTap: () => s.toggleAuto('default')),
+                ),
+                const SizedBox(width: 10),
+                Unroll(step: 4, child: Btn(tr('换节点', 'Change node'), kind: BtnKind.accent, onTap: () => s.open('hero'))),
+              ]),
+            ),
+          ),
+        ]),
+      ),
     );
   }
 }
