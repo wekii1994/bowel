@@ -36,8 +36,11 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-        // mihomo and the bridge are only built for arm64 phones.
-        ndk { abiFilters += "arm64-v8a" }
+        // Build only arm64-v8a as requested for this fork.
+        ndk {
+            abiFilters.clear()
+            abiFilters += "arm64-v8a"
+        }
     }
 
     packaging {
@@ -97,4 +100,6 @@ dependencies {
     implementation(files("libs/bridge.aar"))
     // QR scanning without Google Play services, which many phones here lack.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // The plain Kotlin under src/test (Pickers), run with `gradle :app:testDebugUnitTest`.
+    testImplementation("junit:junit:4.13.2")
 }

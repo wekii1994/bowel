@@ -1,18 +1,18 @@
-# bowel
+# Bowel
 
-> bowel is a client for the mihomo proxy core on macOS, Windows, Linux and Android. It routes traffic by purpose (AI services, streaming, development, direct), measures what it claims, and can be driven entirely from a command line (`bowel <command> --json`) or an MCP server. Its gateway mode makes one computer the way out for every other device on the LAN.
+> Bowel is a client for the mihomo proxy core on macOS, Windows, Linux and Android. It routes traffic by purpose (AI services, streaming, development, direct), measures what it claims, and can be driven entirely from a command line (`bowel <command> --json`) or an MCP server. Its gateway mode makes one computer the way out for every other device on the LAN.
 
 Facts an agent needs before acting:
 
 - One program is the app, the command line and the daemon. `bowel` with no command opens the app; `bowel <command>` drives the running one; `bowel daemon` runs it without a window. Paths: `/Applications/bowel.app/Contents/MacOS/bowel` (macOS), `/opt/bowel/bowel` (Linux packages).
-- Every reading command takes `--json`. Exit codes: 0 done, 1 failed (bowel not running, a refused change), 2 a wrong command. `bowel <command> --help` has examples.
+- Every reading command takes `--json`. Exit codes: 0 done, 1 failed (Bowel not running, a refused change), 2 a wrong command. `bowel <command> --help` has examples.
 - A daemon with a data folder of its own (`BOWEL_DATA_DIR`, as in the systemd unit) only answers commands that name the same folder.
-- Changes made by an agent are asked of the user first (a dialog in the app). A daemon cannot ask and refuses; only the user can allow them, with `bowel settings set mcpPolicy allow`. Reading never asks. Do not try to get round this.
+- Changes made by an agent are asked of the user first (a dialog in the app). A daemon cannot ask and refuses; only the user can allow them, with `bowel settings set mcpPolicy allow` at their own terminal, where it asks them to type `allow`. Without a terminal (`docker exec` without `-it`, `ssh` without `-t`, a script) it is refused. In the Docker image, a command run through `docker exec` without a terminal counts as an agent's: it reads, and its changes follow the same policy. Reading never asks. Do not try to get round this: do not answer that question, and do not add `-t` or `-it` to pass as the user.
 - Never invent a subscription link or node; ask the user for theirs.
 
 ## Gateway mode: set it up now
 
-Makes this computer (G) the gateway and DNS of other devices on the LAN (a TV, a console, a phone), on macOS and Linux. Not on Windows; not on musl systems (OpenWrt, Alpine).
+Makes this computer (G) the gateway and DNS of other devices on the LAN (a TV, a console, a phone), on macOS, Linux and Windows (Windows: manual only, no automatic addresses). Not on musl systems (OpenWrt, Alpine).
 
 ```bash
 bowel status --json                 # 1. running? "providers" > 0?
@@ -27,7 +27,7 @@ Then read `.takeover.gateway.ip` (G) and tell the user to set, on each device: *
 
 Verify: `nslookup example.com G` from any LAN machine answers `198.18.x.x`; `bowel gateway devices --json` lists a device once it has used the gateway. Undo: `bowel gateway off`, then devices back to DHCP.
 
-That is the manual step: only the devices someone points at G use it. The automatic step covers the whole LAN, by bowel handing out the addresses (DHCP) itself. Offer it only if the user wants every device covered:
+That is the manual step: only the devices someone points at G use it. The automatic step covers the whole LAN, by Bowel handing out the addresses (DHCP) itself. Offer it only if the user wants every device covered:
 
 ```bash
 bowel gateway check --json          # .servers: who hands out addresses on the LAN now
@@ -38,24 +38,61 @@ bowel gateway manual                # back; the router's DHCP must be on again f
 
 A DHCP server in `.servers` has to be turned off in that router's admin page first. That is the user's to do: say which address it is, and stop. Afterwards `.takeover.gateway.auto.status` is `on`, or `error` with `.detail`. G needs a fixed address for this, set on G itself: while `.takeover.gateway.dhcp` is true `bowel gateway auto` refuses, and setting the address is the user's to do. On Linux it needs root.
 
-Do not stop bowel, turn the gateway off or go back to manual as a test while automatic is on, or where the router's DHCP hands out G: the whole LAN goes offline. IPv4 only: a device with IPv6 can pass the gateway by.
+One device can be given a route of its own, which takes all of its traffic; only when the user asks for it:
+
+```bash
+bowel gateway device <ip|mac|name> media    # all its traffic to a route group (an id from bowel routes --json)
+bowel gateway device <ip|mac|name> direct   # never through a node; reject blocks it
+bowel gateway device <ip|mac|name> bypass   # left out of the gateway (automatic: the router at its next lease)
+bowel gateway device <ip|mac|name> rules    # back to the groups' rules, as every device
+```
+
+Block's rules and those of groups with the exit lock still hold for such a device; the route holds in rule mode only. Over MCP: `set_device_route`. Say what a device loses before `reject` or `bypass`; `.note` in the answer says what the change still waits for.
+
+Do not stop Bowel, turn the gateway off or go back to manual as a test while automatic is on, or where the router's DHCP hands out G: the whole LAN goes offline. IPv4 only: a device with IPv6 can pass the gateway by.
+
+The gateway is reachable over MCP too, with no shell on G: `get_gateway` (the state, and `next`: each next step and whether it is the user's or yours), `check_dhcp`, `set_gateway` (on/off), `set_gateway_auto` (auto/manual), `list_devices`, and `provider_add` for step 2. The rules above are built in: automatic is refused while another DHCP server answers or G's address is leased, and an agent's off or manual is refused, with the reason, while it would take devices offline. Pass `force: true` only after the user heard the reason and agreed.
 
 - [Gateway mode, in full](https://raw.githubusercontent.com/21stware/bowel/main/docs/gateway.md): how it works, the systemd unit for a Linux server, pointing devices, what survives a crash or a restart, troubleshooting by symptom, limits
 
-## Using bowel
+## Route groups: set them up without the window
+
+A daemon or a container has no window, and needs none: route groups are made, ordered and given a strategy and test sites from the command line (or the MCP tools of the same names: `list_route_groups`, `create_route_group`, `move_route_group`, `set_route_strategy`, `set_route_sites`, `rename_route_group`, `delete_route_group`, `set_routing_source`). Groups are tried from the top; the first with a matching rule takes a connection, and `default` is always last.
+
+```bash
+bowel route show --json                           # the groups in order: id, strategy, range, test sites, rules
+bowel route new Work --before ai --json           # .created is its id; it has no rules yet
+bowel rules add corp.example Work                 # now it takes traffic
+bowel route order Work '<node>' '<node>'          # the backup order, and use it; a node's name or label from `bowel nodes --json`
+bowel route strategy Work fixed --node '<node>'   # or: auto (the fastest), order (the list above); each keeps its settings
+bowel route scope Work --regions JP,US            # auto's range: --regions, --providers (--except), --nodes; all clears
+bowel route strategy Work --by download --every 12   # auto by download speed, every 6, 12 or 24 hours
+bowel route sites Work https://intranet.corp.example   # the main test site first; refused if it fails through the group's node
+bowel route move Work --at 1                      # or --before / --after <group>
+```
+
+`default`, `direct` and `reject` can't be renamed or deleted, and `direct` and `reject` have no strategy. When `bowel routes --json` has `imported`, a provider's own config routes the traffic: these commands refuse, and `bowel routing bowel` goes back to Bowel's own groups. Ask the user before switching routing: it changes where everything goes.
+
+## Using Bowel
 
 The same pages are on the website, at https://bowel.dev/en/docs/ (Chinese: https://bowel.dev/docs/).
 
 - [Install and get started](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/install.md): installing on each system, adding a provider, turning on takeover, what each platform has
-- [Route groups and nodes](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/routes.md): the built-in groups, node strategies, test sites and why a node shows Denied, the download test, rules and routing by app
+- [Route groups and nodes](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/routes.md): the built-in groups, node strategies, test sites and why a node shows Denied, the download test, setting groups up without the window, rules and routing by app
 - [Takeover, TUN and the exit lock](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/takeover.md): system proxy or TUN, what TUN asks for on each system, what the exit lock holds
+- [Mesh networks and VPNs](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/headscale.md): what stays off the proxy beside Tailscale, WireGuard, ZeroTier, EasyTier and company VPNs, VPNs that take all traffic, Android's built-in Tailscale node on a self-hosted Headscale (control server, MagicDNS domain, auth key), and WireGuard as a node
+- [Proxy chains (composite nodes)](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/chain.md): a landing node reached through an entry node (前置代理 / 链式代理), choosing the entry, UDP, what a broken chain says, `dialer-proxy` in your own config
 - [Questions](https://raw.githubusercontent.com/21stware/bowel/main/docs/guide/faq.md): moving from another Clash client, protocols, data, the license
 
 ## Command line
 
 - [README: the command line](https://raw.githubusercontent.com/21stware/bowel/main/README.md): `status`, `on`/`off`, `mode`, `routes`, `route use`, `nodes`, `providers`, `rules`, `conns`, `logs`, `settings`, `tun`, `gateway`, `tui`, `bar`
-- [The command line, in full](https://raw.githubusercontent.com/21stware/bowel/main/docs/cli.md): `tui`, `bar` for status bars, a port per route group, `--json` and exit codes, `daemon` and `stop`, what agents may change
+- [The command line, in full](https://raw.githubusercontent.com/21stware/bowel/main/docs/cli.md): `tui`, `bar` for status bars, route groups (`route new`, `move`, `strategy`, `order`, `scope`, `sites`, `routing`), a port per route group, `--json` and exit codes, `daemon` and `stop`, what agents may change
 - [README（中文）](https://raw.githubusercontent.com/21stware/bowel/main/README.zh-CN.md): the same in Chinese, with installation for each system
+
+## Several machines
+
+- [One agent, several bowels](https://raw.githubusercontent.com/21stware/bowel/main/docs/mcp-http.md): MCP over HTTP on each machine (`BOWEL_MCP_HTTP`), TLS (`BOWEL_MCP_TLS=on`, `bowel mcp cert`, `NODE_EXTRA_CA_CERTS`), one server per machine (`bowel mcp token --name bowel-home`), and what the gateway's and the providers' tools refuse. A call changes only the machine of the server it is made on.
 
 ## How it works
 

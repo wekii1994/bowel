@@ -33,6 +33,15 @@ type Settings struct {
 	// Skin is the interface's look as a whole: its paper and ink, faces,
 	// corners and texture (Skins). "" is the first, paper.
 	Skin string `json:"skin"`
+	// SkinStill holds what moves in a skin still: falling snow, lights
+	// that twinkle, a cursor that blinks. Moving, a skin paints the window
+	// again many times a second while it is in use, which some machines
+	// feel; still, it costs what a skin without motion does.
+	SkinStill bool `json:"skinStill"`
+	// HeroRoute is the route group the home's first card shows, to watch
+	// its exit and change its node: "" is the default route (其他流量).
+	// One that is gone shows the default route (Hero).
+	HeroRoute string `json:"heroRoute,omitempty"`
 
 	// Takeover: which entries the user wants. Whether they are actually in
 	// effect is the status model's business, not stored here.
@@ -44,8 +53,9 @@ type Settings struct {
 	// the entries, it waits while takeover is paused or TUN is off.
 	Gateway bool `json:"gateway"`
 	// TunKeepDNS leaves the system's DNS servers alone under TUN. Unless
-	// set, macOS's are pointed into TUN while it is on (sysdns): settings
-	// saved before this existed take them over too.
+	// set, macOS's are pointed into TUN while it is on (sysdns), and on
+	// Windows TUN's core stops queries to the others with the firewall
+	// (strict-route): settings saved before this existed take them over too.
 	TunKeepDNS bool `json:"tunKeepSystemDns"`
 	// GatewayAuto: with the gateway on, bowel hands out the LAN's addresses
 	// itself (DHCP), so that every device uses it without being set up.
@@ -56,6 +66,9 @@ type Settings struct {
 	// nowhere else, so a laptop taken to another network offers itself to
 	// nobody there.
 	GatewayAutoLAN string `json:"gatewayAutoLan,omitempty"`
+	// GatewayDevices are the devices of the gateway's LAN that have a route
+	// of their own (devices.go).
+	GatewayDevices []GatewayDevice `json:"gatewayDevices,omitempty"`
 
 	Mode      string   `json:"mode"` // rule, global, direct
 	MixedPort int      `json:"mixedPort"`
@@ -93,6 +106,11 @@ type Settings struct {
 	// over download, which takes the menu bar less room (#188). Off, they
 	// stand on one.
 	TraySpeedTwoLines bool `json:"traySpeedTwoLines,omitempty"`
+	// ToggleShortcut is the system-wide key that shows the main window, or
+	// hides it when it is in front (#338), as an accelerator such as
+	// "Ctrl+Alt+B" or "Super+Shift+Space". "" for none, the default: the
+	// user records one in 设置.
+	ToggleShortcut string `json:"toggleShortcut,omitempty"`
 
 	// MCPPolicy is what happens when an agent asks, over MCP, to change
 	// something: "ask" the user each time, "allow" it, or "deny" it.
@@ -117,8 +135,69 @@ type Tailnet struct {
 	// AuthKey logs in without a browser. Once logged in it is not read
 	// again: the state the core keeps is.
 	AuthKey string `json:"authKey,omitempty"`
+	// ControlURL is the control server, an http or https link: "" is
+	// Tailscale's own, another a self-hosted one such as Headscale. A node
+	// belongs to one, so changing it logs out (the app gives StateID anew).
+	ControlURL string `json:"controlUrl,omitempty"`
+	// Domain is where the tailnet's MagicDNS names live besides ts.net:
+	// Headscale's base_domain, which the app can't ask the node for. Its
+	// names go to the node in every mode, as ts.net's do.
+	Domain string `json:"domain,omitempty"`
 	// StateID names the folder of the node's state; a new one logs out.
 	StateID string `json:"stateId,omitempty"`
+	// AutoLogin starts the node when the VPN comes up, so the tailnet is
+	// there without pressing 登录. Unset means on.
+	AutoLogin *bool `json:"autoLogin,omitempty"`
+}
+
+// AutoLogins is AutoLogin, on unless it was turned off.
+func (t Tailnet) AutoLogins() bool { return t.AutoLogin == nil || *t.AutoLogin }
+
+// Control is ControlURL as the core takes it: the node puts its paths
+// after it ("/key?v="), so a slash at the end would make them "//key".
+func (t Tailnet) Control() string { return strings.TrimRight(t.ControlURL, "/") }
+
+func (t Tailnet) validate() error {
+	host := ""
+	if t.ControlURL != "" {
+		u, err := url.Parse(t.ControlURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return errors.New(i18n.T("控制服务器要是 http 或 https 链接", "The control server must be an http or https link"))
+		}
+		host = strings.ToLower(u.Hostname())
+	}
+	switch k := t.AuthKey; {
+	case k == "":
+	case t.ControlURL == "" && !strings.HasPrefix(k, "tskey-"):
+		// Tailscale's own keys all start so. Headscale's are hex, or
+		// hskey-auth- in its newer versions.
+		return errors.New(i18n.T("auth key 以 tskey- 开头", "An auth key starts with tskey-"))
+	case strings.IndexFunc(k, unicode.IsSpace) >= 0:
+		return errors.New(i18n.T("auth key 里不能有空格", "An auth key has no spaces"))
+	}
+	if d := strings.ToLower(t.Domain); d != "" {
+		label := func(r rune) bool { return r != '.' && r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }
+		if strings.Trim(d, ".") != d || strings.Contains(d, "..") || strings.ContainsFunc(d, label) {
+			return errors.New(i18n.T("MagicDNS 域名的写法不对，例如 tail.example.com", "Malformed MagicDNS domain: write it as tail.example.com"))
+		}
+		// Its names go to the node, and the login page would too: the
+		// node can't reach anything before it is logged in. Headscale
+		// refuses such a base_domain itself.
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return errors.New(i18n.T("MagicDNS 域名不能是控制服务器的域名或它的上级", "The MagicDNS domain can't be the control server's, or one above it"))
+		}
+	}
+	return nil
+}
+
+// Hero is the route group the home's first card shows: HeroRoute when it
+// is one of ids, the routes there are now, and otherwise, none chosen or
+// the group deleted since, the default route.
+func (s Settings) Hero(ids []string) string {
+	if s.HeroRoute != "" && slices.Contains(ids, s.HeroRoute) {
+		return s.HeroRoute
+	}
+	return routes.Default
 }
 
 // Appearances are the choices of Appearance.
@@ -126,7 +205,7 @@ var Appearances = []string{"system", "light", "dark"}
 
 // Skins are the choices of Skin; the interface (skins.go) draws each.
 var Skins = []string{"paper", "broadsheet", "phosphor", "neon", "blueprint", "sakura",
-	"shanshui", "celadon", "dunhuang", "dusk", "aurora", "obsidian", "riso", "mrrobot", "machine", "samaritan"}
+	"shanshui", "celadon", "dunhuang", "dusk", "aurora", "obsidian", "riso", "mrrobot", "machine", "samaritan", "christmas"}
 
 // BorderStyles are the choices of Borders.
 var BorderStyles = []string{"straight", "twisted"}
@@ -140,6 +219,17 @@ func (s Settings) Policy() string {
 		return "ask"
 	}
 	return s.MCPPolicy
+}
+
+// policyRank orders the policies by what they let agents do.
+var policyRank = map[string]int{"deny": 0, "ask": 1, "": 1, "allow": 2}
+
+// PolicyLooser says whether going from the policy from to to lets agents
+// do more. A value that is not a policy is not: Validate refuses it.
+func PolicyLooser(from, to string) bool {
+	f, ok1 := policyRank[from]
+	t, ok2 := policyRank[to]
+	return ok1 && ok2 && t > f
 }
 
 // LogLevels are the core's log levels.
@@ -158,7 +248,7 @@ var Defaults = Settings{
 	MixedPort:   7899,
 	Bypass:      []string{"localhost", "127.0.0.1", "*.local", "169.254/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "timestamp.apple.com"},
 	LogLevel:    "info",
-	TestURL:     "https://www.gstatic.com/generate_204",
+	TestURL:     "http://cp.cloudflare.com/generate_204",
 	DownloadURL: "https://speed.cloudflare.com/__down?bytes=50000000",
 	Options:     core.DefaultOptions,
 }
@@ -240,13 +330,13 @@ func Decode(b []byte) (Settings, error) {
 // has no business in a configuration carried to another. They are the
 // takeover and the gateway, the ports and the LAN's access, the interface
 // and the TUN device's name, the developer networks, the dashboards'
-// controller, what agents may change, and the tailnet node, whose key is
-// this device's. The rest travels (see the test's
+// controller, what agents may change, the tailnet node, whose key is this
+// device's, and the global shortcut. The rest travels (see the test's
 // list of every key).
 func (s *Settings) takeMachine(from Settings) {
 	from = from.Clone()
 	s.SystemProxy, s.Tun, s.Paused, s.Gateway = from.SystemProxy, from.Tun, from.Paused, from.Gateway
-	s.GatewayAuto, s.GatewayAutoLAN = from.GatewayAuto, from.GatewayAutoLAN
+	s.GatewayAuto, s.GatewayAutoLAN, s.GatewayDevices = from.GatewayAuto, from.GatewayAutoLAN, from.GatewayDevices
 	s.MixedPort, s.AllowLan = from.MixedPort, from.AllowLan
 	s.MCPPolicy = from.MCPPolicy
 	s.HTTPPort, s.SocksPort, s.ExtraPorts = from.HTTPPort, from.SocksPort, from.ExtraPorts
@@ -255,6 +345,8 @@ func (s *Settings) takeMachine(from Settings) {
 	s.DevOff, s.DevOffScenarios, s.DevExtra = from.DevOff, from.DevOffScenarios, from.DevExtra
 	s.ExtController, s.ExtSecret = from.ExtController, from.ExtSecret
 	s.Tailnet = from.Tailnet
+	s.ToggleShortcut = from.ToggleShortcut // the keyboard's and the system's: ⌘ is Win elsewhere
+	s.SkinStill = from.SkinStill           // what this machine's GPU and the user's patience bear
 }
 
 // Portable is s as it is exported: the settings of the machine are the
@@ -306,6 +398,7 @@ func (s Settings) Clone() Settings {
 	s.Rules = slices.Clone(s.Rules)
 	s.Routing = s.Routing.Clone()
 	s.CommonRegions = slices.Clone(s.CommonRegions)
+	s.GatewayDevices = slices.Clone(s.GatewayDevices)
 	s.Options = s.Options.Clone()
 	if s.RouteTargets != nil {
 		m := make(map[string][]routes.Target, len(s.RouteTargets))
@@ -403,8 +496,11 @@ func (s Settings) Validate() error {
 	if strings.ContainsAny(s.Tailnet.Hostname, " \t./\\:") {
 		return errors.New(i18n.T("设备名只能用字母、数字和连字符", "The device name may only have letters, digits and hyphens"))
 	}
-	if k := s.Tailnet.AuthKey; k != "" && !strings.HasPrefix(k, "tskey-") {
-		return errors.New(i18n.T("auth key 以 tskey- 开头", "An auth key starts with tskey-"))
+	if err := s.Tailnet.validate(); err != nil {
+		return err
+	}
+	if err := validDevices(s.GatewayDevices); err != nil {
+		return err
 	}
 	for _, b := range s.Bypass {
 		if strings.ContainsAny(b, " \t,;") {

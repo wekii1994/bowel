@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/oboo/moho/internal/i18n"
 )
 
 // fixture is a realistic state for rendering the interface without a core.
@@ -170,6 +172,53 @@ func TestDirectExitStaysOnOneLine(t *testing.T) {
 	}
 }
 
+// What the exit's cell holds fits it at every height the window can have:
+// its buttons show whole, and the latency stays clear of the note over it,
+// with a name too long for one line and the exit's IP there too.
+func TestExitFitsItsCell(t *testing.T) {
+	defer i18n.Set("zh")
+	for _, id := range []string{"paper", "samaritan", "machine"} {
+		for _, lang := range []string{"zh", "en"} {
+			i18n.Set(lang)
+			for _, name := range []string{"香港 03 IPLC", "US CN2-NTT Raksmart", "Origin-Hysteria2-443 Los Angeles Premium"} {
+				for _, sz := range [][2]int{{960, 660}, {1060, 660}, {960, 700}, {960, 720}, {960, 740}, {1060, 760}, {1060, 800}, {1060, 840}} {
+					u, dark := skinned(fixtureUI(), id)
+					n := &u.snap.Nodes[0]
+					n.Display = name
+					n.Where.IP, n.Where.ASN, n.Where.Org = "203.0.113.7", 64500, "Example Networks"
+					tt := ui.NewTesterWith(u.view, sz[0], sz[1], ui.TesterOptions{Dark: dark, Preferences: ui.Preferences{ReduceMotion: true}})
+					tt.Advance(300 * time.Millisecond)
+					at := fmt.Sprintf("%s, %s, %dx%d, %q", id, lang, sz[0], sz[1], name)
+
+					_, rows := u.tracks("")
+					board := float32(sz[1]) - 50 // under the title bar
+					end := 50 + (board-2)*rows[0]/(rows[0]+rows[1]+rows[2])
+					label := i18n.T("自动选最快", "Auto-pick fastest")
+					btn, ok := tt.Find(label)
+					if !ok {
+						btn, ok = tt.Find(strings.ToUpper(label))
+					}
+					// Find gives what shows of the label, which its button
+					// pads by 7.
+					if !ok || btn.H < 12 || btn.Y+btn.H+7 > end+.5 {
+						t.Errorf("%s: the buttons' label is at %.0f–%.0f in a cell that ends at %.0f", at, btn.Y, btn.Y+btn.H, end)
+					}
+					note, ok := tt.Find(fmt.Sprintf(i18n.T("没命中规则的流量从这里出去，约占 %d%%。", "Traffic no rule matches leaves through here, about %d%%."), 31))
+					ms, ok2 := tt.Find("ms")
+					if !ok || !ok2 {
+						t.Fatalf("%s: no note or latency among %q", at, tt.Texts())
+					}
+					// The number beside "ms" is 38 high on the same baseline,
+					// its digits some 28 of that.
+					if top := ms.Y + ms.H*.8 - 28; note.Y+note.H > top+2 {
+						t.Errorf("%s: the note ends at %.0f, under the latency that starts at %.0f", at, note.Y+note.H, top)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Not taken over is the same board: nothing moves or goes away when the
 // last way in is turned off, and the cells still open.
 func TestBoardStaysWhenOff(t *testing.T) {
@@ -312,7 +361,7 @@ func TestNoticeShortens(t *testing.T) {
 	for _, w := range []int{960, 1060, 1280} {
 		for _, up := range []bool{false, true} {
 			bare := render(w, nil, up)
-			first := "降级"
+			first := "部分可用"
 			if up {
 				first = "新版本 9.9.9"
 			}
@@ -450,6 +499,119 @@ func TestMapPanZoom(t *testing.T) {
 	if *v != (mapView{}) {
 		t.Errorf("the view should reset once folded: %+v", *v)
 	}
+}
+
+// On the expanded map, a node name too long for its route card ends in …
+// inside the card, and the delay keeps one line at the card's right
+// (#288: the name ran past the card and pushed "194 ms" onto two lines
+// over its edge).
+func TestMapCardLongName(t *testing.T) {
+	const name = "新加坡 01 Hysteria2 IPv6 直连 · 家宽 · 0.5x 倍率 · 解锁 Netflix"
+	u := fixtureUI()
+	for i := range u.snap.Nodes {
+		if u.snap.Nodes[i].Display == "新加坡 01" {
+			u.snap.Nodes[i].Display = name
+		}
+	}
+	const w, h = 1060, 760
+	tt := ui.NewTester(u.view, w, h)
+	u.home.x = "map"
+	tt.Frame()
+	tt.Advance(2 * time.Second)
+	shot(t, tt, "x-map-long-name")
+	// The cards are 270 wide, 18 from the right, with 10 of padding.
+	right := float32(w - 18 - 10)
+	r, ok := tt.Find(name)
+	if !ok {
+		t.Fatalf("no card for the long name: %q", tt.Texts())
+	}
+	if r.X+r.W > right {
+		t.Errorf("the name ends at %v, past the card's padding at %v", r.X+r.W, right)
+	}
+	d, ok := tt.Find("143 ms")
+	if !ok {
+		t.Fatalf("no delay: %q", tt.Texts())
+	}
+	if d.X+d.W > right || d.Y < r.Y-10 || d.Y > r.Y+r.H+10 {
+		t.Errorf("the delay at %+v is not beside the name at %+v within the card", d, r)
+	}
+	if d.H > 24 {
+		t.Errorf("the delay takes %v DIPs of height: it broke onto two lines", d.H)
+	}
+}
+
+// The world goes round: the land repeats east and west, and so do you,
+// the routes and the places on it. A view panned a whole turn draws them
+// where they were; however far it is dragged, the pan stays within half a
+// turn; and zoomed out to the whole world in a wide window, each turn
+// that shows draws them, every one on a land dot as the first is.
+func TestMapGoesRound(t *testing.T) {
+	u := fixtureUI()
+	tt := ui.NewTester(u.view, 1060, 760)
+	u.home.x = "map"
+	tt.Frame()
+	tt.Advance(2 * time.Second)
+	v := &u.home.mapView
+	var x, y, lx, ly float32
+	var names []mapName
+	var turns []float32
+	youTrace = func(a, b, c, d float32) { x, y, lx, ly = a, b, c, d }
+	mapTrace = func(_ ui.Rect, n []mapName) { names = slices.Clone(n) }
+	turnsTrace = func(s []float32) { turns = slices.Clone(s) }
+	defer func() { youTrace, mapTrace, turnsTrace = nil, nil, nil }()
+	tt.Frame()
+	x0, y0, names0 := x, y, names
+
+	v.dlon += 360
+	v.moved = true
+	tt.Frame()
+	if abs32(x-x0) > .5 || abs32(y-y0) > .5 {
+		t.Errorf("a whole turn east: you at %.1f,%.1f, were at %.1f,%.1f", x, y, x0, y0)
+	}
+	if len(names) != len(names0) {
+		t.Errorf("a whole turn east: %d names, were %d", len(names), len(names0))
+	}
+
+	// Dragged far west, many turns' worth.
+	for i := 0; i < 40; i++ {
+		tt.Press(200, 300)
+		for j := 1; j <= 5; j++ {
+			tt.Move(200+float32(j)*80, 300)
+		}
+		tt.Release(600, 300)
+		tt.Advance(16 * time.Millisecond)
+		if v.dlon < -180 || v.dlon > 180 {
+			t.Fatalf("drag %d: the pan is %.1f°, past half a turn", i, v.dlon)
+		}
+	}
+	if len(turns) == 0 {
+		t.Fatal("no turn drawn")
+	}
+
+	// The whole world, in a window wide enough to show more than a turn of
+	// it: the map zooms out until its width is the world's.
+	tt.SetSize(2600, 700)
+	tt.Advance(time.Second)
+	for i := 0; i < 30; i++ {
+		tt.Wheel(1200, 300, 0, 400)
+		tt.Advance(16 * time.Millisecond)
+	}
+	// The routes dragged to the right edge: the turn west of them shows
+	// at the left.
+	tt.Press(900, 300)
+	for j := 1; j <= 10; j++ {
+		tt.Move(900+float32(j)*100, 300)
+	}
+	tt.Release(1900, 300)
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	if len(turns) < 2 {
+		t.Errorf("zoomed out to the whole world, %d turn drawn: %v", len(turns), turns)
+	}
+	if x != lx || y != ly {
+		t.Errorf("zoomed out: you at %.1f,%.1f but the land's dots go from %.1f,%.1f", x, y, lx, ly)
+	}
+	shot(t, tt, "x-map-round")
 }
 
 // As the map zooms, you go with it smoothly: one of the land's dots stays

@@ -17,6 +17,7 @@ import (
 
 	"github.com/oboo/moho/internal/core"
 	"github.com/oboo/moho/internal/i18n"
+	"github.com/oboo/moho/internal/provider"
 	"github.com/oboo/moho/internal/qr"
 	"github.com/oboo/moho/internal/routes"
 	"github.com/oboo/moho/internal/settings"
@@ -55,11 +56,13 @@ type settingsData struct {
 	GeoUpdate bool `json:"canUpdateGeo"`
 	// Tailnet: the core's own Tailscale can be turned on here.
 	CanTailnet bool `json:"canTailnet"`
+	// CanLan: the proxy can be shared with the LAN here.
+	CanLan bool `json:"canLan"`
 }
 
 func (x *bridge) settingsData() settingsData {
 	s := x.set.Get()
-	return settingsData{Settings: s, IPv6: s.Options.IPv6 != core.IPv6Off, GeoUpdate: canUpdateGeo, CanTailnet: canTailnet}
+	return settingsData{Settings: s, IPv6: s.Options.IPv6 != core.IPv6Off, GeoUpdate: canUpdateGeo, CanTailnet: canTailnet, CanLan: canLan}
 }
 
 // setLanguage changes the language of what the bridge writes. It touches
@@ -81,9 +84,20 @@ func (x *bridge) setSettings(ctx context.Context, patch json.RawMessage) error {
 		return nil
 	}
 	var bad error
-	err := x.change(ctx, func(s *settings.Settings) { bad = json.Unmarshal(patch, s) })
+	moved := ""
+	err := x.change(ctx, func(s *settings.Settings) {
+		was, port := s.Tailnet, s.MixedPort
+		bad = json.Unmarshal(patch, s)
+		moved = tailnetMoved(was, &s.Tailnet)
+		if bad == nil && s.MixedPort != port {
+			bad = lanPortProblem(s.MixedPort)
+		}
+	})
 	if bad != nil {
 		return bad
+	}
+	if err == nil && moved != "" {
+		x.forgetNodes(moved)
 	}
 	return err
 }
@@ -196,12 +210,32 @@ func (x *bridge) shareProvider(id string) shareData {
 	if err != nil {
 		return shareData{Error: err.Error()}
 	}
-	img, err := qr.Encode(text)
+	rows, err := qrRows(text)
 	if err != nil { // too long for a code; the text can still be copied
 		return shareData{Text: text}
 	}
+	return shareData{Text: text, Rows: rows}
+}
+
+// qrData is any text's QR code, as shareData has it: the address a phone
+// opens to send this device a link.
+func qrData(text string) shareData {
+	rows, err := qrRows(text)
+	if err != nil {
+		return shareData{Text: text, Error: err.Error()}
+	}
+	return shareData{Text: text, Rows: rows}
+}
+
+// qrRows is text's QR code as rows of 0 and 1, one character a module,
+// quiet zone included.
+func qrRows(text string) ([]string, error) {
+	img, err := qr.Encode(text)
+	if err != nil {
+		return nil, err
+	}
 	b := img.Bounds()
-	out := shareData{Text: text, Rows: make([]string, 0, b.Dy())}
+	rows := make([]string, 0, b.Dy())
 	row := make([]byte, b.Dx())
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
@@ -210,9 +244,9 @@ func (x *bridge) shareProvider(id string) shareData {
 				row[x-b.Min.X] = '1'
 			}
 		}
-		out.Rows = append(out.Rows, string(row))
+		rows = append(rows, string(row))
 	}
-	return out
+	return rows, nil
 }
 
 // decodedData is a picture's QR code, or why there is none.
@@ -230,6 +264,22 @@ func decodeQR(path string) decodedData {
 		return decodedData{Error: i18n.T("图片里没有二维码", "No QR code in that picture")}
 	}
 	return decodedData{Text: texts[0]}
+}
+
+// linkData is what a bowel://add-provider link asks for, as the app's
+// confirmation shows it, or why it can't be taken.
+type linkData struct {
+	URL   string `json:"url,omitempty"`
+	Host  string `json:"host,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+func parseLink(raw string) linkData {
+	l, err := provider.ParseAddLink(raw)
+	if err != nil {
+		return linkData{Error: err.Error()}
+	}
+	return linkData{URL: l.URL, Host: l.Host}
 }
 
 // withoutLink is err without the link it was for: the http client quotes the

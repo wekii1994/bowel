@@ -44,7 +44,7 @@ func TestBarOnce(t *testing.T) {
 	if v.Alt != "on" || strings.Join(v.Class, ",") != "on,degraded" {
 		t.Errorf("alt %q class %v", v.Alt, v.Class)
 	}
-	for _, want := range []string{"Degraded: AI has no node", "Mode Rule", "System proxy on", "TUN off", "其他流量 → 🇭🇰 香港 01 (Auto)", "Direct → Direct", "Today ↓ 5.00 GB"} {
+	for _, want := range []string{"Node down: AI has no node", "Mode Rule", "System proxy on", "TUN off", "其他流量 → 🇭🇰 香港 01 (Auto)", "Direct → Direct", "Today ↓ 5.00 GB"} {
 		if !strings.Contains(v.Tooltip, want) {
 			t.Errorf("tooltip lacks %q:\n%s", want, v.Tooltip)
 		}
@@ -88,7 +88,7 @@ func TestBarWaits(t *testing.T) {
 	done := make(chan int)
 	go func() { env.Args = []string{"bar"}; done <- Run(env) }()
 
-	if v := decodeBar(t, <-w.lines); v.Alt != "stopped" || v.Text != "bowel" {
+	if v := decodeBar(t, <-w.lines); v.Alt != "stopped" || v.Text != "Bowel" {
 		t.Fatalf("not running: %+v", v)
 	}
 	// bowel comes up: the bar is at a socket of its own name, so point it there.
@@ -109,7 +109,7 @@ func TestBarWaits(t *testing.T) {
 				return
 			}
 		case <-ctx.Done():
-			t.Fatal("the bar never saw bowel come up")
+			t.Fatal("the bar never saw Bowel come up")
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -26,11 +27,14 @@ import (
 var osDNS = struct {
 	// supported: the system's DNS servers are bowel's to set under TUN.
 	supported bool
-	snapshot  func(context.Context) (sysdns.Saved, error)
-	write     func(context.Context, []sysdns.Service) error
+	// firewall: TUN's core keeps the system's queries from going around it
+	// with the firewall instead (strict-route), as it does on Windows.
+	firewall bool
+	snapshot func(context.Context) (sysdns.Saved, error)
+	write    func(context.Context, []sysdns.Service) error
 	// dhcp are the servers the network hands out on an interface.
 	dhcp func(ctx context.Context, iface string) []string
-}{sysdns.Supported, sysdns.Snapshot, sysdns.Write, sysdns.DHCP}
+}{sysdns.Supported, runtime.GOOS == "windows", sysdns.Snapshot, sysdns.Write, sysdns.DHCP}
 
 // dnsBackup is every network service's DNS servers as they were before
 // bowel set them for TUN. It is kept on disk, so that a crash does not
@@ -56,6 +60,29 @@ func (a *App) tunOn(s settings.Settings) bool {
 // unless the user keeps them.
 func (a *App) dnsWanted(s settings.Settings) bool {
 	return osDNS.supported && !s.TunKeepDNS && len(s.DNSHijack) > 0 && a.tunOn(s)
+}
+
+// dnsFenced says whether TUN's core is to stop the system's queries to
+// other servers with the firewall, which takes strict-route on Windows.
+// Windows asks the DNS servers of every adapter, in parallel: the TUN
+// adapter's, which dns-hijack answers, and the LAN adapter's, the router,
+// which a route of the LAN's own takes past TUN. Measured on Windows 11
+// with bowel 0.4.10 (discussion 343): the router's upstream saw names
+// that only the TUN resolver should have, and with strict-route it saw
+// none, while the LAN, tailnet names and the web still worked. The core
+// adds the rules and they go with it, so there is nothing to put back.
+func dnsFenced(s settings.Settings, tun bool) bool {
+	return osDNS.firewall && tun && !s.TunKeepDNS && len(s.DNSHijack) > 0
+}
+
+// tunOptions are the core's options for s: strict-route also where
+// dnsFenced asks for it.
+func tunOptions(s settings.Settings, tun bool) core.Options {
+	o := coreOptions(s.Options)
+	if dnsFenced(s, tun) {
+		o.StrictRoute = true
+	}
+	return o
 }
 
 // applySystemDNS makes the system's DNS servers match the settings: the
@@ -107,6 +134,7 @@ func (a *App) syncDNS(ctx context.Context, wanted, running bool) (changed bool) 
 		why = &line
 	}
 	a.dnsErr.Store(why)
+	a.dnsAdmin.Store(needsAdmin(err))
 	return changed
 }
 
@@ -245,7 +273,14 @@ func (a *App) dnsIssue(s settings.Settings, cs core.Status) *Issue {
 	}
 	text := i18n.T("系统 DNS 没有经过 TUN，按域名的规则不会生效", "System DNS goes around TUN, so rules by domain don't match")
 	if why := a.dnsErr.Load(); why != nil && a.dnsWanted(s) {
-		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("没能把系统的 DNS 服务器指向 TUN：%s", "Couldn't point the system's DNS servers into TUN: %s"), *why), Action: "take-dns", Label: i18n.T("重试", "Retry")}
+		is := &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("没能把系统的 DNS 服务器指向 TUN：%s", "Couldn't point the system's DNS servers into TUN: %s"), *why), Action: "take-dns", Label: i18n.T("重试", "Retry")}
+		if a.dnsAdmin.Load() {
+			offerAuthorization(is)
+		}
+		return is
+	}
+	if dnsFenced(s, true) {
+		return nil // the firewall takes the LAN's server out of the answer
 	}
 	a.dev.mu.Lock()
 	env, at, outside := a.dev.env, a.dev.at, a.dev.dnsOutside
@@ -255,7 +290,7 @@ func (a *App) dnsIssue(s settings.Settings, cs core.Status) *Issue {
 	}
 	server := env.DefaultDNS[0]
 	switch {
-	case !osDNS.supported:
+	case !osDNS.supported && !osDNS.firewall:
 		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("系统的 DNS 服务器 %s 是局域网地址，查询不进 TUN。把它改成公网地址（如 223.5.5.5），或启用 systemd-resolved。", "The system's DNS server %s is on the LAN, so queries don't enter TUN. Set it to a public address (as 223.5.5.5), or turn on systemd-resolved."), server)}
 	case s.TunKeepDNS:
 		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("系统的 DNS 服务器 %s 是局域网地址，查询不进 TUN，而「接管系统 DNS」关着。", "The system's DNS server %s is on the LAN, so queries don't enter TUN, and “Take over system DNS” is off."), server), Action: "take-dns", Label: i18n.T("接管", "Take over")}
@@ -263,7 +298,7 @@ func (a *App) dnsIssue(s settings.Settings, cs core.Status) *Issue {
 	// Taken over, and read again since: something other than the network
 	// services decides what the system asks, as a VPN or a profile does.
 	if held := a.dnsHeld.Load(); held != nil && at.After(*held) {
-		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("bowel 已经设置了各网络服务的 DNS，但系统仍在用 %s（可能来自 VPN 或描述文件）。", "bowel has set every network service's DNS, yet the system still asks %s (a VPN or a profile may set it)."), server)}
+		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("Bowel 已经设置了各网络服务的 DNS，但系统仍在用 %s（可能来自 VPN 或描述文件）。", "Bowel has set every network service's DNS, yet the system still asks %s (a VPN or a profile may set it)."), server)}
 	}
 	return nil
 }

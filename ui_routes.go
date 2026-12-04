@@ -16,6 +16,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/oboo/moho/internal/devnet"
 	"github.com/oboo/moho/internal/geo"
 	"github.com/oboo/moho/internal/i18n"
 	"github.com/oboo/moho/internal/routes"
@@ -41,6 +42,7 @@ type routesUI struct {
 
 	// The new rule of the open service.
 	rule, kind, ruleErr string
+	resolve             bool // a rule of addresses looks names up (UserRule.Resolve)
 	ruleH               ui.Handle
 	focusRule           bool
 	conflict            *ruleConflict
@@ -51,8 +53,9 @@ type routesUI struct {
 	editing                               string
 	editVal, editKind, editRoute, editErr string
 
-	armed string // "g:id" or "s:id": 删除 asks to be pressed again
-	delTo string // who inherits a group being deleted
+	armed   string // "g:id" or "s:id": 删除 asks to be pressed again
+	delTo   string // who inherits a group being deleted
+	delDrop bool   // the user's own rules and services go with it
 
 	// main is the group's column, edit the open service's editor as the
 	// last frame laid it out, and reveal a service just opened, made or
@@ -62,6 +65,12 @@ type routesUI struct {
 	reveal string
 
 	rs ruleSetDraft // 导入规则集
+
+	// order is what the list's order makes of the rules, this frame;
+	// added is the rule just added, by its routes.ShadowKey, to say what
+	// the order makes of it while that holds.
+	order routeOrder
+	added string
 }
 
 // ruleConflict is a rule that is already in another service.
@@ -73,7 +82,7 @@ type ruleConflict struct {
 // routeKinds are the choices for a new rule's kind; "" guesses. An
 // application is among them where a rule for one can work.
 func routeKinds() []string {
-	out := []string{"", routes.KindSuffix, routes.KindDomain, routes.KindKeyword, routes.KindIP, routes.KindGeo, routes.KindGeoIP}
+	out := []string{"", routes.KindSuffix, routes.KindDomain, routes.KindKeyword, routes.KindIP, routes.KindGeo, routes.KindGeoIP, routes.KindPort}
 	if routes.AppRules {
 		out = append(out, routes.KindApp)
 	}
@@ -115,8 +124,8 @@ func (u *UI) selectGroup(id string) {
 
 func (u *UI) clearRuleDraft() {
 	r := &u.routes
-	r.rule, r.ruleErr, r.conflict, r.snameOf, r.snameErr = "", "", nil, "", ""
-	r.editing, r.editErr = "", ""
+	r.rule, r.ruleErr, r.conflict, r.snameOf, r.snameErr, r.resolve = "", "", nil, "", "", false
+	r.editing, r.editErr, r.added = "", "", ""
 }
 
 // changeRouting changes route groups as setOpt changes an option, at once
@@ -483,15 +492,24 @@ func (u *UI) scopeRows(c *ui.Context, p *pal, rid string, q routes.Policy) {
 			all := i18n.T("全部", "All")
 			chip(c, p, "all", all, all, len(q.Nodes) == 0 && !picking, func() {
 				h.picking = ""
-				u.changePolicy(rid, func(q *routes.Policy) { q.Nodes = nil })
+				u.changePolicy(rid, func(q *routes.Policy) { q.Nodes, q.ExceptNodes = nil, false })
 			})
+			// The count says what the picks are, as on the phone: the only
+			// nodes used, or the ones left out. The chip keeps the width of
+			// the longest so switching between them does not move the row.
+			picked := func(n int) string { return fmt.Sprintf(i18n.T("已选 %d", "%d picked"), n) }
+			if q.ExceptNodes {
+				picked = func(n int) string { return fmt.Sprintf(i18n.T("已排除 %d", "%d excluded"), n) }
+			}
 			pick := i18n.T("挑选…", "Pick…")
 			if len(q.Nodes) > 0 {
-				pick = fmt.Sprintf(i18n.T("已选 %d", "%d picked"), len(q.Nodes))
+				pick = picked(len(q.Nodes))
 			}
-			widest := fmt.Sprintf(i18n.T("已选 %d", "%d picked"), max(len(q.Nodes), 10))
-			if w := i18n.T("挑选…", "Pick…"); len(w) > len(widest) {
-				widest = w
+			widest := i18n.T("挑选…", "Pick…")
+			for _, w := range []string{fmt.Sprintf(i18n.T("已选 %d", "%d picked"), max(len(q.Nodes), 10)), fmt.Sprintf(i18n.T("已排除 %d", "%d excluded"), max(len(q.Nodes), 10))} {
+				if len(w) > len(widest) {
+					widest = w
+				}
 			}
 			chip(c, p, "pick", pick, widest, len(q.Nodes) > 0 || picking, func() {
 				if picking {
@@ -503,6 +521,19 @@ func (u *UI) scopeRows(c *ui.Context, p *pal, rid string, q routes.Policy) {
 			if picking {
 				ui.ButtonBase(c.Key("done")).Padding(3, 10).OnClick(func() { h.picking = "" }).Children(func() {
 					ui.Text(c, i18n.T("完成", "Done")).FontSize(12).FontWeight(600).TextColor(p.ink).Underline().NoWrap()
+				})
+			}
+			// What the picked nodes are: the only ones used, or the ones
+			// left out, as the providers row above does. Shown as soon as
+			// picking starts, before the first node is ticked.
+			if picking || len(q.Nodes) > 0 {
+				ui.Box(c).Width(10)
+				only, except := i18n.T("只用所选", "Only these"), i18n.T("排除所选", "All but these")
+				chip(c, p, "nodes-only", only, only, !q.ExceptNodes, func() {
+					u.changePolicy(rid, func(q *routes.Policy) { q.ExceptNodes = false })
+				})
+				chip(c, p, "nodes-except", except, except, q.ExceptNodes, func() {
+					u.changePolicy(rid, func(q *routes.Policy) { q.ExceptNodes = true })
 				})
 			}
 		})
@@ -622,14 +653,17 @@ func (u *UI) routesPage(c *ui.Context, p *pal) {
 			nrules += len(sv.Live())
 		}
 	}
+	st.order = u.orderOf(s, all)
 	ui.Column(c).Fill().Children(func() {
 		pageHead(c, p, i18n.T("路由组 · 流量往哪里去", "Routes · Where traffic goes"),
 			fmt.Sprintf(i18n.T("%d 个路由组", "%d route groups"), len(all)),
-			fmt.Sprintf(i18n.T("%d 个服务 · %d 条规则，写得越具体越优先", "%d services · %d rules, the more specific first"), nsvc, nrules), true, nil)
+			fmt.Sprintf(i18n.T("%d 个服务 · %d 条规则，从上到下匹配", "%d services · %d rules, tried from the top down"), nsvc, nrules), true, nil)
 		u.routesTester(c, p, s, all)
+		u.hiddenBanner(c, p, all)
 		ui.Row(c).Grow(1).Basis(0).MinHeight(0).Padding(0, 26, 18, 26).Gap(18).AlignItems(ui.Stretch).Children(func() {
 			ui.Column(c).Width(244).Shrink(0).Gap(8).Children(func() {
 				ui.Scroll(c.Key("list")).Grow(1).Basis(0).MinHeight(0).Gap(2).Children(func() {
+					u.devItem(c, p)
 					for _, r := range all {
 						if r.ID != routes.Default {
 							u.routesItem(c, p, r)
@@ -638,7 +672,7 @@ func (u *UI) routesPage(c *ui.Context, p *pal) {
 					ui.Text(c, i18n.T("以上规则都没命中", "None of the rules above matched")).FontSize(11).FontWeight(600).TextColor(p.mute).SingleLine().Padding(8, 10, 2, 10)
 					u.routesItem(c, p, all[slices.IndexFunc(all, func(r routes.Route) bool { return r.ID == routes.Default })])
 				})
-				ui.Text(c, i18n.T("拖动可以调整顺序。规则集从上到下匹配；其他规则越具体越优先，同样具体时靠上的路由组优先。", "Drag to reorder. Rule sets match from the top down; other rules go most specific first, and of two equally specific ones the higher group's wins.")).
+				ui.Text(c, i18n.T("从上到下匹配：第一个有规则能认出这个连接的路由组决定它走哪里，规则写得多具体都不改变这个顺序。拖动可以调整顺序。", "Tried from the top down: the first group with a rule that knows a connection decides where it goes, however specific a rule below is. Drag to reorder.")).
 					FontSize(11).TextColor(p.mute).Padding(0, 10)
 				btn(c.Key("new"), p, i18n.T("＋ 新建路由组", "＋ New route group")).AlignSelf(ui.Start).OnClick(func() { u.newGroup(all) })
 			})
@@ -763,8 +797,8 @@ func (u *UI) routesTester(c *ui.Context, p *pal, s settings.Settings, all []rout
 	st := &u.routes
 	ui.Row(c).Margin(0, 26, 12, 26).Padding(8, 14).Gap(12).AlignItems(ui.Center).Radius(p.r(10)).Background(p.card).Border(1, p.hair).Children(func() {
 		ui.Text(c, i18n.T("测试一个地址", "Test an address")).FontSize(12.5).FontWeight(600).TextColor(p.ink).NoWrap().Shrink(0)
-		ui.TextInput(c.Key("test"), &st.test).Label(i18n.T("测试地址", "Address to test")).Placeholder("api.anthropic.com").
-			Padding(4, 8).Radius(p.r(6)).Background(p.paper).Border(1, p.hair).FontSize(12.5).Font(actMono).Width(210).Shrink(0)
+		ui.TextInput(c.Key("test"), &st.test).Label(i18n.T("测试地址", "Address to test")).Placeholder(i18n.T("api.anthropic.com 或 github.com:22", "api.anthropic.com or github.com:22")).
+			Padding(4, 8).Radius(p.r(6)).Background(p.paper).Border(1, p.hair).FontSize(12.5).Font(actMono).Width(280).Shrink(0)
 		ui.Row(c).Gap(7).AlignItems(ui.Center).Grow(1).Basis(0).MinWidth(0).Children(func() { u.testerPath(c, p, s, all) })
 	})
 }
@@ -772,22 +806,32 @@ func (u *UI) routesTester(c *ui.Context, p *pal, s settings.Settings, all []rout
 func (u *UI) testerPath(c *ui.Context, p *pal, s settings.Settings, all []routes.Route) {
 	st := &u.routes
 	sep := func(t string) { ui.Text(c, t).FontSize(12).TextColor(p.faint).Shrink(0) }
-	host := strings.TrimSpace(st.test)
-	if host == "" {
-		ui.Text(c, i18n.T("输入域名或 IP，看它会走哪里", "Type a domain or an IP to see where it goes")).FontSize(12).TextColor(p.faint).SingleLine()
+	if strings.TrimSpace(st.test) == "" {
+		ui.Text(c, i18n.T("输入域名或 IP，可加端口，看它会走哪里", "Type a domain or an IP, a port after it if you like, to see where it goes")).FontSize(12).TextColor(p.faint).SingleLine()
 		return
 	}
-	if t, err := routes.ParseRule(routes.KindDomain, host, ""); err == nil {
-		host = t.Value
-	} else if t, err := routes.ParseRule(routes.KindIP, host, ""); err == nil {
-		host, _, _ = strings.Cut(t.Value, "/")
-	} else {
+	conn, err := routes.ParseConn(st.test)
+	if err != nil {
 		ui.Text(c, err.Error()).FontSize(12).TextColor(p.signal).SingleLine()
 		return
 	}
-	id, rule, set, _, sure := routes.ExplainSets(host, routes.Active(all, s.Rules), all, u.matchRuleSet())
+	host := conn.Host
+	if r, ok := u.takenByDev(all, routes.Active(all, s.Rules), host); ok && host != "" { // before every group
+		swatch(c, p.faint, 9).Shrink(0)
+		ui.Text(c, i18n.T("开发者网络", "Developer networks")).FontSize(12.5).FontWeight(600).TextColor(p.ink).NoWrap().Shrink(0)
+		sep("/")
+		ui.Text(c, r.Text).FontSize(11.5).Font(actMono).TextColor(p.mute).SingleLine().Shrink(1).MinWidth(0)
+		sep("→")
+		to := r.Target
+		if to == devnet.Direct {
+			to = i18n.T("直接连接", "Direct")
+		}
+		ui.Text(c, to).FontSize(12.5).FontWeight(600).TextColor(p.ink).SingleLine().Shrink(1).MinWidth(0)
+		return
+	}
+	id, rule, set, _, sure := routes.ExplainConn(conn, routes.Active(all, s.Rules), all, u.matchRuleSet())
 	seen := false
-	if !sure {
+	if !sure && host != "" {
 		for i := len(u.act.conns) - 1; i >= 0; i-- {
 			if cn := u.act.conns[i]; (cn.Host == host || cn.IP == host) && cn.Route != "" {
 				id, rule, seen = cn.Route, actRule(cn), true
@@ -905,15 +949,14 @@ func (u *UI) routesGroup(c *ui.Context, p *pal, all []routes.Route, r routes.Rou
 		note(i18n.T("命中这里规则的连接会被拒绝，不经过节点，所以没有节点策略。", "Connections matching the rules here are refused, with no node, so there's no node strategy."))
 	} else if !routes.ChoosesExit(r.ID) {
 		note(i18n.T("这里的流量直接连接，不经过节点，所以没有节点策略。", "Traffic here connects directly, with no node, so there's no node strategy."))
-		u.meshRow(c, p)
 	} else {
 		ui.Column(c).Margin(0, 0, 14, 0).Children(func() { u.exitChoice(c, p, r.ID) })
 		if !r.Direct {
 			u.strategyCard(c, p, v)
 		}
 	}
-	if r.ID == routes.Default {
-		note(i18n.T("没命中任何规则的流量走这里。想让某个网站固定走这里，可以在这里加一条规则。", "Traffic no rule matched goes here. To keep a site here on purpose, add a rule here."))
+	if routes.Pointless(r.ID) {
+		note(pointlessNote())
 	}
 	u.servicesHead(c, p, all, r)
 	if st.rs.open {
@@ -934,6 +977,9 @@ func (u *UI) routesGroup(c *ui.Context, p *pal, all []routes.Route, r routes.Rou
 	slices.SortStableFunc(list, func(a, b routes.Service) int { return mineAt(a) - mineAt(b) })
 	ui.Column(c).Children(func() {
 		for _, sv := range list {
+			if sv.Mine && routes.Pointless(r.ID) && len(sv.Rules) == 0 { // nothing can be added there
+				continue
+			}
 			u.serviceRow(c, p, all, r, sv)
 		}
 	})
@@ -997,6 +1043,9 @@ func (u *UI) servicesHead(c *ui.Context, p *pal, all []routes.Route, r routes.Ro
 	}
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 8, 0).Children(func() {
 		ui.Text(c, fmt.Sprintf(i18n.T("服务 · %d", "Services · %d"), n)).FontSize(11.5).FontWeight(700).TextColor(p.mute).Grow(1)
+		if routes.Pointless(r.ID) { // nothing put here would change anything
+			return
+		}
 		head := i18n.T("移入已有服务…", "Move a service here…")
 		labels := []string{head}
 		var ids []string
@@ -1145,7 +1194,10 @@ func (u *UI) serviceEditor(c *ui.Context, p *pal, all []routes.Route, r routes.R
 					u.ruleLine(c, p, all, s, l)
 				}
 			})
-			u.ruleInput(c, p, all, s)
+			exceptNote(c, p, s)
+			if !routes.Pointless(s.Group) {
+				u.ruleInput(c, p, all, s)
+			}
 		}
 		if s.Mine {
 			return
@@ -1154,9 +1206,10 @@ func (u *UI) serviceEditor(c *ui.Context, p *pal, all []routes.Route, r routes.R
 			head := i18n.T("移到…", "Move to…")
 			labels := []string{head}
 			var ids []string
-			for _, g := range all {
-				if g.ID != s.Group {
-					labels, ids = append(labels, routes.Title(g)), append(ids, g.ID)
+			gl, gids := groupChoices(all, "")
+			for i, id := range gids {
+				if id != s.Group {
+					labels, ids = append(labels, gl[i]), append(ids, id)
 				}
 			}
 			cur := head
@@ -1267,33 +1320,70 @@ func (u *UI) ruleLine(c *ui.Context, p *pal, all []routes.Route, s routes.Servic
 		u.ruleEdit(c, p, all, s, l)
 		return
 	}
-	ui.Row(c.Key(l.Text)).Gap(10).Padding(5, 0).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).Children(func() {
-		col := p.ink
-		if l.Off || s.Off {
-			col = p.faint
-		}
-		ui.Text(c, l.Shown()).Font(actMono).FontSize(12.5).TextColor(col).SingleLine().Grow(1).Basis(0).MinWidth(0)
-		ui.Text(c, routes.KindName(l.Kind)).FontSize(11).TextColor(p.mute).NoWrap().Shrink(0)
-		if !l.Builtin && l.User(s).Unlisted() {
-			ui.Text(c, unlistedWord()).FontSize(11).TextColor(p.signal).NoWrap().Shrink(0)
-		}
-		if l.Builtin {
-			label := i18n.T("停用", "Turn off")
-			if l.Off {
-				label = i18n.T("启用", "Turn on")
-			}
-			btn(c.Key("t"), p, label).OnClick(func() {
-				u.changeRouting(func(st *settings.Settings) { st.Routing.ToggleRule(s.ID, l.Text) }, nil)
-			})
-			return
-		}
-		if slices.Contains(routeKinds()[1:], l.Kind) {
-			btn(c.Key("e"), p, i18n.T("编辑", "Edit")).OnClick(func() {
-				st.editing, st.editVal, st.editKind, st.editRoute, st.editErr = l.Text, l.Value, l.Kind, s.Group, ""
-			})
-		}
-		btn(c.Key("d"), p, i18n.T("删除", "Delete")).OnClick(func() { u.setRule(l.User(s), true) })
+	_, hid := st.order.shadows[routes.ShadowKey(s.ID, l.Text)]
+	ui.Column(c.Key(l.Text)).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).Children(func() {
+		ui.Row(c).Gap(10).Padding(5, 0).AlignItems(ui.Center).Children(func() { u.ruleRow(c, p, s, l, hid) })
+		u.ruleOrderNote(c, p, all, s, l)
 	})
+}
+
+// ruleRow is a rule's line: what it matches, and what can be done to it. A
+// rule that never matches, a group above taking it all, reads as off.
+func (u *UI) ruleRow(c *ui.Context, p *pal, s routes.Service, l routes.Rule, hid bool) {
+	st := &u.routes
+	col := p.ink
+	if l.Off || s.Off || hid {
+		col = p.faint
+	}
+	ui.Text(c, l.Shown()).Font(actMono).FontSize(12.5).TextColor(col).SingleLine().Grow(1).Basis(0).MinWidth(0)
+	ui.Text(c, routes.KindName(l.Kind)).FontSize(11).TextColor(p.mute).NoWrap().Shrink(0)
+	if !l.Builtin && l.User(s).Unlisted() {
+		ui.Text(c, unlistedWord()).FontSize(11).TextColor(p.signal).NoWrap().Shrink(0)
+	}
+	if routes.Resolvable(l.Kind) {
+		on := l.Resolve
+		if ui.Checkbox(c.Key("r"), &on, resolveWord()).FontSize(11).Shrink(0).Changed() {
+			u.setResolve(s, l, on)
+		}
+	}
+	if l.Builtin {
+		label := i18n.T("停用", "Turn off")
+		if l.Off {
+			label = i18n.T("启用", "Turn on")
+		}
+		btn(c.Key("t"), p, label).OnClick(func() {
+			u.changeRouting(func(st *settings.Settings) { st.Routing.ToggleRule(s.ID, l.Text) }, nil)
+		})
+		return
+	}
+	if slices.Contains(routeKinds()[1:], l.Kind) {
+		btn(c.Key("e"), p, i18n.T("编辑", "Edit")).OnClick(func() {
+			st.editing, st.editVal, st.editKind, st.editRoute, st.editErr = l.Text, l.Value, l.Kind, s.Group, ""
+		})
+	}
+	btn(c.Key("d"), p, i18n.T("删除", "Delete")).OnClick(func() { u.setRule(l.User(s), true) })
+}
+
+// setResolve says whether rule l of service s, one of addresses, looks
+// names up to match (UserRule.Resolve).
+func (u *UI) setResolve(s routes.Service, l routes.Rule, on bool) {
+	if l.Builtin {
+		u.changeRouting(func(st *settings.Settings) { st.Routing.SetResolve(s.ID, l.Text, on) }, nil)
+		return
+	}
+	old := l.User(s)
+	next := old
+	next.Resolve = on
+	u.changeRouting(func(st *settings.Settings) { st.Rules = routes.Edit(st.Rules, old, next) }, func() { u.app.reroute(next, next.Route) })
+}
+
+// resolveWord names UserRule.Resolve, beside a rule of addresses.
+func resolveWord() string { return i18n.T("匹配时解析域名", "Resolve to match") }
+
+// resolveNote says what UserRule.Resolve does and costs.
+func resolveNote() string {
+	return i18n.T("连接只带域名、没有 IP 时（TUN 的 fake-ip、代理端口），先查 DNS 拿到 IP 再匹配；不勾选时这样的连接直接交给下一条规则。勾选后，前面规则没认出的每个域名都要多查一次 DNS。",
+		"When a connection comes with a domain and no IP (TUN's fake-ip, the proxy ports), look the domain up and match its IP; unticked, such a connection goes on to the next rule. Ticked, every domain the rules before this one miss costs a DNS lookup.")
 }
 
 // ruleEdit is the row of a rule of the user's being edited: what it
@@ -1304,6 +1394,7 @@ func (u *UI) ruleEdit(c *ui.Context, p *pal, all []routes.Route, s routes.Servic
 	old := l.User(s)
 	typed := strings.TrimSpace(st.editVal) != ""
 	next, err := routes.ParseRule(st.editKind, st.editVal, st.editRoute)
+	next.Resolve = next.Resolve || old.Resolve && routes.Resolvable(next.Kind)
 	save := func() {
 		if !typed || err != nil {
 			return
@@ -1346,16 +1437,8 @@ func (u *UI) ruleEdit(c *ui.Context, p *pal, all []routes.Route, s routes.Servic
 				st.editKind, st.editErr = kinds[max(0, slices.Index(kl, cur))], ""
 			}
 			ui.Text(c, i18n.T("走", "via")).FontSize(12).TextColor(p.mute).NoWrap().Shrink(0)
-			// In the sidebar's order: 其他流量 last.
-			var gl, gids []string
-			for _, g := range all {
-				if g.ID != routes.Default {
-					gl, gids = append(gl, routes.Title(g)), append(gids, g.ID)
-				}
-			}
-			if i := slices.IndexFunc(all, func(r routes.Route) bool { return r.ID == routes.Default }); i >= 0 {
-				gl, gids = append(gl, routes.Title(all[i])), append(gids, routes.Default)
-			}
+			// In the sidebar's order; 其他流量 only for a rule already there.
+			gl, gids := groupChoices(all, old.Route)
 			gcur := gl[max(0, slices.Index(gids, st.editRoute))]
 			if ui.Select(c.Key("route"), &gcur, gl).Label(i18n.T("路由组", "Route group")).Width(130).Changed() {
 				st.editRoute, st.editErr = gids[max(0, slices.Index(gl, gcur))], ""
@@ -1391,6 +1474,7 @@ func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Servi
 	if !s.Mine {
 		r.Service = s.ID
 	}
+	r.Resolve = r.Resolve || st.resolve && routes.Resolvable(r.Kind)
 	add := func() {
 		if !typed || err != nil {
 			return
@@ -1406,6 +1490,7 @@ func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Servi
 		}
 		u.setRule(r, false)
 		st.rule, st.focusRule = "", true
+		st.added = routes.ShadowKey(s.ID, r.Mihomo())
 	}
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
 		hint := i18n.T("*.netflix.com、openai.com 或 10.0.0.0/8", "*.netflix.com, openai.com or 10.0.0.0/8")
@@ -1416,12 +1501,14 @@ func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Servi
 			hint = i18n.T("youtube、netflix 或 google@cn", "youtube, netflix or google@cn")
 		case routes.KindGeoIP:
 			hint = i18n.T("CN、private 或 telegram", "CN, private or telegram")
+		case routes.KindPort:
+			hint = i18n.T("22、6881-6889 或 udp 3478-3481", "22, 6881-6889 or udp 3478-3481")
 		}
 		in := ui.TextInput(c.Key("rule"), &st.rule).Bind(&st.ruleH).Label(i18n.T("新规则", "New rule")).
 			Placeholder(hint).
 			Padding(5, 9).Radius(p.r(7)).Background(p.paper).Border(1, p.hair).FontSize(12.5).Font(actMono).Grow(1).Basis(0).MinWidth(0)
 		if in.Changed() {
-			st.ruleErr, st.conflict = "", nil
+			st.ruleErr, st.conflict, st.added = "", nil, ""
 		}
 		if in.Submitted() {
 			add()
@@ -1431,7 +1518,7 @@ func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Servi
 		cur := kl[max(0, slices.Index(kinds, st.kind))]
 		if ui.Select(c.Key("kind"), &cur, kl).Label(i18n.T("匹配方式", "Match")).Width(128).Changed() {
 			st.kind = kinds[max(0, slices.Index(kl, cur))]
-			st.ruleErr, st.conflict = "", nil
+			st.ruleErr, st.conflict, st.added = "", nil, ""
 		}
 		b := btn(c.Key("add"), p, i18n.T("添加", "Add"))
 		if typed && err == nil {
@@ -1440,25 +1527,41 @@ func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Servi
 			b.Opacity(.45)
 		}
 	})
+	if routes.Resolvable(st.kind) || typed && err == nil && routes.Resolvable(r.Kind) {
+		ui.Column(c.Key("resolve")).Gap(2).Children(func() {
+			ui.Checkbox(c.Key("resolve-box"), &st.resolve, resolveWord()).FontSize(12)
+			if r.Resolve {
+				ui.Text(c, resolveNote()).FontSize(11.5).TextColor(p.faint)
+			}
+		})
+	}
 	switch {
 	case st.ruleErr != "":
 		ui.Text(c, st.ruleErr).FontSize(11.5).TextColor(p.signal)
+	case u.addedWord(all) != "" && !typed:
+		ui.Text(c, u.addedWord(all)).FontSize(11.5).TextColor(p.signal)
 	case st.kind == routes.KindApp && u.shownSettings().FindProcess == "off":
 		ui.Text(c, i18n.T("「进程匹配」已在设置里关闭，按应用的规则不会生效。", "Process matching is off in Settings, so a rule for an app won't match.")).FontSize(11.5).TextColor(p.signal)
 	case st.kind == routes.KindApp && u.tick.AppsUnknown:
 		ui.Text(c, appsUnknownNote()).FontSize(11.5).TextColor(p.signal)
 	case !typed && st.kind == routes.KindApp && st.picker.none():
-		ui.Text(c, i18n.T("写应用或进程的名字，或粘贴日志里「进程」一栏的路径。它的所有连接都走这个路由组，排在其他规则之前；只管这台电脑上的应用。", "Type the app's or the program's name, or paste the path from the Log's Process row. Everything it connects to goes by this group, ahead of every other rule; only apps on this computer.")).FontSize(11.5).TextColor(p.faint)
+		ui.Text(c, i18n.T("写应用或进程的名字，或粘贴日志里「进程」一栏的路径。它的连接走这个路由组，上面路由组认得的网站除外：要它的全部连接都走这里，把这个路由组拖到最上面。只管这台电脑上的应用。", "Type the app's or the program's name, or paste the path from the Log's Process row. Its connections go by this group, but for the sites a group above knows: for all of them to, drag this group to the top. Only apps on this computer.")).FontSize(11.5).TextColor(p.faint)
 	case !typed && st.kind == routes.KindApp:
-		ui.Text(c, i18n.T("在下面点一个正在运行的应用，或写应用、进程的名字，也可以粘贴日志里「进程」一栏的路径。它的所有连接都走这个路由组，排在其他规则之前；只管这台电脑上的应用。", "Pick a running app below, or type the app's or the program's name, or paste the path from the Log's Process row. Everything it connects to goes by this group, ahead of every other rule; only apps on this computer.")).FontSize(11.5).TextColor(p.faint)
+		ui.Text(c, i18n.T("在下面点一个正在运行的应用，或写应用、进程的名字，也可以粘贴日志里「进程」一栏的路径。它的连接走这个路由组，上面路由组认得的网站除外：要它的全部连接都走这里，把这个路由组拖到最上面。只管这台电脑上的应用。", "Pick a running app below, or type the app's or the program's name, or paste the path from the Log's Process row. Its connections go by this group, but for the sites a group above knows: for all of them to, drag this group to the top. Only apps on this computer.")).FontSize(11.5).TextColor(p.faint)
 	case !typed && (st.kind == routes.KindGeo || st.kind == routes.KindGeoIP):
 		ui.Text(c, geoKindNote(st.kind)).FontSize(11.5).TextColor(p.faint)
+	case !typed && st.kind == routes.KindPort:
+		ui.Text(c, portKindNote()).FontSize(11.5).TextColor(p.faint)
 	case !typed:
 		ui.Text(c, i18n.T("粘贴链接也可以，会自动提取域名；mihomo 的规则写法也认，如 GEOSITE,youtube。", "A pasted link works too: the domain is taken from it. So does a rule as mihomo writes it, as GEOSITE,youtube.")).FontSize(11.5).TextColor(p.faint)
 	case err != nil:
 		ui.Text(c, err.Error()).FontSize(11.5).TextColor(p.signal)
 	default:
-		ui.Text(c, fmt.Sprintf(i18n.T("添加后：%s · %s", "Will add: %s · %s"), r.Value, routes.KindName(r.Kind))).FontSize(11.5).TextColor(p.ink2)
+		added := fmt.Sprintf(i18n.T("添加后：%s · %s", "Will add: %s · %s"), routes.Rule{Kind: r.Kind, Value: r.Value}.Shown(), routes.KindName(r.Kind))
+		if r.Resolve {
+			added += " · " + resolveWord()
+		}
+		ui.Text(c, added).FontSize(11.5).TextColor(p.ink2)
 	}
 	if st.kind == routes.KindApp && typed && err == nil {
 		u.appNoteView(c, p, r.Value)
@@ -1474,6 +1577,7 @@ func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Servi
 			btn(c.Key("cf-move"), p, i18n.T("移过来", "Move it here")).OnClick(func() {
 				u.setRule(cf.rule, false)
 				st.rule, st.conflict, st.focusRule = "", nil, true
+				st.added = routes.ShadowKey(s.ID, cf.rule.Mihomo())
 			})
 			btn(c.Key("cf-x"), p, i18n.T("取消", "Cancel")).OnClick(func() { st.conflict = nil })
 		})
@@ -1493,6 +1597,11 @@ func geoKindNote(kind string) string {
 		return i18n.T("写 GeoIP 列表的名字，列表里的地址都走这个路由组。列表来自「设置 › GeoData」。", "Type a GeoIP list's name: the addresses in it go by this group. The lists come from Settings › GeoData.")
 	}
 	return i18n.T("写 GeoSite 列表的名字，列表里的域名都走这个路由组。列表来自「设置 › GeoData」。", "Type a GeoSite list's name: the domains in it go by this group. The lists come from Settings › GeoData.")
+}
+
+// portKindNote says what a rule for ports is, before one is typed.
+func portKindNote() string {
+	return i18n.T("写端口、范围，或用逗号隔开的几个；前面加 tcp 或 udp 只管一种，不加两种都管。去这些端口的连接，不管连哪个网站，都走这个路由组（上面路由组认得的网站除外）。53、80、443 所有网站都用，不能写。", "Type a port, a range, or several split by commas; put tcp or udp before them for that one alone, or neither for both. Connections to these ports go by this group whatever site they're to (but for the sites a group above knows). 53, 80 and 443 can't be used: every site uses them.")
 }
 
 func appExample() string {
@@ -1518,11 +1627,19 @@ func (u *UI) groupDelete(c *ui.Context, p *pal, all []routes.Route, r routes.Rou
 		if !slices.Contains(ids, st.delTo) {
 			st.delTo = routes.Default
 		}
+		rules, services := routes.Own(r, u.shownSettings().Rules)
+		builtins := slices.ContainsFunc(r.Services, func(s routes.Service) bool { return s.Builtin })
+		drop := st.delDrop && rules+services > 0
 		if armed {
-			ui.Text(c, i18n.T("服务交给", "Hand services to")).FontSize(12).TextColor(p.mute).NoWrap()
-			cur := names[max(0, slices.Index(ids, st.delTo))]
-			if ui.Select(c.Key("to"), &cur, names).Label(i18n.T("服务交给", "Hand services to")).Width(130).Changed() {
-				st.delTo = ids[max(0, slices.Index(names, cur))]
+			if rules+services > 0 {
+				ui.Checkbox(c.Key("drop"), &st.delDrop, routes.OwnLabel(rules, services))
+			}
+			if builtins || !drop {
+				ui.Text(c, i18n.T("服务交给", "Hand services to")).FontSize(12).TextColor(p.mute).NoWrap()
+				cur := names[max(0, slices.Index(ids, st.delTo))]
+				if ui.Select(c.Key("to"), &cur, names).Label(i18n.T("服务交给", "Hand services to")).Width(130).Changed() {
+					st.delTo = ids[max(0, slices.Index(names, cur))]
+				}
 			}
 			btn(c.Key("del-x"), p, i18n.T("取消", "Cancel")).OnClick(func() { st.armed = "" })
 		}
@@ -1532,15 +1649,26 @@ func (u *UI) groupDelete(c *ui.Context, p *pal, all []routes.Route, r routes.Rou
 		}
 		dangerBtn(c.Key("del"), p, label, armed).OnClick(func() {
 			if !armed {
-				st.armed = "g:" + r.ID
+				st.armed, st.delDrop = "g:"+r.ID, false
 				return
 			}
 			to := st.delTo
+			var gone []string
 			u.changeRouting(func(s *settings.Settings) {
-				if s.Routing.DeleteGroup(s.Rules, r.ID, to) {
+				ok := false
+				if drop {
+					s.Rules, gone, ok = s.Routing.DropGroup(s.Rules, r.ID, to)
+				} else {
+					ok = s.Routing.DeleteGroup(s.Rules, r.ID, to)
+				}
+				if ok {
 					delete(s.RouteTargets, r.ID)
 				}
-			}, nil)
+			}, func() {
+				for _, id := range gone {
+					u.app.ruleSets.Delete(id) // once the core no longer reads it
+				}
+			})
 			u.selectGroup(to)
 		})
 	})

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,7 +101,7 @@ func TestUpdateRowReady(t *testing.T) {
 		}
 		want := "期间网络不受影响"
 		if status == updateReady {
-			want = "下次打开 bowel 时生效"
+			want = "下次打开 Bowel 时生效"
 			if !tt.HasText("立即重启") {
 				t.Errorf("no restart: %q", tt.Texts())
 			}
@@ -124,7 +126,7 @@ func TestUpdateNotesWindow(t *testing.T) {
 	u.clog.next = true
 	tt := ui.NewTester(u.changelogView, 560, 620)
 	tt.Advance(time.Second)
-	for _, s := range []string{"9.9.9", "已装好，待重启", "第一条改动", "第二条改动 `code`", "2026-11-20"} {
+	for _, s := range []string{"9.9.9", "已装好，待重启", "第一条改动", "第二条改动 code", "2026-11-20"} {
 		if !tt.HasText(s) {
 			t.Errorf("lacks %q: %q", s, tt.Texts())
 		}
@@ -140,5 +142,89 @@ func TestUpdateNotesWindow(t *testing.T) {
 	tt.Advance(100 * time.Millisecond)
 	if u.clog.next || !tt.HasText("9.9.9") || !tt.HasText(newest) {
 		t.Errorf("all versions: %q", tt.Texts())
+	}
+}
+
+// TestChangelogMarkdown: the notes read as Markdown, as GitHub shows them
+// (#288: the window showed their backticks and asterisks as they were
+// written): code, strong text, links, a heading and a nested list, with
+// #123 a link to bowel's issue. Every version of CHANGELOG.md shows
+// without a mark of its syntax left over.
+func TestChangelogMarkdown(t *testing.T) {
+	u := updateFixture(updateAvailable)
+	u.snap.Update.Notes = "### 修复\n\n" +
+		"- 「更新内容」按 **Markdown** 显示，`code` 也是（#288）\n" +
+		"  - 嵌套的一条\n" +
+		"- 见 [使用指南](https://bowel.dev/docs/)，或 other/repo#7\n"
+	u.clog.next = true
+	tt := ui.NewTester(u.changelogView, 560, 620)
+	tt.Advance(time.Second)
+	shot(t, tt, "changelog-markdown")
+	for _, s := range []string{"修复", "「更新内容」按 Markdown 显示，code 也是（#288）", "嵌套的一条", "见 使用指南，或 other/repo#7"} {
+		if !tt.HasText(s) {
+			t.Errorf("lacks %q: %q", s, tt.Texts())
+		}
+	}
+	if err := tt.Click("#288"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("使用指南"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("other/repo#7"); err == nil {
+		t.Error("another repository's issue is a link")
+	}
+	want := []string{"https://github.com/21stware/bowel/issues/288", "https://bowel.dev/docs/"}
+	if got := tt.OpenedURLs(); !slices.Equal(got, want) {
+		t.Errorf("opened %q, want %q", got, want)
+	}
+
+	u.clog.from, u.clog.next = "", false
+	tt.Frame()
+	tt.Advance(time.Second)
+	for _, e := range parseChangelog(changelogText) {
+		if !tt.HasText(e.Version) {
+			t.Errorf("%s does not show", e.Version)
+		}
+	}
+	for _, s := range tt.Texts() {
+		if strings.Contains(s, "`") || strings.Contains(s, "**") {
+			t.Errorf("Markdown shows as written: %q", s)
+		}
+	}
+	shot(t, tt, "changelog-all")
+}
+
+// TestTitleBarControlsOnTheRight: where the window buttons sit at the
+// right (Windows, Linux), 查看全部版本 in the 更新内容 window and 正在应用…
+// in the settings window stay left of them.
+func TestTitleBarControlsOnTheRight(t *testing.T) {
+	bar := ui.TitleBar{Height: 50, Right: 92}
+	u := updateFixture(updateReady)
+	u.clog.next = true
+	u.snap.Pending = []string{"settings"}
+	for _, c := range []struct {
+		name string
+		view func(*ui.Context)
+		text string
+	}{
+		{"changelog", u.changelogView, "查看全部版本"},
+		{"settings", u.settingsView, "正在应用…"},
+	} {
+		w := 560
+		if c.name == "settings" {
+			w = 760
+		}
+		tt := ui.NewTester(c.view, w, 620)
+		tt.SetTitleBar(bar)
+		tt.Advance(time.Second)
+		r, ok := tt.Find(c.text)
+		if !ok {
+			t.Fatalf("%s: no %q: %q", c.name, c.text, tt.Texts())
+		}
+		if r.X+r.W > float32(w)-bar.Right {
+			t.Errorf("%s: %q ends at %v, under the window buttons from %v", c.name, c.text, r.X+r.W, float32(w)-bar.Right)
+		}
+		shot(t, tt, "title-bar-right-"+c.name)
 	}
 }

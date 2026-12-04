@@ -4,12 +4,22 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- To bring the VPN back after a restart or an update (BootReceiver). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- 后台保活 asks to be left out of battery optimization. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
+    <!-- Android TV: an entry on its launcher, and no touchscreen needed. -->
+    <uses-feature android:name="android.software.leanback" android:required="false"/>
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+    <!-- The QR scanner's portrait lock would otherwise imply a portrait screen. -->
+    <uses-feature android:name="android.hardware.screen.portrait" android:required="false"/>
     <application
-        android:label="bowel"
+        android:label="Bowel"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:banner="@drawable/tv_banner">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -30,10 +40,18 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
             </intent-filter>
             <!-- A long press on the Quick Settings tile opens the app, not its App info. -->
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/>
+            </intent-filter>
+            <!-- bowel://add-provider?url=…: the app asks before adding anything. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="bowel"/>
             </intent-filter>
         </activity>
         <!-- The QR scanner: portrait, as the rest of the app is held. -->
@@ -41,9 +59,14 @@
             android:name="com.journeyapps.barcodescanner.CaptureActivity"
             android:screenOrientation="portrait"
             tools:replace="android:screenOrientation"/>
+        <!-- The VPN, its tile and its boot receiver run in a process of their
+             own, which has no Flutter and no Go bridge: when Android or a
+             phone's cleaner ends the large main process, traffic keeps
+             flowing. They reach the main process through BridgeService (Link.kt). -->
         <service
             android:name=".BowelVpnService"
             android:exported="false"
+            android:process=":vpn"
             android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
@@ -54,10 +77,23 @@
                 android:value="vpn"/>
         </service>
         <service
+            android:name=".BridgeService"
+            android:exported="false"/>
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true"
+            android:process=":vpn">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+        <service
             android:name=".BowelTileService"
             android:exported="true"
+            android:process=":vpn"
             android:icon="@drawable/ic_stat_bowel"
-            android:label="bowel"
+            android:label="Bowel"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE"/>
@@ -83,6 +119,19 @@
         <intent>
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>
+        </intent>
+        <!-- Whether a file or photo picker is there to offer: a TV often has none. -->
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT"/>
+            <data android:mimeType="*/*"/>
+        </intent>
+        <intent>
+            <action android:name="android.provider.action.PICK_IMAGES"/>
+        </intent>
+        <!-- And the apps only a TV's launcher shows. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
         </intent>
     </queries>
 </manifest>

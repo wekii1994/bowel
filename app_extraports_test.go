@@ -28,7 +28,7 @@ func TestExtraPortsOnCore(t *testing.T) {
 	a, _ := routingApp(t, nil)
 	port := freePortFor(t)
 	set := func(v string) error {
-		patch, err := a.settingsPatch(map[string]json.RawMessage{"extraPorts": json.RawMessage(v)}, true)
+		patch, err := a.settingsPatch(map[string]json.RawMessage{"extraPorts": json.RawMessage(v)}, true, false)
 		if err != nil {
 			return err
 		}
@@ -57,7 +57,7 @@ func TestExtraPortsOnCore(t *testing.T) {
 	defer held.Close()
 	for name, v := range map[string]string{
 		"held by another program": fmt.Sprintf(`[{"port":%d,"route":"ai"},{"port":%d,"route":"media"}]`, port, held.Addr().(*net.TCPAddr).Port),
-		"bowel's own":             fmt.Sprintf(`[{"port":%d,"route":"ai"},{"port":%d,"route":"media"}]`, port, a.probePort),
+		"Bowel's own":             fmt.Sprintf(`[{"port":%d,"route":"ai"},{"port":%d,"route":"media"}]`, port, a.probePort),
 		"the mixed port":          fmt.Sprintf(`[{"port":%d,"route":"ai"}]`, a.settings.Get().MixedPort),
 		"no such group":           fmt.Sprintf(`[{"port":%d,"route":"nope"}]`, port),
 		"not a list of ports":     `["7901"]`,
@@ -112,7 +112,7 @@ func TestExtraPortsOfImportedRouting(t *testing.T) {
 	ctx := context.Background()
 	port := freePortFor(t)
 	set := func(v string) error {
-		patch, err := a.settingsPatch(map[string]json.RawMessage{"extraPorts": json.RawMessage(v)}, true)
+		patch, err := a.settingsPatch(map[string]json.RawMessage{"extraPorts": json.RawMessage(v)}, true, false)
 		if err != nil {
 			return err
 		}
@@ -213,9 +213,9 @@ func TestExtraPortsOfImportedRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg := coreConfig(t, a); strings.Contains(cfg, listener) || open() {
-		t.Errorf("the port is open with bowel's routing:\n%s", cfg)
+		t.Errorf("the port is open with Bowel's routing:\n%s", cfg)
 	}
-	kept("bowel's routing")
+	kept("Bowel's routing")
 	if err := set(`[]`); err != nil {
 		t.Fatal(err)
 	}

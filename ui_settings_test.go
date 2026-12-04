@@ -192,6 +192,54 @@ func TestSettingsWindow(t *testing.T) {
 			}
 		}
 
+		// A number is kept when the focus leaves it too, not only on Enter.
+		tt.SetSize(760, 2000) // the testing options are the page's last
+		tt.Frame()
+		for _, c := range []struct {
+			label string
+			typed string
+			got   func() int
+			want  int
+		}{
+			{"自动测速间隔", "60", func() int { return u.shownSettings().URLTestInterval }, 60},
+			{"切换容差", "80", func() int { return u.shownSettings().URLTestTolerance }, 80},
+		} {
+			f, ok := tt.AccessByRole(ui.RoleTextField, c.label)
+			if !ok {
+				t.Fatalf("no %s field", c.label)
+			}
+			tt.ClickAt(f.Bounds.X+f.Bounds.W/2, f.Bounds.Y+f.Bounds.H/2)
+			tt.Frame()
+			tt.Key(ui.Cmd, ui.KeyA)
+			tt.Type(c.typed)
+			tt.Frame()
+			tt.ClickAt(f.Bounds.X-200, f.Bounds.Y+f.Bounds.H/2) // the row's title, outside the field
+			tt.Frame()
+			tt.Frame()
+			if got := c.got(); got != c.want {
+				t.Errorf("%s %d after the focus left, want %d", c.label, got, c.want)
+			}
+		}
+		// Closing the window keeps the number being typed, as leaving it would.
+		f, ok = tt.AccessByRole(ui.RoleTextField, "健康检查间隔")
+		if !ok {
+			t.Fatal("no health check field")
+		}
+		tt.ClickAt(f.Bounds.X+f.Bounds.W/2, f.Bounds.Y+f.Bounds.H/2)
+		tt.Frame()
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Type("120")
+		tt.Frame()
+		if got := u.shownSettings().HealthInterval; got != 600 {
+			t.Fatalf("health check interval %d while typing", got)
+		}
+		u.keepEdits() // what the window's OnClosed does
+		if got := u.shownSettings().HealthInterval; got != 120 {
+			t.Errorf("health check interval %d after the window closed, want 120", got)
+		}
+		tt.SetSize(760, 560)
+		tt.Frame()
+
 		// Restoring the defaults keeps the ports.
 		if err := tt.Click("关于"); err != nil {
 			t.Fatal(err)
@@ -446,7 +494,7 @@ func TestSettingsSearch(t *testing.T) {
 			t.Errorf("searching 端口 lacks %q: %q", w, tt.Texts())
 		}
 	}
-	for _, w := range []string{"开机启动", "日志级别", "bowel 自己的偏好", "允许局域网连接"} {
+	for _, w := range []string{"开机启动", "日志级别", "Bowel 自己的偏好", "允许局域网连接"} {
 		if tt.HasText(w) {
 			t.Errorf("searching 端口 shows %q: %q", w, tt.Texts())
 		}
@@ -567,5 +615,42 @@ func TestSettingsSearchJump(t *testing.T) {
 	l.sec = "tun"
 	if !l.lights([]string{"MTU", "一个包最大多少字节"}) || l.lights([]string{"协议栈", "mixed：TCP 用 system，UDP 用 gVisor"}) {
 		t.Error("tun mtu lights the wrong options")
+	}
+}
+
+// TestAboutProjectLinks: 关于 opens bowel's repository and its user
+// guide, in the interface's language (#288: the app had no way there).
+func TestAboutProjectLinks(t *testing.T) {
+	opened := make(chan string, 1)
+	openWeb = func(url string) error { opened <- url; return nil }
+	t.Cleanup(func() { openWeb = openURL })
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.Set(prev) })
+	for _, c := range []struct{ lang, button, url string }{
+		{"zh", "GitHub", "https://github.com/21stware/bowel"},
+		{"zh", "使用指南", "https://bowel.dev/docs/"},
+		{"zh-Hant", "使用指南", "https://bowel.dev/docs/"},
+		{"en", "User guide", "https://bowel.dev/en/docs/"},
+		{"ja", "ユーザーガイド", "https://bowel.dev/en/docs/"},
+	} {
+		i18n.Set(c.lang)
+		u := fixtureUI()
+		u.set.section = "about"
+		tt := ui.NewTester(u.settingsView, 760, 900)
+		tt.Advance(time.Second)
+		if c.lang == "zh" && c.button == "GitHub" {
+			shot(t, tt, "about-project")
+		}
+		if err := tt.Click(c.button); err != nil {
+			t.Fatalf("%s: %v: %q", c.lang, err, tt.Texts())
+		}
+		select {
+		case got := <-opened:
+			if got != c.url {
+				t.Errorf("%s: %s opened %s, want %s", c.lang, c.button, got, c.url)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: %s opened nothing", c.lang, c.button)
+		}
 	}
 }

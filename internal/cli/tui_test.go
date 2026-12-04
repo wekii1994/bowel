@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +91,7 @@ func screen(t *testing.T) (*tui, *[]string) {
 		"set_gateway":    func(map[string]any) (any, error) { return map[string]any{}, nil },
 		"get_settings": func(map[string]any) (any, error) {
 			return map[string]any{"settings": map[string]any{"logLevel": "info", "mixedPort": 7899, "allowLan": false, "mcpPolicy": "ask", "mode": "rule"},
-				"editable": []string{"mixedPort", "logLevel", "allowLan"}, "choices": map[string][]string{"logLevel": {"debug", "info"}}}, nil
+				"editable": []string{"mixedPort", "logLevel", "allowLan"}, "choices": map[string][]string{"logLevel": {"debug", "info"}, "mcpPolicy": {"ask", "allow", "deny"}}}, nil
 		},
 		"update_settings": func(map[string]any) (any, error) { return map[string]any{"changed": []string{"x"}}, nil },
 	})
@@ -126,7 +127,7 @@ func TestTUIPages(t *testing.T) {
 			t.Errorf("line %d is %d wide: %q", i, visWidth(l), l)
 		}
 	}
-	for _, want := range []string{"Bowel", "● Degraded", "1 Overview", "6 Settings", "●  Takeover", "●  System proxy", "○  TUN", "Allow LAN",
+	for _, want := range []string{"Bowel", "● Node down", "1 Overview", "6 Settings", "●  Takeover", "●  System proxy", "○  TUN", "Allow LAN",
 		"No subscription yet", "Press a to add one", "🇭🇰 香港 01 (Auto)", "[⏎] Toggle / choose node   [a] Add subscription   [m] Mode   [?] Help   [q] Quit"} {
 		if !strings.Contains(text(ui), want) {
 			t.Errorf("the overview lacks %q:\n%s", want, text(ui))
@@ -198,7 +199,9 @@ func TestTUIPages(t *testing.T) {
 	if h := ui.view()[0]; !strings.Contains(h, "\x1b[1mBowel\x1b[0m") {
 		t.Errorf("the name without a theme color: %q", h)
 	}
-	if s := text(ui); !strings.Contains(s, "\x1b[33m● Degraded") || !strings.Contains(s, "▌") || !strings.Contains(s, chosenGround) {
+	if s := text(ui); !strings.Contains(s, "\x1b[33m● Node down") || !strings.Contains(s, "\x1b[1m▌\x1b[0m\x1b[7m●") ||
+		!strings.Contains(s, "\x1b[38;5;243m") ||
+		strings.Contains(s, "\x1b[90m") || strings.Contains(s, "48;5;237") || strings.Contains(s, "48;5;240") {
 		t.Errorf("no colors or no chosen row:\n%q", s)
 	}
 }
@@ -367,6 +370,45 @@ func TestTUIChanges(t *testing.T) {
 	}
 }
 
+// TestTUIPolicy: letting agents do more is typed out, as on the command
+// line, and goes as confirmed; a stricter policy is taken from the list.
+func TestTUIPolicy(t *testing.T) {
+	ui, calls := screen(t)
+	sent := func(want string) bool { return slices.Contains(*calls, want) }
+	keys(ui, "6jj\r") // allowLan, logLevel, mcpPolicy
+	if ui.choose == nil || ui.choose.title != "mcpPolicy" {
+		t.Fatalf("not the policy's list:\n%s", text(ui))
+	}
+	keys(ui, "j\r") // allow
+	if ui.input == nil || !strings.Contains(text(ui), "without asking you. Type allow to confirm") {
+		t.Fatalf("allow was not asked for:\n%s", text(ui))
+	}
+	keys(ui, "y\r")
+	if slices.ContainsFunc(*calls, func(c string) bool { return strings.HasPrefix(c, "update_settings") }) || !strings.Contains(text(ui), "Cancelled: mcpPolicy stays ask") {
+		t.Errorf("y let it through: %v\n%s", *calls, text(ui))
+	}
+	keys(ui, "\rj\rallow\r")
+	if !sent(`update_settings {"changes":{"mcpPolicy":"allow"},"confirmed":true}`) {
+		t.Errorf("typed allow: %v", *calls)
+	}
+	keys(ui, "\rjj\r") // deny: nothing to type
+	if ui.input != nil || !sent(`update_settings {"changes":{"mcpPolicy":"deny"}}`) {
+		t.Errorf("deny: %v", *calls)
+	}
+}
+
+func TestLooser(t *testing.T) {
+	for _, c := range []struct {
+		from, to string
+		want     bool
+	}{{"ask", "allow", true}, {"deny", "ask", true}, {"deny", "allow", true}, {"", "allow", true},
+		{"allow", "ask", false}, {"ask", "deny", false}, {"ask", "ask", false}, {"", "ask", false}, {"ask", "everything", false}} {
+		if got := looser(c.from, c.to); got != c.want {
+			t.Errorf("looser(%q, %q) = %v", c.from, c.to, got)
+		}
+	}
+}
+
 // TestTUIGone: when bowel goes away the screen says so, and comes back
 // when it does.
 func TestTUIGone(t *testing.T) {
@@ -376,12 +418,12 @@ func TestTUIGone(t *testing.T) {
 	ui.c.cl.close()
 	ui.c.cl = nil
 	ui.poll(false)
-	if ui.err == nil || !strings.Contains(text(ui), "bowel isn't running") {
+	if ui.err == nil || !strings.Contains(text(ui), "Bowel isn't running") {
 		t.Fatalf("no word of it:\n%s", text(ui))
 	}
 	ui.c.env.Socket = good
 	ui.poll(false)
-	if ui.err != nil || !strings.Contains(text(ui), "Degraded") {
+	if ui.err != nil || !strings.Contains(text(ui), "Node down") {
 		t.Errorf("it did not come back: %v", ui.err)
 	}
 }

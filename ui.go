@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -30,6 +31,8 @@ import (
 type UI struct {
 	// quitOpen: the dialog saying what quitting will break is up.
 	quitOpen bool
+	// stateOpen: the light's panel, with the issue whole, is up.
+	stateOpen bool
 	// lockAsk is the route group whose exit lock, the first one, waits for
 	// the dialog saying what it does; "" when none does.
 	lockAsk string
@@ -37,10 +40,17 @@ type UI struct {
 	panelCopied time.Time
 	app         *App
 	win         *mygo.Window
-	snap        Snapshot
-	tick        Tick
+	// closes counts the windows ⌘W or Escape put away (hideWindow, closeWin), for the
+	// tests, which have none.
+	closes int
+	snap   Snapshot
+	tick   Tick
 
-	page   string // home, activity, providers
+	page string // home, activity, providers
+	// drop is a backup dropped on the window, waiting for its password.
+	drop dropState
+	// link is a bowel:// link waiting to be confirmed (ui_link.go).
+	link   linkAsk
 	toasts []string
 	// seeing is the list the frame being drawn adds to, drawn each window's
 	// last one, and seen what the app was told of each (watch).
@@ -129,6 +139,9 @@ type pal struct {
 	round         float32
 	glow          ui.Color
 	deco          func(pt *ui.Painter, r ui.Rect, p *pal)
+	// bake has deco painted once into a bitmap that frames draw, for a
+	// texture that costs much to paint (skin_bake.go).
+	bake bool
 	// What a skin may also change, each as every skin had it when left
 	// zero. pick is how what is chosen shows: "" filled or raised,
 	// "bracket" a dashed box with corner brackets and no fill, "block"
@@ -139,10 +152,20 @@ type pal struct {
 	// bracket box, "cross" a crosshair with a boxed name. console is a
 	// terminal's manners: a square switch, the sidebar's icons in gray,
 	// a primary button that can't be pressed as an outline, no halo
-	// around what is filled, and a failure as a solid tag.
+	// around what is filled, and a failure as a solid tag. snow lays snow
+	// on the top edges of the title bar's tabs, its pills and the round
+	// buttons (snowCap). wrap dresses the round primary button as a
+	// present, a gold ribbon round it and a bow on top (giftWrap).
 	pick, tags, marker string
 	caps, console      bool
 	label              string
+	snow, wrap         bool
+	// scene is what the skin sets on the map's ground, over its land and
+	// under the routes, in a map not too small to hold it.
+	scene func(pt *ui.Painter, r ui.Rect, p *pal)
+	// still is set on the copy a window's texture is drawn with while
+	// another window is in use: what moves in it holds still (snowfall).
+	still bool
 }
 
 var lightPal = pal{
@@ -309,10 +332,10 @@ func (p *pal) routeColor(id string) ui.Color {
 // customRouteColors mark the groups the user made, in turn.
 var customRouteColors = []ui.Color{ui.Hex("#d9722b"), ui.Hex("#3f9d4e"), ui.Hex("#b0902a"), ui.Hex("#c44fc0"), ui.Hex("#4f7f9d"), ui.Hex("#a0694a")}
 
-// sans is the face of all text, headlines included: OPPO Sans, bundled
-// (registerFonts), with the system's for what it lacks or when it did not
-// load.
-const sans = "OPPO Sans 4.0, PingFang SC, system-ui"
+// sans is the face of all text, headlines included: Raise Sans, bundled on
+// Windows and Linux (registerFonts), PingFang on a Mac, and the system's for
+// what they lack or when it did not load.
+const sans = "Raise Sans, PingFang SC, system-ui"
 
 // motion is the one curve of the interface (the prototype's cubic-bezier(.32,.86,.22,1)).
 var motion = ui.Animation{Duration: 520 * time.Millisecond, Ease: ui.CubicBezier(.32, .86, .22, 1)}
@@ -331,7 +354,7 @@ func (u *UI) view(c *ui.Context) {
 	}
 	u.toasts = nil
 	u.setupTick()
-	c.OnShortcut(ui.Cmd, ui.KeyW, func() { u.win.Hide() })
+	c.OnShortcut(ui.Cmd, ui.KeyW, u.hideWindow)
 	c.OnShortcut(ui.Cmd, ui.KeyComma, u.openSettings)
 	if !u.setup.on {
 		c.OnShortcut(ui.Cmd, ui.Key1, func() { u.page = "home" })
@@ -373,9 +396,45 @@ func (u *UI) view(c *ui.Context) {
 		if u.setup.on {
 			ui.Box(c.Key("setup")).Absolute().Fill().Background(p.paper).Transition(setupLeave).Children(func() { u.setupPage(c, p) })
 		}
-		skinDeco(c, p)
+		skinDeco(c, p, "window")
 		u.quitDialog(c, p)
 		u.lockDialog(c, p)
+		u.dropDialog(c, p)
+		u.linkDialog(c, p)
+	})
+	// Escape with nothing left to step back from puts the window away, as
+	// its × does. Declared after the pages, whose steps back come first,
+	// and not in the first setup or in a text field, where it would lose
+	// what was typed.
+	if !u.setup.on && !c.FocusTakesText() {
+		escAway(c, u.hideWindow)
+	}
+}
+
+// hideWindow puts the main window away: bowel stays in the tray.
+func (u *UI) hideWindow() {
+	u.closes++
+	if u.win != nil {
+		u.win.Hide()
+	}
+}
+
+// closeWin closes a settings or What's new window, if it is open.
+func (u *UI) closeWin(w *atomic.Pointer[mygo.Window]) {
+	u.closes++
+	if win := w.Load(); win != nil {
+		win.Close()
+	}
+}
+
+// escAway declares Escape as a window's way out: away runs on a press,
+// not on the repeats of one held down, which would carry a step back
+// on through the window it was in.
+func escAway(c *ui.Context, away func()) {
+	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if !c.ShortcutRepeated() {
+			away()
+		}
 	})
 }
 
@@ -401,6 +460,7 @@ func (u *UI) titleBar(c *ui.Context, p *pal) {
 			track.Background(p.hair2)
 		}
 		track.Children(func() {
+			snowCap(c, p, p.r(10))
 			for _, pg := range pages {
 				id := pg.id
 				on := u.page == id
@@ -438,11 +498,20 @@ func stateName(s State) string {
 	case StateOK:
 		return i18n.T("正常", "OK")
 	case StateDegraded:
-		return i18n.T("降级", "Degraded")
+		return i18n.T("部分可用", "Partly working")
 	case StateError:
 		return i18n.T("异常", "Error")
 	}
 	return i18n.T("未接管", "Off")
+}
+
+// stateWord is the light's word: for a partly working state, what is wrong
+// (Issue.Short), since 部分可用 alone doesn't say.
+func stateWord(s State, is *Issue) string {
+	if s == StateDegraded && is != nil && is.Short != "" {
+		return is.Short
+	}
+	return stateName(s)
 }
 
 func (u *UI) stateColor(p *pal) ui.Color {
@@ -457,10 +526,50 @@ func (u *UI) stateColor(p *pal) ui.Color {
 	return p.faint
 }
 
+// statePill is the one light and its word. With an issue it is a button:
+// the title bar's line shortens to fit, and a click shows it whole, with
+// its detail and its action.
 func (u *UI) statePill(c *ui.Context, p *pal) {
-	ui.Row(c).Gap(6).Padding(4, 11).Radius(p.r(999)).Background(p.hair2).Children(func() {
-		ui.Box(c).Size(7, 7).Radius(p.r(4)).Background(u.stateColor(p)).Transition(ui.ElementTransition{Colors: true})
-		p.word(c, stateName(u.snap.State)).FontSize(12).FontWeight(600).TextColor(p.ink2)
+	is := u.snap.Issue
+	if is == nil || u.snap.State == StateOff {
+		u.stateOpen = false
+	}
+	pill := ui.ButtonBase(c.Key("state")).Padding(4, 11).Radius(p.r(999)).Background(p.hair2).Shrink(0)
+	if is != nil && u.snap.State != StateOff {
+		if pill.Hovered() || u.stateOpen {
+			pill.Background(p.hover)
+		}
+		pill.Tooltip(i18n.T("查看原因", "See why")).OnClick(func() { u.stateOpen = !u.stateOpen })
+	} else {
+		pill.Cursor(ui.CursorDefault)
+	}
+	pill.Children(func() {
+		snowCap(c, p, 999)
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(7, 7).Radius(p.r(4)).Background(u.stateColor(p)).Transition(ui.ElementTransition{Colors: true})
+			p.word(c, stateWord(u.snap.State, u.snap.Issue)).FontSize(12).FontWeight(600).TextColor(p.ink2)
+		})
+	})
+	if is == nil {
+		return
+	}
+	ui.PopoverBase(c.Key("state-why"), pill, &u.stateOpen, func(panel ui.Element) {
+		panel.AttachTo(pill, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).
+			Padding(14, 16).Radius(p.r(12)).Background(p.sheet).Border(1, p.hair).Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, .14)).
+			Width(320)
+		ui.Column(c).Gap(8).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(7, 7).Radius(p.r(4)).Background(u.stateColor(p)).Shrink(0)
+				p.word(c, stateWord(u.snap.State, is)).FontSize(12).FontWeight(600).TextColor(p.mute)
+			})
+			ui.Text(c, is.Text).FontSize(13.5).FontWeight(600).TextColor(p.ink)
+			if is.Detail != "" {
+				ui.Text(c, is.Detail).FontSize(12.5).LineHeight(1.45).TextColor(p.ink2)
+			}
+			if is.Action != "" {
+				ui.Row(c).Gap(14).Margin(4, 0, 0, 0).Children(func() { u.issueButtons(c, p, is) })
+			}
+		})
 	})
 }
 
@@ -496,32 +605,45 @@ func (u *UI) notice(c *ui.Context, p *pal) {
 				} else {
 					t.Tooltip(is.Text)
 				}
-				if is.Action != "" {
-					busy := (is.Action == "retake" || is.Action == "tun-update") && u.pending(is.Action)
-					label := is.Label
-					if busy && is.Action == "retake" {
-						label = i18n.T("正在重新接管…", "Retaking…")
-					} else if busy && u.snap.Settings.Tun && u.snap.Takeover.Tun.Detail != "" { // the missing rule, not a stale core
-						label = i18n.T("正在授权…", "Authorizing…")
-					} else if busy {
-						label = i18n.T("正在更新…", "Updating…")
-					}
-					ui.ButtonBase(c).Shrink(0).Padding(5, 6).Margin(-5, -6).OnClick(func() { u.issueAction(is.Action) }).Children(func() {
-						shimmer(ui.Text(c, label).FontSize(12.5).FontWeight(600).Underline().TextColor(p.ink).NoWrap(), busy, p)
-					})
-				}
-				if id, ok := strings.CutPrefix(is.Action, "fix:"); ok {
-					ui.ButtonBase(c.Key("all-auto")).Shrink(0).Padding(5, 6).Margin(-5, -6).OnClick(func() {
-						u.changePolicy(id, func(q *routes.Policy) { q.Mode, q.Regions, q.Providers, q.ExceptProviders, q.Nodes = routes.ModeAuto, nil, nil, false, nil })
-					}).Children(func() {
-						ui.Text(c, i18n.T("改用全部节点自动", "Use all nodes")).FontSize(12.5).FontWeight(600).Underline().TextColor(p.ink).NoWrap()
-					})
-				}
+				u.issueButtons(c, p, is)
 			})
 	})
 }
 
+// issueButtons are an issue's actions, in the title bar's line and in the
+// panel the light opens.
+func (u *UI) issueButtons(c *ui.Context, p *pal, is *Issue) {
+	if is.Action != "" {
+		busy := (is.Action == "retake" || is.Action == "tun-update" || is.Action == authorizeNet) && u.pending(is.Action)
+		label := is.Label
+		if busy && is.Action == "retake" {
+			label = i18n.T("正在重新接管…", "Retaking…")
+		} else if busy && is.Action == authorizeNet {
+			label = i18n.T("正在授权…", "Authorizing…")
+		} else if busy && u.snap.Settings.Tun && u.snap.Takeover.Tun.Detail != "" { // the missing rule, not a stale core
+			label = i18n.T("正在授权…", "Authorizing…")
+		} else if busy {
+			label = i18n.T("正在更新…", "Updating…")
+		}
+		ui.ButtonBase(c).Shrink(0).Padding(5, 6).Margin(-5, -6).OnClick(func() { u.issueAction(is.Action) }).Children(func() {
+			shimmer(ui.Text(c, label).FontSize(12.5).FontWeight(600).Underline().TextColor(p.ink).NoWrap(), busy, p)
+		})
+	}
+	if id, ok := strings.CutPrefix(is.Action, "fix:"); ok {
+		ui.ButtonBase(c.Key("all-auto")).Shrink(0).Padding(5, 6).Margin(-5, -6).OnClick(func() {
+			u.changePolicy(id, func(q *routes.Policy) {
+				q.Mode, q.Regions = routes.ModeAuto, nil
+				q.Providers, q.ExceptProviders = nil, false
+				q.Nodes, q.ExceptNodes = nil, false
+			})
+		}).Children(func() {
+			ui.Text(c, i18n.T("改用全部节点自动", "Use all nodes")).FontSize(12.5).FontWeight(600).Underline().TextColor(p.ink).NoWrap()
+		})
+	}
+}
+
 func (u *UI) issueAction(action string) {
+	u.stateOpen = false
 	switch action {
 	case "retake":
 		u.do(u.app.retake)
@@ -529,6 +651,8 @@ func (u *UI) issueAction(action string) {
 		u.do(u.app.updateTun)
 	case "take-dns":
 		u.do(u.app.takeDNSNow)
+	case authorizeNet:
+		u.do(u.app.authorizeNetsetup)
 	case "activity":
 		u.page = "activity"
 	case "providers":
@@ -555,6 +679,24 @@ func (u *UI) openSite(action string) bool {
 	return true
 }
 
+// projectURL is bowel's repository: its source, issues and releases.
+const projectURL = "https://github.com/21stware/bowel"
+
+// docsURL is the user guide at bowel.dev: the Chinese one for either
+// Chinese, the English one otherwise.
+func docsURL() string {
+	if strings.HasPrefix(i18n.Lang(), "zh") {
+		return "https://bowel.dev/docs/"
+	}
+	return "https://bowel.dev/en/docs/"
+}
+
+// openWeb is openURL, which tests swap out so as not to open a browser.
+var openWeb = openURL
+
+// browse opens one of bowel's own websites in the default browser.
+func (u *UI) browse(url string) { u.do(func() error { return openWeb(url) }) }
+
 // fixRoute opens where a broken group's strategy can be changed: its card
 // when already on 路由组, otherwise its expansion on 代理.
 func (u *UI) fixRoute(id string) {
@@ -565,7 +707,7 @@ func (u *UI) fixRoute(id string) {
 	}
 	u.page = "home"
 	u.home.query, u.home.region, u.home.picking = "", "", ""
-	if id == routes.Default {
+	if id == u.heroRoute() { // the hero shows it
 		u.home.x, u.home.sub = "hero", ""
 	} else {
 		u.home.x, u.home.sub = "routes", id
@@ -633,6 +775,10 @@ func pill(c *ui.Context, p *pal, label string, primary bool) ui.Element {
 		b.Border(1, p.hair)
 	}
 	return b.Children(func() {
+		snowCap(c, p, 999)
+		if primary {
+			giftWrap(c, p)
+		}
 		col := p.ink
 		if primary {
 			col = p.onAccent
@@ -805,15 +951,20 @@ func failWord(refused bool) string {
 	return i18n.T("超时", "Timeout")
 }
 
+// delayColor is a node's delay: green up to 200 ms, yellow up to 500, red
+// beyond that or when the test failed. Cross-border routes answer in the
+// 100–250 ms range as a rule, so a lower green left nearly every working
+// node looking like a problem; the CLI's table has always used these two
+// numbers (internal/cli/render.go, delayCell).
 func delayColor(p *pal, ms int, tested bool) ui.Color {
 	switch {
 	case !tested:
 		return p.mute
 	case ms <= 0:
 		return p.signal
-	case ms < 120:
+	case ms < 200:
 		return p.good
-	case ms < 250:
+	case ms < 500:
 		return p.warn
 	}
 	return p.signal
@@ -987,6 +1138,22 @@ func placeName(n NodeView) string {
 		return i18n.T("定位中", "Locating")
 	}
 	return i18n.T("位置未知", "Unknown location")
+}
+
+// exitNet is a measured exit's IP and the network it belongs to, e.g.
+// "203.0.113.7 · AS13335 Cloudflare, Inc."; "" until there is an IP.
+func exitNet(l Located) string {
+	if l.IP == "" {
+		return ""
+	}
+	s := l.IP
+	if l.ASN != 0 {
+		s += fmt.Sprintf(" · AS%d", l.ASN)
+		if l.Org != "" {
+			s += " " + l.Org
+		}
+	}
+	return s
 }
 
 // locTag is the small label saying how a place is known.

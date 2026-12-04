@@ -9,6 +9,7 @@ import (
 	"context"
 	"log"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/oboo/moho/internal/gateway"
@@ -29,10 +30,8 @@ var osTun = struct {
 	install   func(src, dst string) error
 	needsRule func(dst string) bool                           // Linux: the polkit rule for the core's resolvectl is missing or another device's
 	linkDNS   func(ctx context.Context) (pointed, known bool) // Linux: whether systemd-resolved has DNS servers for the TUN device
-	failure   func() string                                   // Windows: why the last installation stopped half way
-	note      func(dst string) string                         // Windows: what an installation that was made lacks
 	firewall  func() bool                                     // Linux: ufw or firewalld may drop what comes back on the TUN device
-}{tun.Installed, tun.InstallStep, tun.Admin, tun.Install, tun.NeedsRule, tun.LinkDNS, tun.Failure, tun.FallbackNote, gateway.TunFirewall}
+}{tun.Installed, tun.InstallStep, tun.Admin, tun.Install, tun.NeedsRule, tun.LinkDNS, gateway.TunFirewall}
 
 // gwProbe is what the last look at the gateway found.
 type gwProbe struct {
@@ -46,13 +45,42 @@ type gwProbe struct {
 // gatewayPrompt is what the administrator dialog says when it is shown
 // for the gateway, with or without TUN's installation.
 func gatewayPrompt() string {
-	return i18n.T("bowel 需要授权以启用网关模式（只需一次）", "bowel needs authorization to turn on gateway mode (only once)")
+	return i18n.T("Bowel 需要授权以启用网关模式（只需一次）", "Bowel needs authorization to turn on gateway mode (only once)")
 }
 
 // gatewayOn is whether the gateway should be in effect: wanted, and TUN
 // in effect (takeover on, TUN wanted and installed).
 func (a *App) gatewayOn(s settings.Settings) bool {
 	return s.Gateway && a.takeoverOn(s) && s.Tun && osTun.installed(a.tunBin) && a.tunFault.Load() == nil
+}
+
+// stunLAN is the network the gateway serves, for the lines that block
+// STUN to leave its devices alone (core.Input.GatewayLAN). It is looked up
+// only when those lines are there with the gateway on: zero otherwise, and
+// when the LAN can't be read, which the core takes as every private range.
+func (a *App) stunLAN(s settings.Settings) netip.Prefix {
+	if !s.BlockSTUN || s.Mode != "rule" || !a.gatewayOn(s) {
+		return netip.Prefix{}
+	}
+	if _, lan, ok := osDHCP.lan(a.gw.System().Network()); ok {
+		return lan
+	}
+	return netip.Prefix{}
+}
+
+// gatewayAddr is this machine's address on the gateway's LAN, for the
+// resolver to listen on (core.Input.GatewayAddr), zero with the gateway
+// off or no LAN found. It is kept, so that the gateway's probe can tell
+// when the address changed under the config.
+func (a *App) gatewayAddr(s settings.Settings) netip.Addr {
+	var addr netip.Addr
+	if a.gatewayOn(s) {
+		addr, _ = netip.ParseAddr(a.gw.System().Network().IP)
+	}
+	a.mu.Lock()
+	a.gwAddr = addr
+	a.mu.Unlock()
+	return addr
 }
 
 // setGateway turns gateway mode on or off. On needs TUN, so it turns TUN
@@ -177,7 +205,16 @@ func (a *App) probeGateway() {
 	a.tendAuto()
 	a.mu.Lock()
 	a.gwProbe = pr
+	moved := pr.net.IP != "" && a.gwAddr.IsValid() && pr.net.IP != a.gwAddr.String()
 	a.mu.Unlock()
+	// The resolver listens on the address the config was built with
+	// (core.Input.GatewayAddr): when the LAN gave this machine another,
+	// the config follows it.
+	if moved {
+		if err := a.applyConfigIfChanged(); err != nil {
+			log.Println("gateway: following the LAN address:", err)
+		}
+	}
 }
 
 // probeSoon looks again in the background, at most every 4 seconds and

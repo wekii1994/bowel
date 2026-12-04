@@ -38,6 +38,9 @@ type Policy struct {
 	// node keeps its name; none is every node Regions and Providers allow.
 	// A range is all three at once.
 	Nodes []string `json:"nodes,omitempty"`
+	// ExceptNodes turns Nodes around: the nodes it lists are left out and
+	// every other one Regions and Providers allow is used.
+	ExceptNodes bool `json:"exceptNodes,omitempty"`
 	// DownloadEvery makes ModeAuto choose by download speed instead of
 	// delay: every so many hours the nodes of the range that answer
 	// fastest download a test file, and the fastest download is used until
@@ -68,6 +71,15 @@ func (p Policy) FromProvider(id string) bool {
 // Scoped says whether the automatic group picks from less than every node.
 func (p Policy) Scoped() bool { return len(p.Regions) > 0 || len(p.Providers) > 0 || len(p.Nodes) > 0 }
 
+// PicksAllow says whether a node may be picked for ModeAuto: none picked
+// allows every one, and ExceptNodes leaves the listed ones out.
+func (p Policy) PicksAllow(name string) bool {
+	if len(p.Nodes) == 0 {
+		return true
+	}
+	return slices.Contains(p.Nodes, name) != p.ExceptNodes
+}
+
 func (p Policy) clone() Policy {
 	p.Regions, p.Providers, p.Nodes, p.Order = slices.Clone(p.Regions), slices.Clone(p.Providers), slices.Clone(p.Nodes), slices.Clone(p.Order)
 	return p
@@ -93,6 +105,9 @@ type ServiceConf struct {
 	Group    string   `json:"group,omitempty"`    // where it lives; "" is a built-in's own group
 	Off      bool     `json:"off,omitempty"`      // switched off: its traffic falls through
 	OffRules []string `json:"offRules,omitempty"` // a built-in's rules switched off
+	// ResolveRules are a built-in's rules of addresses that look a name up
+	// to match (UserRule.Resolve), by their text.
+	ResolveRules []string `json:"resolveRules,omitempty"`
 	// Source makes a Custom service a rule set: its rules come from this
 	// link or file (internal/ruleset), and its id names the set.
 	Source string `json:"source,omitempty"`
@@ -120,6 +135,7 @@ func (p Plan) Clone() Plan {
 	}
 	for i := range p.Services {
 		p.Services[i].OffRules = slices.Clone(p.Services[i].OffRules)
+		p.Services[i].ResolveRules = slices.Clone(p.Services[i].ResolveRules)
 	}
 	return p
 }
@@ -243,7 +259,7 @@ func (p Plan) findService(id string) ServiceConf {
 // tidy forgets a built-in's entry once nothing differs.
 func (p *Plan) tidy() {
 	p.Services = slices.DeleteFunc(p.Services, func(s ServiceConf) bool {
-		return !s.Custom && s.Group == "" && !s.Off && len(s.OffRules) == 0
+		return !s.Custom && s.Group == "" && !s.Off && len(s.OffRules) == 0 && len(s.ResolveRules) == 0
 	})
 }
 
@@ -295,11 +311,12 @@ func Build(p Plan, users []UserRule) []Route {
 		if cf.Off {
 			moved[out[i].ID] = true
 		}
-		s := Service{ID: b.id, Name: b.name, Group: out[i].ID, Builtin: true, Off: cf.Off,
-			Changed: cf.Off || out[i].ID != b.group || len(cf.OffRules) > 0}
+		s := Service{ID: b.id, Name: b.name, Group: out[i].ID, Builtin: true, Off: cf.Off, Except: slices.Clone(b.except),
+			Changed: cf.Off || out[i].ID != b.group || len(cf.OffRules) > 0 || len(cf.ResolveRules) > 0}
 		for _, text := range b.rules {
 			r := ruleOf(text)
 			r.Builtin, r.Off = true, slices.Contains(cf.OffRules, text)
+			r.Resolve = Resolvable(r.Kind) && slices.Contains(cf.ResolveRules, text)
 			s.Rules = append(s.Rules, r)
 		}
 		out[i].Services = append(out[i].Services, s)
@@ -328,7 +345,7 @@ func Build(p Plan, users []UserRule) []Route {
 		if j < 0 {
 			j = len(list) - 1 // 我添加的
 		}
-		list[j].Rules = append(list[j].Rules, Rule{Text: u.Mihomo(), Kind: u.Kind, Value: u.Value})
+		list[j].Rules = append(list[j].Rules, Rule{Text: u.Mihomo(), Kind: u.Kind, Value: u.Value, Resolve: u.Resolve && Resolvable(u.Kind)})
 		if list[j].Builtin {
 			list[j].Changed = true
 		}
@@ -392,19 +409,28 @@ type Line struct {
 	Route string
 	Mine  bool
 	Set   string // the id of the rule set this line stands for, if it does
+	// Resolve has the core look a name up to match the line, a rule of
+	// addresses (UserRule.Resolve); Text says no-resolve all the same.
+	Resolve bool
+}
+
+// Core is the line as the core is given it: Text, without no-resolve
+// where the line resolves.
+func (l Line) Core() string {
+	if l.Resolve {
+		return strings.TrimSuffix(l.Text, ",no-resolve")
+	}
+	return l.Text
 }
 
 // RuleSetProvider is the name of a rule set's rule-provider in the core.
 func RuleSetProvider(id string) string { return "rs-" + id }
 
-// rank orders rules so that there is no priority to manage: the more
-// specific rule goes first. A whole name, then longer suffixes, longer
-// keywords, the built-in domain lists, longer address prefixes, the
-// built-in address lists.
-//
-// A rule for an application goes before them all: it says where that
-// program's traffic goes, all of it, and after the domain rules it would
-// keep only what no service knows.
+// rank orders the rules of one route group: an application's first, then
+// a whole name, longer suffixes, longer keywords, GeoSite lists, longer
+// address prefixes, GeoIP lists. A group's rules all have its exit, so
+// this only says which of them a connection is put down to; which group
+// takes it is the list's order alone (Lines).
 func rank(text string) (class, length int) {
 	kind, rest, _ := strings.Cut(text, ",")
 	value, _, _ := strings.Cut(rest, ",")
@@ -444,37 +470,56 @@ func Listed(all []Route) []Route {
 	return append(out, last...)
 }
 
-// Lines are all rules in the order the core tries them. Of two equally
-// specific rules the user's goes first, then the routes' as they are
-// listed (Listed).
+// Lines are all rules in the order the core tries them, which is the order
+// of the list (Listed): route group by route group from the top, the
+// default route last, before MATCH. The first group with a rule that
+// matches takes the connection. Nothing else counts: not how specific a
+// rule is, whose it is or what kind; a broad rule in a group above a
+// narrow one in a group below comes first (Shadowed tells of those).
 //
-// A rule set's lines can't be sorted in by how specific they are, so with
-// one in use the order is the user's rules, the sets, what ships; the sets
-// go as listed, by their route and then their place in it, which the user
-// arranges (MoveGroup, MoveRuleSet). Without a set nothing changes for
-// anybody.
+// Inside a group every rule has its exit, so their order there changes
+// nothing about where traffic goes, only which rule a connection is put
+// down to: the user's, then the exceptions of its services (to the
+// default route, Service.Except), what ships, the more specific first,
+// and its rule sets in their place in it.
 func Lines(all []Route, users []UserRule) []Line {
-	var mine, sets, shipped []Line
-	for _, u := range users {
-		if slices.ContainsFunc(all, func(r Route) bool { return r.ID == u.Route }) {
-			mine = append(mine, Line{Text: u.Mihomo(), Route: u.Route, Mine: true})
-		}
-	}
+	var out []Line
 	for _, r := range Listed(all) {
-		for _, t := range r.Rules {
-			shipped = append(shipped, Line{Text: t, Route: r.ID})
+		var mine, shipped []Line
+		for _, u := range users {
+			if u.Route == r.ID {
+				mine = append(mine, Line{Text: u.Mihomo(), Route: r.ID, Mine: true, Resolve: u.Resolve && Resolvable(u.Kind)})
+			}
+		}
+		out = append(out, sorted(mine)...)
+		var resolving []string
+		for _, s := range r.Services {
+			for _, l := range s.Live() {
+				if l.Builtin && l.Resolve {
+					resolving = append(resolving, l.Text)
+				}
+			}
 		}
 		for _, s := range r.Services {
-			if s.Source != "" && !s.Off {
-				sets = append(sets, Line{Text: "RULE-SET," + RuleSetProvider(s.ID) + ",no-resolve", Route: r.ID, Set: s.ID})
+			for _, t := range s.ExceptLines() {
+				out = append(out, Line{Text: t, Route: Default})
+			}
+		}
+		for _, t := range r.Rules {
+			shipped = append(shipped, Line{Text: t, Route: r.ID, Resolve: slices.Contains(resolving, t)})
+		}
+		out = append(out, sorted(shipped)...)
+		for _, s := range r.Services {
+			if liveSet(s) {
+				out = append(out, Line{Text: "RULE-SET," + RuleSetProvider(s.ID) + ",no-resolve", Route: r.ID, Set: s.ID})
 			}
 		}
 	}
-	if len(sets) == 0 {
-		return sorted(append(mine, shipped...))
-	}
-	return slices.Concat(sorted(mine), sets, sorted(shipped))
+	return out
 }
+
+// liveSet says whether s is a rule set in use.
+func liveSet(s Service) bool { return s.Source != "" && !s.Off }
 
 func sorted(lines []Line) []Line {
 	slices.SortStableFunc(lines, func(a, b Line) int {
@@ -757,6 +802,59 @@ func (p *Plan) DeleteGroup(users []UserRule, id, to string) bool {
 	return true
 }
 
+// DropGroup removes group id as DeleteGroup does, except that what the
+// user put in it goes instead of moving: their rules there and the
+// services they made in it. Only its built-in services move to group to.
+// It returns users without those rules, the ids of the services it took
+// out (a rule set's file can go with it), and whether it did.
+func (p *Plan) DropGroup(users []UserRule, id, to string) ([]UserRule, []string, bool) {
+	if fixedGroup(id) || id == to || p.group(to) == nil || p.group(id) == nil {
+		return users, nil, false
+	}
+	var gone []string
+	for _, r := range Build(*p, users) {
+		if r.ID != id {
+			continue
+		}
+		for _, s := range r.Services {
+			if !s.Builtin && !s.Mine {
+				gone = append(gone, s.ID)
+				users = p.RemoveService(users, s.ID)
+			}
+		}
+	}
+	users = slices.DeleteFunc(users, func(u UserRule) bool { return u.Route == id })
+	p.DeleteGroup(users, id, to)
+	return users, gone, true
+}
+
+// Own counts what the user put in group r, which DropGroup takes out with
+// it: their rules there and the services they made in it.
+func Own(r Route, users []UserRule) (rules, services int) {
+	for _, u := range users {
+		if u.Route == r.ID {
+			rules++
+		}
+	}
+	for _, s := range r.Services {
+		if !s.Builtin && !s.Mine {
+			services++
+		}
+	}
+	return rules, services
+}
+
+// OwnLabel offers to delete what Own counted along with its group.
+func OwnLabel(rules, services int) string {
+	switch {
+	case services == 0:
+		return fmt.Sprintf(i18n.T("连同我加的 %d 条规则一起删除", "Also delete my rules in it (%d)"), rules)
+	case rules == 0:
+		return fmt.Sprintf(i18n.T("连同我加的 %d 个服务一起删除", "Also delete my services in it (%d)"), services)
+	}
+	return fmt.Sprintf(i18n.T("连同我加的 %d 条规则、%d 个服务一起删除", "Also delete my rules (%d) and services (%d) in it"), rules, services)
+}
+
 // place records that service id lives in group to.
 func (p *Plan) place(id, to string) {
 	cf := p.service(id)
@@ -829,6 +927,17 @@ func (p *Plan) RenameService(id, name string) {
 func (p *Plan) ToggleService(id string) {
 	cf := p.service(id)
 	cf.Off = !cf.Off
+	p.tidy()
+}
+
+// SetResolve says whether a built-in service's rule of addresses, by its
+// text, looks a name up to match (UserRule.Resolve).
+func (p *Plan) SetResolve(id, text string, on bool) {
+	cf := p.service(id)
+	cf.ResolveRules = slices.DeleteFunc(cf.ResolveRules, func(t string) bool { return t == text })
+	if on {
+		cf.ResolveRules = append(cf.ResolveRules, text)
+	}
 	p.tidy()
 }
 

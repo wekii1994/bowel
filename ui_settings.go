@@ -25,6 +25,7 @@ import (
 	"github.com/oboo/moho/internal/devnet"
 	"github.com/oboo/moho/internal/i18n"
 	"github.com/oboo/moho/internal/settings"
+	"github.com/oboo/moho/internal/uwploop"
 )
 
 type settingsUI struct {
@@ -36,7 +37,9 @@ type settingsUI struct {
 	over   *settings.Settings
 	seq    int
 	fields map[string]*optField
-	toasts []string
+	// closing: the window is closing, and the edits it held are being kept.
+	closing bool
+	toasts  []string
 	// section is the page the sidebar has chosen.
 	section string
 	// query is the sidebar's search; while it holds words the pane shows
@@ -47,6 +50,12 @@ type settingsUI struct {
 	// litRun counts the jumps, so that each plays its flash anew.
 	lit    *optLight
 	litRun uint64
+	// uwp is how many of Windows' packaged apps may reach the proxy, nil
+	// until read; uwpReading while it is (ui_uwp.go).
+	uwp        *uwploop.Status
+	uwpReading bool
+	// rec is the global shortcut being recorded (ui_hotkey.go).
+	rec hotkeyRec
 	// busy lists the actions running, by their button's key.
 	busy map[string]bool
 	// opened counts the times a test's UI, which has no app and so no
@@ -78,7 +87,11 @@ func (u *UI) openSettings() {
 	u.set.win.Store(w)
 	w.OnClosed(func() {
 		u.set.win.CompareAndSwap(w, nil)
-		u.set.fields = nil // edits not kept are dropped with the window
+		if !u.app.isQuitting() {
+			u.keepEdits() // closing the window is done with the field too
+		}
+		u.set.fields = nil
+		u.endHotkeyRec()
 		u.app.syncDock()
 	})
 	u.app.syncDock()
@@ -106,12 +119,17 @@ func (u *UI) settingsToast(msg string) {
 	u.settingsUpdate(func() { u.set.toasts = append(u.set.toasts, msg) })
 }
 
-// optField is a text option's edit: what is typed, and its focus; for a
-// list, its entries and the saved ones they started from.
+// optField is a text option's edit: what is typed, its focus, whether it
+// had the focus last frame, and how to keep the edit should the window
+// close before the field is left; for a list, its entries and the saved
+// ones they started from.
 type optField struct {
 	text       string
 	h          ui.Handle
+	editing    bool
+	keep       func()
 	list, base []string
+	init       bool
 }
 
 func (s *settingsUI) field(key string) *optField {
@@ -199,12 +217,28 @@ func (u *UI) settingsView(c *ui.Context) {
 		c.Toast(m)
 	}
 	u.set.toasts = nil
-	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
-		if w := u.set.win.Load(); w != nil {
-			w.Close()
-		}
-	})
-	c.OnShortcut(ui.Cmd, ui.KeyF, func() { u.set.findH.Focus(c) })
+	// While a shortcut is recorded its keys are the recording's, ⌘W too;
+	// Escape ends the recording.
+	if !u.set.rec.on {
+		c.OnShortcut(ui.Cmd, ui.KeyW, func() { u.closeWin(&u.set.win) })
+		c.OnShortcut(ui.Cmd, ui.KeyF, func() { u.set.findH.Focus(c) })
+	}
+	// Escape clears a search, then closes the window as ⌘W does; not in a
+	// text field, whose edit is kept only as the focus leaves it. The
+	// search field, focused, clears itself on Escape.
+	if !c.FocusTakesText() {
+		escAway(c, func() {
+			if u.set.rec.on { // as the recording takes it, when the click came in this frame
+				u.endHotkeyRec()
+				return
+			}
+			if u.set.query != "" {
+				u.set.query = ""
+				return
+			}
+			u.closeWin(&u.set.win)
+		})
+	}
 	sec := u.settingsSection()
 	words := searchWords(u.set.query)
 	title, scroll := sec.name(), sec.id
@@ -215,7 +249,7 @@ func (u *UI) settingsView(c *ui.Context) {
 		u.settingsSidebar(c, p)
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
 			// The pane's title, in the title bar, which it drags by.
-			ui.Row(c).Height(max(c.TitleBar().Height, 50)).Shrink(0).Padding(0, 26).Gap(12).AlignItems(ui.Center).DragWindow().Children(func() {
+			ui.Row(c).Height(max(c.TitleBar().Height, 50)).Shrink(0).Padding(0, c.TitleBar().Right+26, 0, 26).Gap(12).AlignItems(ui.Center).DragWindow().Children(func() {
 				disp(ui.Text(c, title), p).FontSize(17).FontWeight(700).TextColor(p.ink).Grow(1)
 				if busy := u.pending("settings"); busy {
 					shimmer(ui.Text(c, i18n.T("正在应用…", "Applying…")).FontSize(12).FontWeight(500).TextColor(p.mute), busy, p)
@@ -234,7 +268,7 @@ func (u *UI) settingsView(c *ui.Context) {
 				}
 			})
 		})
-		skinDeco(c, p)
+		skinDeco(c, p, "settings")
 	})
 }
 
@@ -267,6 +301,7 @@ func init() {
 		{"geo", "GeoData", "GeoData", icon(`<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/>`), (*UI).geoSection},
 		{"controller", "外部控制", "Controller", icon(`<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/>`), (*UI).controllerSection},
 		{"mcp", "MCP", "MCP", icon(`<path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M9 13v2M15 13v2"/>`), (*UI).mcpSection},
+		{"backup", "备份与恢复", "Backup & restore", icon(`<path d="M7 18a4 4 0 0 1 0-8 5.5 5.5 0 0 1 10.6-1.5A4 4 0 0 1 18 18"/><path d="M12 19v-6"/><path d="m9 15 3-3 3 3"/>`), (*UI).backupSection},
 		{"about", "关于", "About", icon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>`), (*UI).aboutSection},
 	}
 }
@@ -572,7 +607,7 @@ func sectionNote(c *ui.Context, p *pal, s string) {
 }
 
 func (u *UI) generalSection(c *ui.Context, p *pal, s settings.Settings) {
-	sectionNote(c, p, i18n.T("bowel 自己的偏好", "bowel's own preferences"))
+	sectionNote(c, p, i18n.T("Bowel 自己的偏好", "Bowel's own preferences"))
 	optRow(c, p, i18n.T("语言", "Language"), i18n.T("界面使用的语言", "The language of the interface"), func() {
 		names := make([]string, len(i18n.Languages))
 		for i, l := range i18n.Languages {
@@ -592,6 +627,9 @@ func (u *UI) generalSection(c *ui.Context, p *pal, s settings.Settings) {
 			}
 		})
 	})
+	u.optSwitch(c, p, "skinmotion", i18n.T("皮肤动效", "Skin motion"),
+		i18n.T("飘雪、闪烁的彩灯这类会动的装饰；关掉后静止不动，不再占用 CPU", "Decorations that move, as falling snow and twinkling lights; off, they hold still and use no CPU"),
+		!s.SkinStill, func(s *settings.Settings, on bool) { s.SkinStill = !on })
 	optRow(c, p, i18n.T("外观", "Appearance"), i18n.T("浅色、深色，或跟随 Mac 的设置", "Light, dark, or as the Mac is set"), func() {
 		if f := skinByID(s.Skin).fixed(); f != "" {
 			word := i18n.T("这款皮肤只有深色", "This skin is dark only")
@@ -641,7 +679,11 @@ func (u *UI) generalSection(c *ui.Context, p *pal, s settings.Settings) {
 			u.setOpt(func(s *settings.Settings) { s.Accent = v })
 		}).Margin(0, 0, 0, 6)
 	})
-	optRow(c, p, i18n.T("开机启动", "Open at login"), i18n.T("登录 Mac 时自动打开 bowel", "Open bowel when you log in to this Mac"), func() {
+	loginDesc := loginLabel(runtime.GOOS)
+	if u.snap.LoginNeedsAdmin && u.snap.OpenAtLogin {
+		loginDesc = loginAdminNote()
+	}
+	optRow(c, p, i18n.T("开机启动", "Open at login"), loginDesc, func() {
 		on := u.snap.OpenAtLogin
 		if toggle(c.Key("login"), p, &on).Label(i18n.T("开机启动", "Open at login")).Changed() {
 			u.snap.OpenAtLogin = on // shown at once; the next snapshot says what the system did
@@ -655,6 +697,7 @@ func (u *UI) generalSection(c *ui.Context, p *pal, s settings.Settings) {
 			}
 		}
 	})
+	u.hotkeyOption(c, p, s)
 	u.optSwitch(c, p, "hidden", i18n.T("静默启动", "Start hidden"), i18n.T("开机启动时只留在菜单栏，不打开窗口", "When opened at login, stay in the menu bar without a window"), s.StartHidden,
 		func(s *settings.Settings, on bool) { s.StartHidden = on })
 	title, desc := traySpeedLabel(runtime.GOOS)
@@ -674,6 +717,24 @@ func (u *UI) generalSection(c *ui.Context, p *pal, s settings.Settings) {
 func traySpeedTwoLinesLabel() (title, desc string) {
 	return i18n.T("网速分两行显示", "Show the speed on two lines"),
 		i18n.T("上传在上、下载在下，在菜单栏里占的宽度更窄", "Upload on top and download below, which takes less room in the menu bar")
+}
+
+// loginLabel is what 开机启动 does, in the words of the system.
+func loginLabel(goos string) string {
+	switch goos {
+	case "windows":
+		return i18n.T("登录 Windows 时自动打开 Bowel", "Open Bowel when you sign in to Windows")
+	case "linux":
+		return i18n.T("登录桌面时自动打开 Bowel", "Open Bowel when you log in to the desktop")
+	}
+	return i18n.T("登录 Mac 时自动打开 Bowel", "Open Bowel when you log in to this Mac")
+}
+
+// loginAdminNote is said in place of loginLabel when Windows won't start
+// bowel at login because the program is marked to run as administrator.
+func loginAdminNote() string {
+	return i18n.T("bowel.exe 设成了以管理员身份运行，Windows 登录时会跳过它。在 bowel.exe 的属性 › 兼容性中取消勾选「以管理员身份运行此程序」，「更改所有用户的设置」里也要取消",
+		"bowel.exe is set to run as administrator, so Windows skips it at sign-in. In bowel.exe’s Properties › Compatibility, clear “Run this program as an administrator”, under “Change settings for all users” too")
 }
 
 // traySpeedLabel names the option that puts the rates by the menu bar icon,
@@ -730,8 +791,8 @@ func (u *UI) skinCard(c *ui.Context, p *pal, k *skin, on bool) {
 				})
 			})
 			if sp.deco != nil {
-				deco := sp.deco
-				ui.Box(c).Absolute().Fill().IgnoreInput(true).Draw(func(pt *ui.Painter, r ui.Rect) { deco(pt, r, &sp) })
+				place := "pick-" + k.id
+				ui.Box(c).Absolute().Fill().IgnoreInput(true).Draw(func(pt *ui.Painter, r ui.Rect) { paintTexture(pt, r, &sp, place) })
 			}
 		})
 		ui.Row(c).Gap(6).Padding(0, 2, 2, 2).AlignItems(ui.Center).Children(func() {
@@ -787,7 +848,7 @@ func (u *UI) inboundSection(c *ui.Context, p *pal, s settings.Settings) {
 	if gatewaySupported() && u.gatewayShownOn() && !searching() {
 		ui.Column(c).Padding(10, 0, 12, 0).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).Children(func() { u.gatewayGuide(c, p, u.settingsToast) })
 	}
-	lan := i18n.T("同一网络里的设备可以把 bowel 当代理用", "Devices on the same network can use bowel as their proxy")
+	lan := i18n.T("同一网络里的设备可以把 Bowel 当代理用", "Devices on the same network can use Bowel as their proxy")
 	if s.AllowLan && u.snap.Takeover.LanAddr != "" {
 		lan = i18n.T("其他设备连 ", "Other devices connect to ") + u.snap.Takeover.LanAddr
 	}
@@ -814,6 +875,7 @@ func (u *UI) inboundSection(c *ui.Context, p *pal, s settings.Settings) {
 			u.setOpt(func(s *settings.Settings) { s.Bypass = v })
 		})
 	})
+	u.uwpRow(c, p)
 }
 
 // ipv6Note says what the IPv6 setting does, and what Auto is doing now.
@@ -963,6 +1025,11 @@ func (u *UI) dnsSection(c *ui.Context, p *pal, s settings.Settings) {
 			u.setOpt(func(s *settings.Settings) { s.ProxyNameservers = v })
 		})
 	})
+	optWide(c, p, i18n.T("节点域名策略", "Policy for node names"), i18n.T("域名=服务器，只用来解析这些节点的地址，如 +.example.com=https://dns.example/dns-query；其余节点照旧", "domain=server, only for these nodes' addresses, as +.example.com=https://dns.example/dns-query; other nodes stay as they are"), func() {
+		u.optList(c, p, "proxypolicy", i18n.T("节点域名策略", "Policy for node names"), s.ProxyNameserverPolicy, func(v []string) {
+			u.setOpt(func(s *settings.Settings) { s.ProxyNameserverPolicy = v })
+		})
+	})
 	optWide(c, p, i18n.T("直连域名服务器", "Servers for direct connections"), i18n.T("解析走直连的域名；留空用上游服务器，写 system 用系统的 DNS", "Resolve names that connect directly; empty uses the upstream servers, system the system's DNS"), func() {
 		u.optList(c, p, "directns", i18n.T("直连域名服务器", "Servers for direct connections"), s.DirectNameservers, func(v []string) {
 			u.setOpt(func(s *settings.Settings) { s.DirectNameservers = v })
@@ -1050,8 +1117,11 @@ func (u *UI) tunSection(c *ui.Context, p *pal, s settings.Settings) {
 			u.setOpt(func(s *settings.Settings) { s.TunMTU = v })
 		})
 	})
-	if osDNS.supported {
-		u.optSwitch(c, p, "sysdns", i18n.T("接管系统 DNS", "Take over system DNS"), i18n.T("TUN 开着时把各网络服务的 DNS 设为 223.5.5.5 等公网地址，让查询进 TUN；关闭 TUN 或退出时还原", "While TUN is on, set every network service's DNS to public addresses such as 223.5.5.5, so that queries enter TUN; put back when TUN goes off or bowel quits"), !s.TunKeepDNS,
+	if osDNS.firewall {
+		u.optSwitch(c, p, "sysdns", i18n.T("接管系统 DNS", "Take over system DNS"), i18n.T("TUN 开着时用防火墙挡住发往其他 DNS 服务器（如路由器）的查询，让查询都进 TUN；内核停下时一起撤掉。会顺带打开严格路由", "While TUN is on, the firewall stops queries to other DNS servers (as the router's), so that they all enter TUN; gone when the core stops. Turns on strict route with it"), !s.TunKeepDNS,
+			func(s *settings.Settings, on bool) { s.TunKeepDNS = !on })
+	} else if osDNS.supported {
+		u.optSwitch(c, p, "sysdns", i18n.T("接管系统 DNS", "Take over system DNS"), i18n.T("TUN 开着时把各网络服务的 DNS 设为 223.5.5.5 等公网地址，让查询进 TUN；关闭 TUN 或退出时还原", "While TUN is on, set every network service's DNS to public addresses such as 223.5.5.5, so that queries enter TUN; put back when TUN goes off or Bowel quits"), !s.TunKeepDNS,
 			func(s *settings.Settings, on bool) { s.TunKeepDNS = !on })
 	}
 	optWide(c, p, i18n.T("DNS 劫持", "DNS hijack"), i18n.T("发到这些地址的 DNS 查询交给 mihomo，如 any:53", "DNS queries to these addresses go to mihomo, as any:53"), func() {
@@ -1095,7 +1165,7 @@ func (u *UI) controllerSection(c *ui.Context, p *pal, s settings.Settings) {
 	own := u.snap.ControllerTCP
 	note := i18n.T("给 metacubexd、yacd 等网页面板一个控制接口", "A controller for web dashboards such as metacubexd and yacd")
 	if own != "" {
-		note = i18n.T("bowel 的控制接口这次改用了 TCP（", "bowel's own controller runs on TCP this time (") + own + i18n.T("），这里的设置暂不生效", "), so these do not apply")
+		note = i18n.T("Bowel 的控制接口这次改用了 TCP（", "Bowel's own controller runs on TCP this time (") + own + i18n.T("），这里的设置暂不生效", "), so these do not apply")
 	}
 	sectionNote(c, p, note)
 	optRow(c, p, i18n.T("地址", "Address"), i18n.T("如 127.0.0.1:9090；留空关闭。0.0.0.0 会让局域网也能控制，要设密钥", "As 127.0.0.1:9090; empty is off. 0.0.0.0 lets the LAN control it too, so set a secret"), func() {
@@ -1122,7 +1192,7 @@ func (u *UI) aboutSection(c *ui.Context, p *pal, _ settings.Settings) {
 		ui.Row(c).AlignItems(ui.Center).Gap(14).Padding(4, 0, 18, 0).Children(func() {
 			logoTile(c, p, 56)
 			ui.Column(c).Gap(2).Children(func() {
-				ui.Text(c, "bowel").FontSize(21).FontWeight(700).TextColor(p.ink)
+				ui.Text(c, "Bowel").FontSize(21).FontWeight(700).TextColor(p.ink)
 				ui.Text(c, moho).FontSize(12.5).TextColor(p.mute)
 			})
 		})
@@ -1139,17 +1209,25 @@ func (u *UI) aboutSection(c *ui.Context, p *pal, _ settings.Settings) {
 			if path == "" {
 				path = "—"
 			}
-			kv(c, p, [][2]string{
+			rows := [][2]string{
 				{i18n.T("内核版本", "Core version"), ver},
 				{i18n.T("内核状态", "Core state"), state},
 				{i18n.T("运行配置", "Running config"), path},
 				{i18n.T("代理内核", "Proxy core"), i18n.T("mihomo · GPL-3.0 · 不提供任何担保 · 许可证随应用附带，源码见 github.com/21stware/bowel/releases", "mihomo · GPL-3.0 · no warranty · license included in the app, source at github.com/21stware/bowel/releases")},
-				{i18n.T("界面字体", "Interface font"), i18n.T("OPPO Sans 4.0 · © OPPO 广东移动通信有限公司，依 OPPO Sans 字体许可使用", "OPPO Sans 4.0 · © Guangdong OPPO Mobile Telecommunications Corp., Ltd., used under the OPPO Sans font license")},
-			})
+			}
+			if runtime.GOOS != "darwin" { // a Mac draws with its own PingFang
+				rows = append(rows, [2]string{i18n.T("界面字体", "Interface font"), i18n.T("Raise Sans · 由 Figtree 与思源黑体合成 · SIL OFL 1.1 · 许可证随应用附带", "Raise Sans · made from Figtree and Noto Sans SC · SIL OFL 1.1 · license included in the app")})
+			}
+			rows = append(rows, [2]string{i18n.T("网络归属数据", "Network data"), i18n.T("本产品包含 MaxMind 制作的 GeoLite2 数据，来自 https://www.maxmind.com。", "This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.")})
+			kv(c, p, rows)
 		})
 	}
+	optRow(c, p, i18n.T("项目主页", "Project"), i18n.T("源码、问题反馈和新版本在 GitHub 上，使用说明在 bowel.dev", "Source, issues and releases are on GitHub; the user guide is at bowel.dev"), func() {
+		btn(c.Key("github"), p, "GitHub").OnClick(func() { u.browse(projectURL) })
+		btn(c.Key("docs"), p, i18n.T("使用指南", "User guide")).OnClick(func() { u.browse(docsURL()) })
+	})
 	u.updateRow(c, p)
-	optRow(c, p, i18n.T("运行配置", "Running config"), i18n.T("bowel 生成、mihomo 正在用的配置文件", "The config file bowel writes and mihomo runs on"), func() {
+	optRow(c, p, i18n.T("运行配置", "Running config"), i18n.T("Bowel 生成、mihomo 正在用的配置文件", "The config file Bowel writes and mihomo runs on"), func() {
 		btn(c.Key("reveal"), p, revealLabel()).OnClick(func() {
 			if u.app != nil {
 				go func() {
@@ -1160,12 +1238,11 @@ func (u *UI) aboutSection(c *ui.Context, p *pal, _ settings.Settings) {
 			}
 		})
 	})
-	optRow(c, p, i18n.T("恢复默认", "Restore defaults"), i18n.T("内核的选项回到 bowel 的默认；端口、局域网、接管和语言不变", "The core's options go back to bowel's defaults; the port, LAN, takeover and language stay"), func() {
+	optRow(c, p, i18n.T("恢复默认", "Restore defaults"), i18n.T("内核的选项回到 Bowel 的默认；端口、局域网、接管和语言不变", "The core's options go back to Bowel's defaults; the port, LAN, takeover and language stay"), func() {
 		btn(c.Key("reset"), p, i18n.T("恢复默认", "Restore defaults")).OnClick(func() {
 			u.setOpt((*settings.Settings).ResetCore)
 		})
 	})
-	u.backupRows(c, p)
 }
 
 // ---- Parts ----
@@ -1258,9 +1335,12 @@ func (u *UI) optSelect(c *ui.Context, p *pal, key, label string, values, labels 
 func (u *UI) optText(c *ui.Context, p *pal, key, label, saved string, width float32, commit func(string)) ui.Element {
 	f := u.set.field(key)
 	focused := f.h.Focused(c)
-	if !focused {
+	// The frame the focus leaves on is no longer focused, but still holds
+	// the edit for FocusLeft to keep: the saved value comes back after it.
+	if !focused && !f.editing {
 		f.text = saved
 	}
+	f.editing = focused
 	in := ui.TextInput(c.Key(key), &f.text).Bind(&f.h).Label(label).Padding(5, 9).Radius(p.r(7)).
 		Background(p.card).Border(1, p.hair).FontSize(12.5).Font("SF Mono, Menlo")
 	if width > 0 {
@@ -1271,10 +1351,28 @@ func (u *UI) optText(c *ui.Context, p *pal, key, label, saved string, width floa
 	if focused {
 		in.BorderColor(p.ink)
 	}
-	if (in.Submitted() || in.FocusLeft()) && strings.TrimSpace(f.text) != saved {
+	changed := strings.TrimSpace(f.text) != saved
+	f.keep = nil
+	if (in.Submitted() || in.FocusLeft()) && changed {
 		commit(f.text)
+	} else if focused && changed {
+		f.keep = func() { commit(f.text) }
 	}
 	return in
+}
+
+// keepEdits keeps the edit of the field that has the focus, as leaving it
+// would: the window is closing, and with it the field.
+func (u *UI) keepEdits() {
+	u.set.closing = true
+	defer func() { u.set.closing = false }()
+	for _, f := range u.set.fields {
+		if f.keep != nil {
+			keep := f.keep
+			f.keep = nil
+			keep()
+		}
+	}
 }
 
 // optNumber is a whole-number option, kept as optText keeps text, with
@@ -1283,7 +1381,9 @@ func (u *UI) optNumber(c *ui.Context, p *pal, key, label string, saved int, unit
 	u.optText(c, p, key, label, strconv.Itoa(saved), 76, func(v string) {
 		n, err := strconv.Atoi(strings.TrimSpace(v))
 		if err != nil {
-			c.Toast(label + i18n.T("要是整数", " must be a whole number"))
+			if !u.set.closing { // no window left to say it in
+				c.Toast(label + i18n.T("要是整数", " must be a whole number"))
+			}
 			return
 		}
 		if n != saved {

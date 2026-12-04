@@ -62,7 +62,7 @@ type activityUI struct {
 	route  string // route id, "" for all
 	app    string // app name, "" or actAllApps() for all
 	net    string // actAllNet, "TCP" or "UDP"
-	sort   string // rate, down, up, dur ("" is rate)
+	sort   string // rate, down, up, dur, app, host, rule or exit ("" is rate)
 	asc    bool
 	open   string // the connection whose detail shows
 
@@ -282,6 +282,25 @@ func (u *UI) actFilter(now time.Time) []Conn {
 			out = append(out, c)
 		}
 	}
+	if words := u.actWords(a.sort); words != nil {
+		// What a column of words shows, without case; a row that shows
+		// nothing there goes last either way.
+		w := make(map[string]string, len(out))
+		for _, c := range out {
+			w[c.ID] = strings.ToLower(words(c))
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			wi, wj := w[out[i].ID], w[out[j].ID]
+			switch {
+			case (wi == "") != (wj == ""):
+				return wj == ""
+			case wi != wj:
+				return wi < wj == a.asc
+			}
+			return out[i].Start.After(out[j].Start) // newest first among equals
+		})
+		return out
+	}
 	key := func(c Conn) float64 {
 		switch a.sort {
 		case "down":
@@ -301,6 +320,22 @@ func (u *UI) actFilter(now time.Time) []Conn {
 		return out[i].Start.After(out[j].Start) // newest first among equals
 	})
 	return out
+}
+
+// actWords is the text a column of words sorts its rows by, as the row
+// shows it, or nil for a column of numbers.
+func (u *UI) actWords(key string) func(Conn) string {
+	switch key {
+	case "app":
+		return func(c Conn) string { return c.App }
+	case "host":
+		return actTarget
+	case "rule":
+		return u.actRuleWord
+	case "exit":
+		return func(c Conn) string { return u.actRouteName(c) + " · " + actNode(c) }
+	}
+	return nil
 }
 
 // sig names the filter, so an armed 断开筛选结果 disarms when it changes.
@@ -398,7 +433,11 @@ func (u *UI) activityPage(c *ui.Context, p *pal) {
 	if actIsAllApps(a.app) { // also after the language changed
 		a.app = actAllApps()
 	}
-	c.OnWindowShortcut(0, ui.KeyEscape, func() { a.open = "" })
+	// Escape closes an open connection's detail; with none open it puts
+	// the window away (view).
+	if a.open != "" {
+		c.OnWindowShortcut(0, ui.KeyEscape, func() { a.open = "" })
+	}
 	ui.Column(c).Fill().Children(func() {
 		u.actHead(c, p)
 		if u.tick.AppsUnknown {
@@ -652,16 +691,16 @@ type actCol struct {
 	w      float32 // a fixed width, or 0 to share by grow
 	grow   float32
 	min    float32
-	end    bool
+	end    bool // numbers: aligned right, and sorted largest first
 }
 
 var actCols = []actCol{
 	{w: 12},
-	{zh: "应用", en: "App", w: 72},
-	{zh: "目标", en: "Target", grow: 1.45, min: 150},
+	{zh: "应用", en: "App", sort: "app", w: 72},
+	{zh: "目标", en: "Target", sort: "host", grow: 1.45, min: 150},
 	{zh: "协议", en: "Net", w: 36},
-	{zh: "命中规则", en: "Rule", grow: 1.2, min: 100},
-	{zh: "路由 · 出口", en: "Route · Exit", grow: 1.2, min: 120},
+	{zh: "命中规则", en: "Rule", sort: "rule", grow: 1.2, min: 100},
+	{zh: "路由 · 出口", en: "Route · Exit", sort: "exit", grow: 1.2, min: 120},
 	{zh: "速率", en: "Rate", sort: "rate", w: 76, end: true},
 	{zh: "下载", en: "Down", sort: "down", w: 66, end: true},
 	{zh: "上传", en: "Up", sort: "up", w: 66, end: true},
@@ -697,7 +736,7 @@ func (u *UI) actTable(c *ui.Context, p *pal) {
 	if !u.snap.Takeover.On && len(a.conns) > 0 {
 		ui.Row(c).Gap(10).Padding(8, 26).Background(p.hair2).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(7, 7).Radius(p.r(4)).Background(p.faint)
-			ui.Text(c, i18n.T("bowel 现在没有接管流量，只有代理指向 bowel 端口的应用会出现在这里。", "bowel is not taking over traffic; only apps pointed at its port show up here.")).FontSize(12).TextColor(p.ink2).Grow(1)
+			ui.Text(c, i18n.T("Bowel 现在没有接管流量，只有代理指向 Bowel 端口的应用会出现在这里。", "Bowel is not taking over traffic; only apps pointed at its port show up here.")).FontSize(12).TextColor(p.ink2).Grow(1)
 			btn(c, p, i18n.T("去代理开启 →", "Turn on in Proxy →")).OnClick(func() { u.page = "home" })
 		})
 	}
@@ -715,11 +754,16 @@ func (u *UI) actTable(c *ui.Context, p *pal) {
 			if on {
 				label += map[bool]string{true: " ↑", false: " ↓"}[a.asc]
 			}
-			b := ui.ButtonBase(c.Key("sort:" + key)).Row().Justify(ui.End).OnClick(func() {
+			// Words sort A to Z first, numbers largest first.
+			words, justify := !col.end, ui.End
+			if words {
+				justify = ui.Start
+			}
+			b := ui.ButtonBase(c.Key("sort:" + key)).Row().Justify(justify).OnClick(func() {
 				if on {
 					a.asc = !a.asc
 				} else {
-					a.sort, a.asc = key, false
+					a.sort, a.asc = key, words
 				}
 			})
 			actCell(b, i).Children(func() {
@@ -743,12 +787,12 @@ func (u *UI) actTable(c *ui.Context, p *pal) {
 			if !u.snap.Takeover.On && len(a.conns) == 0 {
 				// Only when nothing was observed: a connection the first fetch
 				// has yet to list, or traffic a moment ago, went through bowel.
-				head := i18n.T("流量现在不经过 bowel", "Traffic isn’t going through bowel")
+				head := i18n.T("流量现在不经过 Bowel", "Traffic isn’t going through Bowel")
 				if u.trafficSeen() {
-					head = i18n.T("现在没有经过 bowel 的连接", "No connections through bowel right now")
+					head = i18n.T("现在没有经过 Bowel 的连接", "No connections through Bowel right now")
 				}
 				ui.Text(c, head).FontSize(17).FontWeight(700).TextColor(p.ink2)
-				ui.Text(c, i18n.T("开启接管后，经过 bowel 的连接会显示在这里。", "Turn on Takeover, and connections through bowel show up here.")).FontSize(12.5).TextColor(p.mute)
+				ui.Text(c, i18n.T("开启接管后，经过 Bowel 的连接会显示在这里。", "Turn on Takeover, and connections through Bowel show up here.")).FontSize(12.5).TextColor(p.mute)
 				btn(c, p, i18n.T("去代理开启 →", "Turn on in Proxy →")).Margin(10, 0, 0, 0).OnClick(func() { u.page = "home" })
 				return
 			}
@@ -1141,12 +1185,12 @@ func (u *UI) actDevList(c *ui.Context, p *pal) {
 			ui.Box(c).Width(10).Shrink(0)
 		})
 		for _, d := range devs {
-			open := a.devOpen == d.IP
-			row := ui.ButtonBase(c.Key("dev-"+d.IP)).Padding(9, 4).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).OnClick(func() {
+			open := a.devOpen == devKey(d)
+			row := ui.ButtonBase(c.Key("dev-"+devKey(d))).Padding(9, 4).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).OnClick(func() {
 				if open {
 					a.devOpen = ""
 				} else {
-					a.devOpen = d.IP
+					a.devOpen = devKey(d)
 				}
 			})
 			if row.Hovered() || open {
@@ -1160,6 +1204,7 @@ func (u *UI) actDevList(c *ui.Context, p *pal) {
 					}
 					ui.Box(c).Size(7, 7).Radius(p.r(3.5)).Background(dot).Shrink(0)
 					dispIn(ui.Text(c, deviceTitle(d)), p, name).FontSize(15).FontWeight(600).TextColor(name).Grow(1).Basis(0).MinWidth(0).MaxLines(1).Ellipsis("…")
+					actDevRouteTag(c, p, d) // ui_gateway_devices.go
 					ui.Text(c, d.IP).Font(actMono).FontSize(11.5).FontFeatures("tnum").TextColor(p.ink2).Width(actDevCols[0]).Shrink(0).NoWrap()
 					via := i18n.T("手动", "Manual")
 					if d.Via == "auto" {
@@ -1197,7 +1242,8 @@ func deviceNow(d DeviceView) string {
 
 // actDevEvents is when a device came and went, newest first.
 func (u *UI) actDevEvents(c *ui.Context, p *pal, d DeviceView) {
-	ui.Column(c.Key("dev-ev-"+d.IP)).Gap(3).Padding(9, 18, 12, 23).Background(p.paper2).BorderWidth(0, 0, 1, 0).BorderColor(p.hair).Children(func() {
+	ui.Column(c.Key("dev-ev-"+devKey(d))).Gap(3).Padding(9, 18, 12, 23).Background(p.paper2).BorderWidth(0, 0, 1, 0).BorderColor(p.hair).Children(func() {
+		u.actDevRoute(c, p, d) // ui_gateway_devices.go
 		if d.MAC != "" {
 			ui.Text(c, d.MAC).Font(actMono).FontSize(11).TextColor(p.faint).Selectable().Margin(0, 0, 3, 0)
 		}

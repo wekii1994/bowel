@@ -67,6 +67,9 @@ type Snapshot struct {
 	ConfigPath string            `json:"configPath"`
 	// OpenAtLogin: Moho is a login item.
 	OpenAtLogin bool `json:"openAtLogin"`
+	// LoginNeedsAdmin: on Windows the program is marked to run as
+	// administrator, and Windows then skips it at login.
+	LoginNeedsAdmin bool `json:"loginNeedsAdmin,omitempty"`
 	// ControllerTCP is Moho's own controller address when it fell back to
 	// TCP; the dashboards' controller is then that one.
 	ControllerTCP string `json:"controllerTcp,omitempty"`
@@ -126,9 +129,14 @@ type UpdateView struct {
 type Issue struct {
 	Level string `json:"level"` // warn, error
 	Text  string `json:"text"`  // short: it sits in the title bar
+	// Short names the state for this issue, in place of the word for a
+	// partly working state, which says nothing of what is wrong: 节点不通,
+	// 订阅快到期. A few words: it is the light's word.
+	Short string `json:"short,omitempty"`
 	// Detail says more, on hover.
 	Detail string `json:"detail,omitempty"`
 	// Action is what the button does: "retake", "activity", "providers",
+	// "authorize-net" (lets macOS's proxy and DNS be changed: issue 189),
 	// "fix:<route id>", "site:<url>" (opens a provider's website), "".
 	Action string `json:"action"`
 	Label  string `json:"label"`
@@ -148,6 +156,9 @@ type Entry struct {
 	// (TUN needs its one-time authorisation), error (Detail says why).
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
+	// Asking is TUN's alone, on Windows: the UAC prompt of a start of its
+	// core waits for an answer.
+	Asking bool `json:"asking,omitempty"`
 }
 
 type Takeover struct {
@@ -237,6 +248,17 @@ type DeviceView struct {
 	Up     int64         `json:"up"`
 	Seen   time.Time     `json:"seen,omitzero"`
 	Events []DeviceEvent `json:"events"`
+	// Route is the route group all its traffic goes to, a route of its own
+	// (app_gateway_devices.go), and RouteName that group's name; "" when it
+	// follows the rules as every device does. Bypass: it is left out of the
+	// gateway. Away: its route waits for it, its address being another
+	// device's now.
+	Route     string `json:"route,omitempty"`
+	RouteName string `json:"routeName,omitempty"`
+	Bypass    bool   `json:"bypass,omitempty"`
+	Away      bool   `json:"away,omitempty"`
+	// Note is what to know of its route now: what it still waits for.
+	Note string `json:"note,omitempty"`
 }
 
 // DeviceEvent is a device coming or going, newest first in a list.
@@ -312,6 +334,10 @@ type Located struct {
 	Place  *Place `json:"place,omitempty"`
 	Source string `json:"source"`
 	IP     string `json:"ip,omitempty"`
+	// ASN and Org are the network the measured IP belongs to, e.g. 13335
+	// and "Cloudflare, Inc."; 0 and "" while that isn't known.
+	ASN uint32 `json:"asn,omitempty"`
+	Org string `json:"org,omitempty"`
 }
 
 type NodeView struct {
@@ -326,6 +352,7 @@ type NodeView struct {
 	Delay   int     `json:"delay"`
 	Tested  bool    `json:"tested"`
 	Refused bool    `json:"refused,omitempty"` // the test failed by the site's refusal (NodeTest)
+	Error   string  `json:"error,omitempty"`   // why the test failed, when known (NodeTest)
 	History []int   `json:"history"`
 	Where   Located `json:"where"`
 	// Ping is how long the node's server takes to answer this computer, in
@@ -341,23 +368,31 @@ type NodeView struct {
 	// name: the node cannot connect. "" when it dials by itself, or through
 	// something that is there.
 	MissingDialer string `json:"missingDialer,omitempty"`
+	// Composite says it is a composite node: it has no ping of its own.
+	Composite bool `json:"composite,omitempty"`
+	// Entry is a composite node's entry as it is now, by what people read:
+	// the node a new connection goes out through. "" when not known.
+	Entry string `json:"entry,omitempty"`
 }
 
 // NodeTest is how a node did on a route's main target. Refused: the test
 // failed because the site answered and turned the node away, as the sites
 // that say so by their status do (routes.Expected), not because nothing
-// answered.
+// answered. Error is why a test that failed otherwise did, once that is
+// known: "dns", its server's name did not resolve; "tcp", it did, and the
+// node still did not answer.
 type NodeTest struct {
-	Delay   int   `json:"delay"`
-	Tested  bool  `json:"tested"`
-	Refused bool  `json:"refused,omitempty"`
-	History []int `json:"history"`
+	Delay   int    `json:"delay"`
+	Tested  bool   `json:"tested"`
+	Refused bool   `json:"refused,omitempty"`
+	Error   string `json:"error,omitempty"`
+	History []int  `json:"history"`
 }
 
 // On is the node with the delays it has on a route's main target.
 func (n NodeView) On(route string) NodeView {
 	if t, ok := n.Routes[route]; ok {
-		n.Delay, n.Tested, n.Refused, n.History = t.Delay, t.Tested, t.Refused, t.History
+		n.Delay, n.Tested, n.Refused, n.Error, n.History = t.Delay, t.Tested, t.Refused, t.Error, t.History
 	}
 	return n
 }
@@ -411,6 +446,22 @@ type ProviderView struct {
 	Warn string `json:"warn,omitempty"`
 	// Routing is about the groups and rules its content brings, if any.
 	Routing ProviderRouting `json:"routing"`
+	// Chain is what a composite node is made of; nil for any other kind.
+	// Its problem, if any, is Error.
+	Chain *ChainView `json:"chain,omitempty"`
+	// NamesUnresolved: most of its nodes that failed did so because their
+	// servers' names did not resolve; its names may need its own DNS.
+	NamesUnresolved bool `json:"namesUnresolved,omitempty"`
+}
+
+// ChainView is a composite node's two segments.
+type ChainView struct {
+	Landing     string `json:"landing"`               // the landing node's name
+	LandingFrom string `json:"landingFrom,omitempty"` // its provider's id, "" for a link pasted in
+	LandingKind string `json:"landingKind,omitempty"` // ss, hysteria2, …
+	EntryFrom   string `json:"entryFrom"`             // the entry's provider's id
+	EntryName   string `json:"entryName"`             // and its name
+	Entry       string `json:"entry,omitempty"`       // the entry node's name; "" the fastest
 }
 
 // ProviderRouting is the routing a provider's content brings with it.

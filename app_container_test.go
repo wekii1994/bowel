@@ -185,6 +185,86 @@ func TestHealthText(t *testing.T) {
 	}
 }
 
+// TestContainerExec: in a container every command comes through `docker
+// exec`, which leaves an agent's environment behind, so a command is the
+// user's only with a person's terminal behind it, as `docker exec -it`
+// gives. Without one (an agent's `docker exec bowel bowel …`, or its retry
+// with -t, whose terminal is 0×0) it reads freely and its changes follow
+// the policy, as an agent's do.
+func TestContainerExec(t *testing.T) {
+	t.Setenv(containerEnv, "1")
+	person, answer := false, ""
+	a, asks, run := cliAppAsking(t, func(string) (string, error) {
+		if !person {
+			return "", cli.ErrNoTerminal
+		}
+		return answer, nil
+	}, &person)
+	if _, err := a.settings.Update(func(s *settings.Settings) { s.Language = "en" }); err != nil {
+		t.Fatal(err)
+	}
+	i18n.Set("en")
+	mode, policy := func() string { return a.settings.Get().Mode }, func() string { return a.settings.Get().Policy() }
+	why := "through `docker exec` with no terminal counts as an agent's"
+
+	// No person's terminal: reading as ever, a change as the policy says,
+	// and listed among the agents'.
+	setPolicy(t, a, "deny")
+	if code, out, errOut := run("", "status"); code != 0 || out == "" {
+		t.Errorf("status: %d %q", code, errOut)
+	}
+	code, _, errOut := run("", "mode", "global")
+	if code != cli.ExitFail || mode() != "rule" || !strings.Contains(errOut, why) || !strings.Contains(errOut, "not to let agents make changes") {
+		t.Errorf("deny let an unattended command through: %d, mode %s, %q", code, mode(), errOut)
+	}
+	if ch := agentChanges(); len(ch) == 0 || ch[0].Outcome != "denied" {
+		t.Errorf("the refusal is not listed: %+v", ch)
+	}
+	if code, _, errOut := run("", "config", "export", t.TempDir()+"/x.bowel"); code != cli.ExitFail || !strings.Contains(errOut, "Only the user can export") || !strings.Contains(errOut, "docker exec -it") {
+		t.Errorf("an unattended export: %d %q", code, errOut)
+	}
+	setPolicy(t, a, "ask") // the daemon refuses; here the stand-in says no
+	if code, _, _ := run("", "mode", "global"); code != cli.ExitFail || mode() != "rule" || *asks != 1 {
+		t.Errorf("ask: %d, mode %s, asks %d", code, mode(), *asks)
+	}
+	setPolicy(t, a, "allow")
+	if code, _, errOut := run("", "mode", "global"); code != 0 || mode() != "global" {
+		t.Errorf("allow: %d %q", code, errOut)
+	}
+	// The policy is not its to change, either way.
+	for _, to := range []string{"ask", "deny"} {
+		if code, _, _ := run("", "settings", "set", "mcpPolicy", to); code != cli.ExitFail || policy() != "allow" {
+			t.Errorf("an unattended command set the policy to %s: %d", to, code)
+		}
+	}
+	setPolicy(t, a, "ask")
+	if code, _, errOut := run("", "settings", "set", "mcpPolicy", "allow"); code != cli.ExitFail || policy() != "ask" || !strings.Contains(errOut, "Only the user can let agents do more") {
+		t.Errorf("an unattended command let agents do more: %d %q", code, errOut)
+	}
+
+	// A person's terminal: the user's, not asked, whatever the policy.
+	person = true
+	setPolicy(t, a, "deny")
+	if code, _, errOut := run("", "mode", "direct"); code != 0 || mode() != "direct" {
+		t.Errorf("docker exec -it: %d %q", code, errOut)
+	}
+	answer = "allow\n"
+	if code, _, errOut := run("", "settings", "set", "mcpPolicy", "allow"); code != 0 || policy() != "allow" {
+		t.Errorf("docker exec -it, allow typed: %d %q", code, errOut)
+	}
+	if *asks != 1 {
+		t.Errorf("the user's commands asked: %d", *asks)
+	}
+
+	// Outside a container a command is the user's, terminal or not.
+	t.Setenv(containerEnv, "")
+	person = false
+	setPolicy(t, a, "deny")
+	if code, _, errOut := run("", "mode", "rule"); code != 0 || mode() != "rule" {
+		t.Errorf("no container: %d %q", code, errOut)
+	}
+}
+
 // TestHealthCommand: `bowel health` exits 1 while the core isn't running,
 // and 1 when no bowel answers.
 func TestHealthCommand(t *testing.T) {

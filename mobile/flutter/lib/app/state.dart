@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData, MissingPluginException;
+import 'package:flutter/services.dart' show Clipboard, ClipboardData, MissingPluginException, PlatformException;
 import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState, BuildContext, Element, GlobalKey, NavigatorState, TextEditingController, Widget, WidgetsBinding;
 
 import 'core.dart';
@@ -55,6 +55,10 @@ class AppState extends ChangeNotifier {
   bool searching = false, testing = false;
   String nodeQuery = '';
 
+  /// How the node picker orders its nodes: 'delay' (fastest first) or
+  /// 'name'. Kept while the app runs, across routes.
+  String nodeSort = 'delay';
+
   var routes = [
     RouteCfg('default', '其他流量', '香港 03 IPLC', auto: true),
     RouteCfg('ai', 'AI 服务', '洛杉矶 VPS'),
@@ -84,6 +88,18 @@ class AppState extends ChangeNotifier {
   bool vpnOnDemand = false;
   String vpnExcluded = '';
 
+  /// Android: the app's card is kept out of Recents, so a phone that
+  /// force-stops what "clear all" clears leaves the VPN running.
+  bool hideFromRecents = false;
+
+  /// Whether the VPN comes back by itself after a restart or an update of
+  /// bowel, if it was on then. Read by the Android host's boot receiver.
+  bool restoreOnBoot = true;
+
+  /// Android: what keeps the VPN running in the background, as last asked
+  /// (后台保活); null until then, and elsewhere.
+  KeepAliveStatus? keepAlive;
+
   // activity
   bool showLog = false, paused = false;
   String filter = 'all', routeFilter = '', netFilter = '', sortBy = 'time', logFilter = 'all';
@@ -109,6 +125,9 @@ class AppState extends ChangeNotifier {
 
   /// Whether a rule can name an app: on Android 10 and later.
   bool appRules = false;
+
+  /// The port the proxy is shared with the LAN on; 0 when it isn't.
+  int lan = 0;
 
   /// The provider whose own routing is in use, without its groups (the
   /// 路由组 page has those); null with bowel's.
@@ -137,6 +156,10 @@ class AppState extends ChangeNotifier {
   /// Whether the board's lines bend, as the logo's do.
   bool twisted = false;
 
+  /// 皮肤动效 off: what moves in a skin, Christmas's snow and lights, holds
+  /// still. The desktop's skinStill; like it, this phone's own, in no backup.
+  bool skinStill = false;
+
   /// What each route carried in the last 7 and 30 days. Sample data has none.
   Map<String, int>? weekBytes, monthBytes;
 
@@ -154,7 +177,10 @@ class AppState extends ChangeNotifier {
     appearance = prefs['appearance'] ?? appearance;
     accent = prefs['accent'] ?? accent;
     twisted = prefs['borders'] == 'twisted';
+    skinStill = prefs['skinStill'] == '1';
     vpnOnDemand = prefs['vpnOnDemand'] == '1';
+    hideFromRecents = prefs['hideFromRecents'] == '1';
+    restoreOnBoot = prefs['restoreOnBoot'] != '0';
     vpnExcluded = prefs['vpnExcluded'] ?? '';
     updateDismissed = prefs['updateDismissed'] ?? '';
     final ps = double.tryParse(prefs['pageScale'] ?? '');
@@ -162,6 +188,7 @@ class AppState extends ChangeNotifier {
       pageScale = ps.clamp(0.6, 1.2);
     }
     appVersion = await Shell.instance.appVersion();
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) keepAlive = await Shell.instance.keepAliveStatus();
     setup = prefs['setupDone'] == '1' ? 0 : 1;
     notifyListeners();
   }
@@ -264,7 +291,11 @@ class AppState extends ChangeNotifier {
   Future<void> _setVPN(bool want) async {
     set(() => pending = 'take');
     try {
-      await Core.instance.setVPN(want);
+      final started = await Core.instance.setVPN(want);
+      if (!started) {
+        set(() => pending = null);
+        return;
+      }
     } catch (e) {
       set(() => pending = null);
       _toast(Core.message(e));
@@ -485,6 +516,23 @@ class AppState extends ChangeNotifier {
     set(() => vpnOnDemand = want);
   }
 
+  /// The activity hides its card as soon as the preference is set.
+  void setHideFromRecents(bool want) {
+    Shell.instance.setPref('hideFromRecents', want ? '1' : '0');
+    set(() => hideFromRecents = want);
+  }
+
+  /// Asks again: the user may have changed it in the system's settings.
+  Future<void> refreshKeepAlive() async {
+    final s = await Shell.instance.keepAliveStatus();
+    if (s != null) set(() => keepAlive = s);
+  }
+
+  void setRestoreOnBoot(bool want) {
+    Shell.instance.setPref('restoreOnBoot', want ? '1' : '0');
+    set(() => restoreOnBoot = want);
+  }
+
   /// The packages 不走 bowel 的 App keeps out of the VPN, as saved: the running VPN
   /// has them from its next start, and then no rule sees their traffic.
   Set<String> get excludedApps => {for (final s in vpnExcluded.split(',')) if (s.isNotEmpty) s};
@@ -576,12 +624,36 @@ class AppState extends ChangeNotifier {
 
   // ---- Providers ----
 
-  Future<bool> addProvider(String input) async {
+  Future<bool> addProvider(String input) async => await addLink(input) == null;
+
+  /// Shows what a bowel://add-provider link asks to add, and adds it with
+  /// addLink once confirmed (pages/providers.dart linkSheet); set by main.
+  void Function(String url, String host)? onAddLink;
+
+  /// The bowel:// link Android opened the app with, if any. Any web page can
+  /// open one, so it is only shown here: nothing is added until confirmed.
+  Future<void> takeLink() async {
+    final raw = await Shell.instance.takeLink();
+    if (raw == null || raw.isEmpty) return;
+    final out = await ask('parseLink', {'input': raw});
+    if (out is! Map) return;
+    final why = out['error'] as String?;
+    if (why != null) {
+      _toast(why, ms: 5000);
+      return;
+    }
+    onAddLink?.call(out['url'] as String, out['host'] as String? ?? '');
+  }
+
+  /// addProvider, saying why not: null when it was added.
+  Future<String?> addLink(String input) async {
     final text = input.trim();
-    if (text.isEmpty || addBusy) return false;
+    if (text.isEmpty) return tr('内容为空', 'The content is empty');
+    if (addBusy) return tr('正在添加上一个链接，请稍等', 'Still adding the last link. Wait a moment.');
     if (!_live) {
-      _toast(tr('内核没有启动，暂时不能添加', 'The core isn\'t running, so this can\'t be added yet'), ms: 5000);
-      return false;
+      final why = tr('内核没有启动，暂时不能添加', 'The core isn\'t running, so this can\'t be added yet');
+      _toast(why, ms: 5000);
+      return why;
     }
     addBusy = true;
     _toast(tr('正在添加', 'Adding'), ms: 0);
@@ -589,14 +661,31 @@ class AppState extends ChangeNotifier {
       await Core.instance.call('addProvider', {'input': text});
       providerField.clear();
       _toast(tr('已添加', 'Added'));
-      return true;
+      return null;
     } catch (e) {
       // The link stays in the field so it can be read and retried.
-      _toast(Core.message(e), ms: 6000);
-      return false;
+      final why = Core.message(e);
+      _toast(why, ms: 6000);
+      return why;
     } finally {
       addBusy = false;
     }
+  }
+
+  /// Adds a link another device sent (the receive sheet), as a pasted one is
+  /// added: into the add bar, or on the setup's first step into its field.
+  /// Null when it was added, otherwise why not.
+  Future<String?> receiveLink(String link) async {
+    if (setup == 1) {
+      set(() {
+        setupField.text = link;
+        setupLink = link;
+      });
+      await submitSetupLink();
+      return setup == 1 ? setupError ?? tr('正在添加上一个链接，请稍等', 'Still adding the last link. Wait a moment.') : null;
+    }
+    providerField.text = link;
+    return addLink(link);
   }
 
   void updateProvider(ProviderInfo p) async {
@@ -653,7 +742,7 @@ class AppState extends ChangeNotifier {
     final ok = await _send('useRouting', {'id': p?.id ?? ''});
     if (ok) {
       await refreshRouting();
-      _toast(p == null ? tr('已改回 bowel 路由', "Back on bowel's routing") : tr('正在按它的路由分流', 'Routing by this config'));
+      _toast(p == null ? tr('已改回 Bowel 路由', "Back on Bowel's routing") : tr('正在按它的路由分流', 'Routing by this config'));
     }
     return ok;
   }
@@ -665,7 +754,47 @@ class AppState extends ChangeNotifier {
     return ok;
   }
 
+  /// Makes a composite node of chain, or with id changes that one; link is
+  /// its landing when chain takes none from a provider ('' keeps the link a
+  /// changed one has). Null when it's done, otherwise why not.
+  Future<String?> saveComposite(Map<String, String> chain, String link, {String? id}) async {
+    if (!_live) return tr('内核没有启动，暂时不能添加', 'The core isn\'t running, so this can\'t be added yet');
+    try {
+      if (id == null) {
+        await Core.instance.call('addComposite', {'chain': chain, 'input': link});
+        _toast(tr('已添加', 'Added'));
+      } else {
+        await Core.instance.call('editComposite', {'id': id, 'chain': chain, 'input': link});
+        _toast(tr('已保存', 'Saved'));
+      }
+      return null;
+    } catch (e) {
+      return Core.message(e);
+    }
+  }
+
   Future<bool> renameProvider(ProviderInfo p, String name) => _send('renameProvider', {'id': p.id, 'name': name});
+
+  /// Gives p the place of the provider at `to`, the ones between shifting by
+  /// one, as on the desktop: their order is that of the nodes everywhere. The
+  /// list changes at once, and comes back as it was if the core refuses.
+  Future<void> moveProvider(ProviderInfo p, int to) async {
+    final from = providers.indexWhere((q) => identical(q, p) || q.id.isNotEmpty && q.id == p.id);
+    if (from < 0 || to < 0 || to >= providers.length || from == to) return;
+    final target = providers[to].id;
+    final open = openProvider != null && openProvider! < providers.length ? openProvider : null;
+    final old = providers;
+    set(() {
+      providers = [...old]..removeAt(from);
+      providers.insert(to, old[from]);
+      if (open != null) openProvider = providers.indexWhere((q) => identical(q, old[open]));
+    });
+    if (!_live) return;
+    if (!await _send('moveProvider', {'id': p.id, 'to': target})) {
+      final view = await ask('view');
+      if (view is Map) set(() => _applyView(view));
+    }
+  }
 
   /// Adds the YAML file the user picks.
   Future<void> addFile() async {
@@ -686,7 +815,7 @@ class AppState extends ChangeNotifier {
 
   /// Adds what the QR code in a picture says.
   Future<void> addFromImage() async {
-    final path = await _pick(Shell.instance.pickImage);
+    final path = await _pick(Shell.instance.pickImage, image: true);
     if (path == null) return;
     final out = await ask('decodeQR', {'path': path});
     if (out is! Map) return;
@@ -707,11 +836,24 @@ class AppState extends ChangeNotifier {
     await addProvider(text);
   }
 
-  Future<String?> _pick(Future<String?> Function() pick) async {
+  /// A file, or with [image] a picture, the user picks; null, said, when
+  /// none came back. A device with nothing that picks (Android TV answers
+  /// with a stub that closes at once) says so and stops offering it.
+  Future<String?> _pick(Future<String?> Function() pick, {bool image = false}) async {
     try {
-      return await pick();
+      final path = await pick();
+      if (path == null) _toast(image ? tr('没有选择图片', 'No picture was chosen') : tr('没有选择文件', 'No file was chosen'));
+      return path;
     } on MissingPluginException {
       _toast(tr('这台设备暂时不能选择文件', 'This device can\'t choose files yet'));
+      return null;
+    } on PlatformException catch (e) {
+      if (e.code != 'nopicker') {
+        _toast(Core.message(e), ms: 4000);
+        return null;
+      }
+      set(() => image ? Shell.instance.images = false : Shell.instance.files = false);
+      _toast(image ? tr('这台设备没有可以选择图片的应用', 'No app on this device can choose pictures') : tr('这台设备没有可以选择文件的应用', 'No app on this device can choose files'), ms: 4000);
       return null;
     } catch (e) {
       _toast(Core.message(e), ms: 4000);
@@ -784,6 +926,15 @@ class AppState extends ChangeNotifier {
   ({String version, String url})? update;
   bool updateChecking = false;
 
+  /// 去下载 was tapped and the link is being made sure of.
+  bool updateOpening = false;
+
+  /// When a check last got an answer.
+  DateTime? updateCheckedAt;
+
+  /// The check under way.
+  Future<bool>? _updateCheck;
+
   /// The version whose notice on 代理 was closed. 设置 goes on offering it.
   String updateDismissed = '';
 
@@ -792,6 +943,12 @@ class AppState extends ChangeNotifier {
   // As the desktop's updateFirstCheck, updateEvery and updateRetry. The first
   // waits for the core, so that the check can go out through its nodes.
   static const updateFirstCheck = Duration(seconds: 20), updateEvery = Duration(hours: 6), updateRetry = Duration(minutes: 30);
+
+  /// How old an answer may be and still be the one 去下载 opens, and the one
+  /// the app keeps showing when it comes back to the front. Releases can
+  /// come hours apart, and a link found before the newer one goes on
+  /// getting the older file (#371).
+  static const updateFresh = Duration(minutes: 5), updateStale = Duration(hours: 1);
   Timer? _updateTimer;
 
   /// Looks for a newer version for as long as the app is open.
@@ -803,12 +960,15 @@ class AppState extends ChangeNotifier {
 
   /// Asks whether a newer version is out; false if that could not be asked.
   /// Only a check the user asked for says how it went: offline is no news.
-  Future<bool> checkUpdate({bool manual = false}) async {
-    if (updateChecking) return true;
+  /// A check asked for while one is under way waits for that one's answer.
+  Future<bool> checkUpdate({bool manual = false}) => _updateCheck ??= _checkUpdate(manual).whenComplete(() => _updateCheck = null);
+
+  Future<bool> _checkUpdate(bool manual) async {
     set(() => updateChecking = true);
     try {
       final out = await Core.instance.call('checkUpdate', {'version': appVersion});
       update = out is Map ? (version: out['version'] as String, url: out['url'] as String) : null;
+      updateCheckedAt = DateTime.now();
       if (manual) _toast(update == null ? tr('已是最新版本 {0}', '{0} is the latest version', [appVersion]) : tr('新版本 {0}', 'Version {0}', [update!.version]));
       return true;
     } catch (e) {
@@ -819,10 +979,31 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Opens the new version's file in the browser, which downloads it.
-  void openUpdate() {
+  /// Opens the newest version's file in the browser, which downloads it.
+  /// What was found some time ago is asked again first, as a newer release
+  /// may be out since; when that can't be asked, what was found is opened.
+  Future<void> openUpdate() async {
+    if (update == null || updateOpening) return;
+    final checked = updateCheckedAt;
+    if (checked == null || DateTime.now().difference(checked) > updateFresh) {
+      set(() => updateOpening = true);
+      try {
+        if (await checkUpdate() && update == null) {
+          _toast(tr('已是最新版本 {0}', '{0} is the latest version', [appVersion]));
+          return;
+        }
+      } finally {
+        set(() => updateOpening = false);
+      }
+    }
     final found = update;
     if (found != null) Shell.instance.openURL(found.url);
+  }
+
+  /// Back in front after a while: what was found may be out of date.
+  void _updateOnResume() {
+    final checked = updateCheckedAt;
+    if (checked != null && DateTime.now().difference(checked) > updateStale) scheduleUpdateChecks(Duration.zero);
   }
 
   void dismissUpdate() {
@@ -908,6 +1089,10 @@ class AppState extends ChangeNotifier {
     _lifecycle = AppLifecycleListener(onStateChange: (state) {
       _front = state == AppLifecycleState.resumed;
       _tellShown();
+      if (_front) {
+        _updateOnResume();
+        takeLink();
+      }
     });
     _clearSamples();
     await core.call('conns', {'on': true});
@@ -918,6 +1103,7 @@ class AppState extends ChangeNotifier {
       _applyView(view);
     }
     scheduleUpdateChecks();
+    takeLink();
   }
 
   void _clearSamples() {
@@ -946,6 +1132,7 @@ class AppState extends ChangeNotifier {
     alert = raised == null ? null : Alert(raised['level'] as String? ?? 'warn', raised['text'] as String? ?? '', raised['detail'] as String?, raised['action'] as String?, raised['label'] as String?);
     userRules = v['userRules'] as int? ?? 0;
     appRules = v['appRules'] as bool? ?? false;
+    lan = v['lan'] as int? ?? 0;
     imported = v['imported'] as Map?;
     final at = v['you'] as Map?;
     you = at == null ? null : Place((at['lat'] as num).toDouble(), (at['lon'] as num).toDouble(), at['city'] as String? ?? '');
@@ -962,6 +1149,10 @@ class AppState extends ChangeNotifier {
 
     void status() {
       on = nowOn;
+      // The VPN just came up: let the built-in Tailscale bring itself up too
+      // (the bridge checks that it is on and AutoLogin is set), so 登录 is not
+      // needed on the Tailscale page each time.
+      if (nowOn && !wasOn) _send('tailnetKick', {});
       issue = vpn == 'error';
       issueText = issue ? v['vpnError'] as String? : null;
       if (vpn == 'connecting' || vpn == 'disconnecting') {
@@ -1026,6 +1217,9 @@ class AppState extends ChangeNotifier {
         refused: {...(n['refused'] as List? ?? const []).cast<String>()},
         lat: _placed(where) ? (where['lat'] as num?)?.toDouble() : null,
         lon: _placed(where) ? (where['lon'] as num?)?.toDouble() : null,
+        ip: n['ip'] as String? ?? '',
+        asn: n['asn'] as int? ?? 0,
+        org: n['org'] as String? ?? '',
       ));
     }
     nodes = out;
@@ -1038,16 +1232,23 @@ class AppState extends ChangeNotifier {
   String shownNode(String core) => _nodeNames[core] ?? core;
 
   void _applyProviders(List list) {
+    final open = openProvider;
+    final openId = open != null && open < providers.length ? providers[open].id : null;
     providers = [
       for (final raw in list) _providerOf(raw as Map),
     ];
-    final open = openProvider;
-    if (open != null && open >= providers.length) openProvider = null;
+    // The open one stays open where it went: providers move.
+    final at = openId == null || openId.isEmpty ? -1 : providers.indexWhere((p) => p.id == openId);
+    if (at >= 0) {
+      openProvider = at;
+    } else if (open != null && open >= providers.length) {
+      openProvider = null;
+    }
   }
 
   ProviderInfo _providerOf(Map p) {
     final name = p['name'] as String;
-    final kind = switch (p['kind']) { 'subscription' => tr('订阅', 'Subscription'), 'link' => tr('节点链接', 'Node link'), _ => tr('文件', 'File') };
+    final kind = switch (p['kind']) { 'subscription' => tr('订阅', 'Subscription'), 'link' => tr('节点链接', 'Node link'), 'composite' => tr('复合节点', 'Composite node'), _ => tr('文件', 'File') };
     final count = p['nodes'] as int? ?? 0;
     final used = p['used'] as int? ?? 0, total = p['total'] as int? ?? 0, expire = p['expire'] as int? ?? 0;
     final enabled = p['enabled'] as bool? ?? true;
@@ -1077,8 +1278,9 @@ class AppState extends ChangeNotifier {
       usedBy: (p['usedBy'] as List? ?? const []).cast<String>(),
       hidden: (p['hidden'] as List? ?? const []).cast<String>(),
       subscription: p['kind'] == 'subscription',
-      shareable: p['kind'] != 'file',
+      shareable: p['kind'] == 'subscription' || p['kind'] == 'link',
       routing: p['routing'] is Map ? ProviderRouting.from(p['routing'] as Map) : null,
+      chain: p['chain'] is Map ? ProviderChain.from(p['chain'] as Map) : null,
     );
   }
 
@@ -1256,6 +1458,11 @@ class AppState extends ChangeNotifier {
   void setAccent(String v) {
     Shell.instance.setPref('accent', v);
     set(() => accent = v);
+  }
+
+  void setSkinStill(bool v) {
+    Shell.instance.setPref('skinStill', v ? '1' : '0');
+    set(() => skinStill = v);
   }
 
   void setTwisted(bool v) {

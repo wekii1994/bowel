@@ -69,9 +69,9 @@ var (
 	// was changed since it was written.
 	ErrWrongPassword = &failure{"密码不对，或者文件已损坏", "Wrong password, or the file is damaged"}
 	// ErrNotBackup: the file is not one of these.
-	ErrNotBackup = &failure{"这不是 bowel 导出的配置文件", "This is not a configuration exported by bowel"}
+	ErrNotBackup = &failure{"这不是 Bowel 导出的配置文件", "This is not a configuration exported by Bowel"}
 	// ErrNewer: a later bowel wrote the file.
-	ErrNewer = &failure{"这个文件来自更新版本的 bowel，请先更新", "This file comes from a newer bowel; update first"}
+	ErrNewer = &failure{"这个文件来自更新版本的 Bowel，请先更新", "This file comes from a newer Bowel; update first"}
 	// ErrTooBig: the file, or something in it, is larger than any
 	// configuration.
 	ErrTooBig = &failure{"配置文件太大了", "That configuration file is too big"}
@@ -187,6 +187,37 @@ func orJSON(b json.RawMessage, empty string) []byte {
 		return []byte(empty)
 	}
 	return b
+}
+
+// SameContent says whether a and b hold the same configuration. The manifest
+// is left out: it says when and by what a file was written, not what is in it,
+// so two files of one configuration differ there and nowhere else.
+func SameContent(a, b Bundle) bool {
+	return bytes.Equal(a.Settings, b.Settings) &&
+		bytes.Equal(orJSON(a.Providers, "[]"), orJSON(b.Providers, "[]")) &&
+		bytes.Equal(orJSON(a.RuleSets, "{}"), orJSON(b.RuleSets, "{}")) &&
+		sameFiles(a.ProviderFiles, b.ProviderFiles) &&
+		sameFiles(a.RuleSetFiles, b.RuleSetFiles)
+}
+
+// Holds says whether the file data, opened with password, holds the same
+// configuration as b. A file that will not open does not.
+func Holds(data []byte, password string, b Bundle) bool {
+	old, err := Decode(data, password)
+	return err == nil && SameContent(old, b)
+}
+
+func sameFiles(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, data := range a {
+		other, ok := b[id]
+		if !ok || !bytes.Equal(data, other) {
+			return false
+		}
+	}
+	return true
 }
 
 func sorted(m map[string][]byte) []string {

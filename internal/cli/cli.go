@@ -37,15 +37,25 @@ type Env struct {
 	// TTY: Stdout is a terminal, so colors and progress may be shown.
 	TTY    bool
 	Getenv func(string) string
-	// Socket is the running bowel's command socket.
-	Socket  string
-	Version string
+	// Socket is the running bowel's command socket. OlderSocket, when not
+	// "", is where a bowel older than this command served it: tried when
+	// nothing answers on Socket, so that the commands reach a bowel that
+	// an update has not restarted yet.
+	Socket, OlderSocket string
+	Version             string
 	// Local are the commands that run in this process, by name: the main
 	// package's daemon, mcp and devtools.
 	Local map[string]func(args []string) error
 	// Password asks for a password at the terminal, unechoed; nil is the
 	// terminal's own, where there is one.
 	Password func(prompt string) (string, error)
+	// Ask asks a question at the terminal and returns the line typed, or
+	// ErrNoTerminal when there is no terminal to ask at; nil is the
+	// terminal's own (askLine).
+	Ask func(prompt string) (string, error)
+	// Person says whether a person's terminal is behind the command: its
+	// stdin a terminal of some size (atTerminal). nil asks this process's.
+	Person func() bool
 	// Context ends the commands that go on (logs -f, conns --watch); Poll
 	// is how often they ask. Both have defaults; tests set them.
 	Context context.Context
@@ -181,6 +191,12 @@ func IsTerminal(f *os.File) bool {
 	fi, err := f.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
+
+// atTerminal says whether a person's terminal is behind f, the command's
+// stdin: a terminal, with a size. `docker exec` gives a command none
+// without -t, and with -t but no terminal behind it (an agent's shell)
+// one of 0×0; a person's `docker exec -it` brings its size along.
+func atTerminal(f *os.File) bool { return IsTerminal(f) && termSized(f) }
 
 // Run runs the command line and returns the exit code.
 func Run(env Env) int {
@@ -463,7 +479,7 @@ func writeHelp(w io.Writer, path []*Command) {
 	}
 	if len(path) == 1 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, i18n.T("不带命令时打开应用。用 `bowel <命令> --help` 查看某个命令。", "Without a command the app opens. See `bowel <command> --help` for a command."))
+		fmt.Fprintln(w, i18n.T("不带命令时打开应用。用 `Bowel <命令> --help` 查看某个命令。", "Without a command the app opens. See `Bowel <command> --help` for a command."))
 	}
 }
 

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/oboo/moho/internal/core"
 	"github.com/oboo/moho/internal/mihomo"
 	"github.com/oboo/moho/internal/routes"
+	"github.com/oboo/moho/internal/settings"
 	"github.com/oboo/moho/internal/speed"
 )
 
@@ -358,10 +360,11 @@ func TestNodeViewReadsEachRoutesOwnTarget(t *testing.T) {
 	now := time.Now()
 	rd := reading{urls: map[string]string{routes.Default: "https://d", "ai": "https://ai", "media": "https://m"}, stale: 30 * time.Minute, now: now}
 	p := mihomo.Proxy{
-		History: []mihomo.History{{Time: now, Delay: 88}, {Time: now, Delay: 0}},
+		// Two failures in a row: one alone leaves the last good test standing.
+		History: []mihomo.History{{Time: now, Delay: 88}, {Time: now, Delay: 0}, {Time: now, Delay: 0}},
 		Extra: map[string]mihomo.URLTests{
 			"https://d":  {History: []mihomo.History{{Time: now, Delay: 88}}},
-			"https://ai": {History: []mihomo.History{{Time: now, Delay: 700}, {Time: now, Delay: 0}}},
+			"https://ai": {History: []mihomo.History{{Time: now, Delay: 700}, {Time: now, Delay: 0}, {Time: now, Delay: 0}}},
 		},
 	}
 	n := nodeView("n", "a", p, rd)
@@ -377,7 +380,7 @@ func TestNodeViewReadsEachRoutesOwnTarget(t *testing.T) {
 	// Under a config's own routing no target is bowel's: the node shows what
 	// the core last measured, on every route.
 	own := nodeView("n", "a", p, reading{stale: 30 * time.Minute, now: now})
-	if ms, tested := own.on("ai"); !tested || ms != 0 || len(own.H) != 2 || own.Routes != nil {
+	if ms, tested := own.on("ai"); !tested || ms != 0 || len(own.H) != 3 || own.Routes != nil {
 		t.Errorf("a config's own routing: %+v", own)
 	}
 }
@@ -387,7 +390,7 @@ func TestNodeViewReadsEachRoutesOwnTarget(t *testing.T) {
 func TestTailnetNodeIsNotDown(t *testing.T) {
 	now := time.Now()
 	rd := reading{urls: map[string]string{routes.Default: "https://d", "home": "https://h"}, stale: 30 * time.Minute, now: now}
-	failed := []mihomo.History{{Time: now, Delay: 0}}
+	failed := []mihomo.History{{Time: now, Delay: 0}, {Time: now, Delay: 0}}
 	p := mihomo.Proxy{Type: "Tailscale", History: failed, Extra: map[string]mihomo.URLTests{
 		"https://d": {History: failed},
 		"https://h": {History: failed},
@@ -449,7 +452,8 @@ func TestOldFailureIsNotTested(t *testing.T) {
 	now := time.Now()
 	rd := reading{urls: map[string]string{routes.Default: "https://d"}, stale: 30 * time.Minute, now: now}
 	failed := func(ago time.Duration) mihomo.Proxy {
-		h := []mihomo.History{{Time: now.Add(-ago), Delay: 0}}
+		// Two in a row: one failure alone is no result (speed.DownAfter).
+		h := []mihomo.History{{Time: now.Add(-ago - time.Minute), Delay: 0}, {Time: now.Add(-ago), Delay: 0}}
 		return mihomo.Proxy{History: h, Extra: map[string]mihomo.URLTests{"https://d": {History: h}}}
 	}
 	q := routes.Policy{Mode: routes.ModeFixed, Fixed: "n"}
@@ -503,5 +507,127 @@ func TestSwitchNoteReadsTheRoutesTarget(t *testing.T) {
 	}
 	if n := moved(mihomo.Proxy{History: []mihomo.History{bad}, Extra: map[string]mihomo.URLTests{url: {History: []mihomo.History{bad}}}}); n == nil || n.route != r.ID {
 		t.Errorf("no note for a node that failed the route's target: %+v", n)
+	}
+}
+
+// The 测速 of a config in use runs its own node providers' checks too: its
+// row lists their nodes.
+func TestTestProviderRunsAnImportedConfigsOwnChecks(t *testing.T) {
+	x, f := speedBridge(t)
+	x.store.Vet = x.vetUpdate
+	ctx := context.Background()
+	_, base := serve(t, `proxies: []
+proxy-providers:
+  airport:
+    type: http
+    url: https://sub.example/nodes
+    interval: 3600
+proxy-groups:
+  - name: Auto
+    type: url-test
+    use: [airport]
+rules:
+  - MATCH,Auto
+`)
+	if err := x.addProvider(ctx, base+"/remote"); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	for _, pv := range x.view().Providers {
+		if pv.Kind == "subscription" && pv.Routing != nil && pv.Routing.Remote == 1 {
+			id = pv.ID
+		}
+	}
+	if id == "" {
+		t.Fatal("the config was not added")
+	}
+	if _, err := x.set.Update(func(s *settings.Settings) { s.ImportedRouting = id }); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.sweeps = nil
+	f.mu.Unlock()
+	if err := x.testProvider(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Contains(f.sweeps, "airport") {
+		t.Errorf("sweeps %v, want the config's own airport", f.sweeps)
+	}
+}
+
+// Ticking a node in 勾选自动选择的节点 reloads the core, which drops every
+// node's tests with its old providers. The nodes are the same ones: the
+// list keeps showing what they measured, and nobody asks for it again,
+// so the rows stay where they were while the user picks (#282). A reload
+// that may change the nodes still forgets.
+func TestTickingANodeKeepsTheOthersTests(t *testing.T) {
+	x, f := speedBridge(t)
+	ctx := context.Background()
+	main := mainOf(x, routes.Default)
+	f.tested(f.a, main, time.Minute, 120)
+	f.tested(f.b, main, time.Minute, 300)
+	if err := x.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	x.setViewing([]shownNode{{Node: f.a, Route: routes.Default}, {Node: f.b, Route: routes.Default}}, "")
+	if got := f.settle(t, 0); len(got) != 0 {
+		t.Fatalf("tested a minute ago, and asked for %+v", got)
+	}
+	delays := func() map[string]int {
+		out := map[string]int{}
+		for _, n := range x.view().Nodes {
+			if n.Tested {
+				out[n.Name] = n.Delay
+			}
+		}
+		return out
+	}
+	want := map[string]int{f.a: 120, f.b: 300}
+	if got := delays(); !maps.Equal(got, want) {
+		t.Fatalf("before: %v, want %v", got, want)
+	}
+
+	for _, picked := range [][]string{{f.a}, {f.a, f.b}} {
+		if err := x.routeOp(ctx, callArgs{Op: "setScope", ID: routes.Default, PickNodes: &picked}); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		wiped := len(f.nodes[f.b].History) == 0
+		f.mu.Unlock()
+		if !wiped {
+			t.Fatal("the pick did not reload the core: the test proves nothing")
+		}
+		if got := delays(); !maps.Equal(got, want) {
+			t.Errorf("after ticking %v: %v, want %v", picked, got, want)
+		}
+		x.keepMeasured()
+		if got := f.settle(t, 0); len(got) != 0 {
+			t.Errorf("after ticking %v the list was tested again: %+v", picked, got)
+		}
+	}
+
+	// A test the new core makes comes after what was kept.
+	f.tested(f.b, main, 0, 90)
+	if err := x.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want[f.b] = 90
+	if got := delays(); !maps.Equal(got, want) {
+		t.Errorf("after a new test: %v, want %v", got, want)
+	}
+	if h := x.proxies[f.b].HistoryOf(main); len(h) != 2 || h[0].Delay != 300 || h[1].Delay != 90 {
+		t.Errorf("history %+v, want the kept 300 then the new 90", h)
+	}
+
+	if err := x.reload(ctx, x.client); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := delays(); len(got) != 0 {
+		t.Errorf("a reload of the Providers kept %v", got)
 	}
 }

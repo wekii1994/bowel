@@ -59,6 +59,9 @@ type providersUI struct {
 	shareBmp  *ui.Bitmap
 	shareErr  string
 
+	// The composite node dialog (ui_composite.go).
+	chain chainForm
+
 	// detect tells what pasted text is; nil uses the app's (or the
 	// provider package's, without an app).
 	detect func(string) (string, error)
@@ -90,6 +93,8 @@ func provKindWord(kind string) string {
 		return i18n.T("节点链接", "Node links")
 	case "file":
 		return i18n.T("本地文件", "Local file")
+	case "composite":
+		return i18n.T("复合节点", "Composite node")
 	}
 	return ""
 }
@@ -133,6 +138,7 @@ func (u *UI) providersPage(c *ui.Context, p *pal) {
 	})
 	u.provCameraDialog(c, p)
 	u.provShareDialog(c, p)
+	u.provChainDialog(c, p)
 	// Escape steps back: from renaming, from 确认删除, from an open row.
 	// Declared after the rows, and only while there is something to step
 	// back from and no select's options are open, which take Escape.
@@ -221,6 +227,7 @@ func (u *UI) provAddBar(c *ui.Context, p *pal) {
 				in.BorderColor(p.ink)
 			}
 			u.provScanBtn(c, p)
+			u.provChainBtn(c, p)
 			u.provFileBtn(c, p, u.toast)
 			u.provAddBtn(c, p, func() { u.provAdd(u.prov.input) })
 		})
@@ -305,7 +312,7 @@ func (u *UI) provDetectLine(c *ui.Context, p *pal) {
 		}
 		ui.Text(c, i18n.T("将添加为", "Will add as")).FontSize(12).TextColor(p.mute)
 		ui.Text(c, provKindWord(kind)).FontSize(12).FontWeight(700).TextColor(p.ink)
-		ui.Text(c, "· "+provDetectDetail(kind, text)).FontSize(12).TextColor(p.mute).MaxLines(1).Shrink(1)
+		ui.Text(c, "· "+provDetectDetail(kind, provider.Unwrap(text))).FontSize(12).TextColor(p.mute).MaxLines(1).Shrink(1)
 	})
 }
 
@@ -419,8 +426,12 @@ func (u *UI) provRow(c *ui.Context, p *pal, pv ProviderView) {
 				grip(c, gc, 10).Margin(0, -10, 0, -2)
 			}
 			u.provName(c, p, pv, busy, nodes)
-			provUsage(c, p, pv)
-			provHealth(c, p, nodes)
+			if pv.Chain != nil {
+				provChainCell(c, p, pv, nodes)
+			} else {
+				provUsage(c, p, pv)
+			}
+			provHealth(c, p, nodes, pv.Enabled && pv.NamesUnresolved)
 			u.provAuto(c, p, pv)
 			u.provOps(c, p, pv, busy, open)
 		})
@@ -485,6 +496,9 @@ func (u *UI) provName(c *ui.Context, p *pal, pv ProviderView, busy bool, nodes [
 		src := provKindWord(pv.Kind)
 		if pv.Source != "" {
 			src += " · " + pv.Source
+		}
+		if pv.Chain != nil {
+			src += " · " + chainLine(pv.Chain)
 		}
 		ui.Text(c, src).FontSize(11.5).TextColor(p.mute).MaxLines(1)
 		var meta string
@@ -567,8 +581,9 @@ func provExpiry(t time.Time) string {
 
 // provHealth is one bar per node, fastest first (taller is faster, a
 // failed node a full bar in the signal color), over how many answered.
-// Untested nodes get no bars: a row of stubs says nothing.
-func provHealth(c *ui.Context, p *pal, nodes []NodeView) {
+// Untested nodes get no bars: a row of stubs says nothing. unresolved:
+// most of the failed ones failed because their names did not resolve.
+func provHealth(c *ui.Context, p *pal, nodes []NodeView, unresolved bool) {
 	var ns []NodeView
 	ok := 0
 	for _, n := range nodes {
@@ -619,6 +634,11 @@ func provHealth(c *ui.Context, p *pal, nodes []NodeView) {
 			col = p.signal
 		}
 		ui.Text(c, fmt.Sprintf(i18n.T("%d/%d 可用", "%d/%d up"), ok, tested)).FontSize(11).TextColor(col).NoWrap()
+		if unresolved {
+			ui.Text(c.Key("names"), i18n.T("节点域名未解析", "Node names not resolved")).FontSize(11).TextColor(p.signal).NoWrap().
+				Tooltip(i18n.T("失败的节点大多是域名没有解析出来，可能要用这个 Provider 自己的 DNS：在 设置 › DNS › 节点域名策略 里为这些域名指定它的服务器",
+					"Most of the failed nodes' names did not resolve, so they may need this Provider's own DNS: give them its server in Settings › DNS › Policy for node names"))
+		}
 	})
 }
 
@@ -705,7 +725,7 @@ func (u *UI) provOps(c *ui.Context, p *pal, pv ProviderView, busy, open bool) {
 				label = i18n.T("测速中…", "Testing…")
 			}
 			b := u.provBtn(c.Key("test"), p, label, false).Disabled(testing).
-				Tooltip(i18n.T("测这个来源每个节点的 Ping 和延迟", "Test the ping and delay of every node of this source"))
+				Tooltip(provTestTip(pv))
 			b.OnClick(func() {
 				if u.app != nil && !testing {
 					u.do(func() error { return u.app.testProvider(bg(), id) })
@@ -747,7 +767,7 @@ func (u *UI) provManage(c *ui.Context, p *pal, pv ProviderView) {
 	on := !pv.Enabled
 	u.provBtn(c.Key("toggle-btn"), p, toggle, false).OnClick(func() {
 		if pv.Routing.InUse {
-			u.toast(i18n.T("这份配置的路由已停用，现在用的是 bowel 路由。重新启用后恢复", "This config's routing has stopped and bowel's is in use. It comes back when you enable the Provider"))
+			u.toast(i18n.T("这份配置的路由已停用，现在用的是 Bowel 路由。重新启用后恢复", "This config's routing has stopped and Bowel's is in use. It comes back when you enable the Provider"))
 		}
 		if u.app != nil {
 			u.do(func() error { return u.app.setProviderEnabled(id, on) })
@@ -768,7 +788,7 @@ func (u *UI) provManage(c *ui.Context, p *pal, pv ProviderView) {
 			pr.open = ""
 		}
 		if pv.Routing.InUse {
-			u.toast(i18n.T("已改回 bowel 路由", "Back on bowel's routing"))
+			u.toast(i18n.T("已改回 Bowel 路由", "Back on Bowel's routing"))
 		}
 		if u.app != nil {
 			u.do(func() error { return u.app.deleteProvider(id) })
@@ -845,12 +865,19 @@ func (u *UI) provNodes(c *ui.Context, p *pal, pv ProviderView, nodes []NodeView)
 					}
 				},
 				func() {
-					ui.Text(c, placeName(n)).FontSize(12).TextColor(p.ink2).MaxLines(1).Shrink(1)
+					place := ui.Text(c, placeName(n)).FontSize(12).TextColor(p.ink2).MaxLines(1).Shrink(1)
+					if net := exitNet(n.Where); net != "" {
+						place.Tooltip(net)
+					}
 					locTag(c, p, n.Where.Source)
 				},
 				func() { ui.Text(c, n.Type).FontSize(12).TextColor(p.mute).MaxLines(1) },
 				func() { u.provUsedBy(c, p, n.Name) },
 				func() {
+					if n.Composite {
+						ui.Text(c, "—").FontSize(12).TextColor(p.faint).Tooltip(i18n.T("复合节点不测 Ping：流量先到入口，Ping 落地测不到它走的路。看右边的延迟", "A composite node has no ping: its traffic goes to the entry first, which a ping of the landing doesn't measure. See the delay"))
+						return
+					}
 					ui.Text(c, fmtMs(n.Ping, n.Ping > 0)).FontSize(12).FontWeight(600).TextColor(delayColor(p, n.Ping, n.Ping > 0)).NoWrap()
 				},
 				func() {
@@ -861,6 +888,9 @@ func (u *UI) provNodes(c *ui.Context, p *pal, pv ProviderView, nodes []NodeView)
 					ui.Text(c, fmtDelay(n)).FontSize(12).FontWeight(600).TextColor(delayColor(p, n.Delay, n.Tested)).NoWrap()
 				},
 				func() {
+					if n.Composite {
+						return // it is the one node: 删除 takes it
+					}
 					label := i18n.T("移除这个节点", "Remove this node")
 					iconBtn(c.Key("hide"), p, "×", 15, label).Tooltip(label).Margin(-6, -6, -6, 0).OnClick(func() { u.provHide(n.Name, n.Display) })
 				},
@@ -880,6 +910,9 @@ func (u *UI) provNodes(c *ui.Context, p *pal, pv ProviderView, nodes []NodeView)
 		src := pv.Source
 		if src == "" {
 			src = map[string]string{"link": i18n.T("粘贴的节点链接", "Pasted node links"), "file": i18n.T("本地文件", "Local file")}[pv.Kind]
+		}
+		if pv.Chain != nil {
+			src = chainLine(pv.Chain)
 		}
 		ui.Text(c, src).Font("SF Mono, Menlo").FontSize(11.5).TextColor(p.ink2).MaxLines(1).Grow(1).Basis(0).MinWidth(0)
 		if pr.renaming == pv.ID {
@@ -904,6 +937,9 @@ func (u *UI) provNodes(c *ui.Context, p *pal, pv ProviderView, nodes []NodeView)
 				u.toasts = append(u.toasts, i18n.T("已复制", "Copied ")+provCopyWhat(pv.Kind))
 			})
 			u.provBtn(c.Key("qr-btn"), p, i18n.T("二维码", "QR code"), false).OnClick(func() { u.provShareOpen(pv.ID) })
+		}
+		if pv.Chain != nil {
+			u.provBtn(c.Key("chain-edit"), p, i18n.T("修改入口和落地", "Change entry and landing"), false).OnClick(func() { u.provChainOpen(&pv) })
 		}
 		u.provBtn(c.Key("rename-btn"), p, i18n.T("重命名", "Rename"), false).OnClick(func() {
 			pr.renaming, pr.newName = pv.ID, pv.Name

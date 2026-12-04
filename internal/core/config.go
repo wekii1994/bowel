@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"regexp"
 	"runtime"
 	"slices"
@@ -37,7 +38,31 @@ type ProviderRef struct {
 	// Hidden are nodes the user removed, by their names in the file: the
 	// core leaves them out.
 	Hidden []string
+	// Only, when not nil, are the one node a composite node takes from the
+	// file, by its name there: the core leaves out every other.
+	Only []string
+	// Via, when set, is the group its nodes dial out through: a composite
+	// node's entry (EntryGroup).
+	Via string
+	// Payload, when set, are its nodes as the core is to read them in place
+	// of the file: a config with inline proxy-providers, whose nodes the
+	// core never looks for in a file's `proxies`.
+	Payload []map[string]any
 }
+
+// Entry is the hidden group a composite node dials out through: one node
+// of a provider, or the fastest of some of them.
+type Entry struct {
+	ID       string // the composite node's provider
+	Provider string // whose nodes are the entry
+	// Nodes are the entry's candidates by their names in that provider's
+	// file: the one node for a fixed entry. None is no way out at all.
+	Nodes   []string
+	Fastest bool
+}
+
+// EntryGroup is the name of composite node id's entry group.
+func EntryGroup(id string) string { return "bowel-entry-" + id }
 
 // RuleSetRef is a rule set whose file is there to be read.
 type RuleSetRef struct {
@@ -49,17 +74,28 @@ type RuleSetRef struct {
 // Input is everything the runtime config is made of.
 type Input struct {
 	Providers []ProviderRef
+	// Entries are the composite nodes' entries, one for each provider that
+	// has a Via. Its Provider is one of Providers.
+	Entries   []Entry
 	RuleSets  []RuleSetRef // a set with no entry here has no rule: the core refuses a RULE-SET it can't find
 	Routes    []routes.Route
-	UserRules []routes.UserRule // sorted in with the routes' own, the more specific first
+	UserRules []routes.UserRule // each with its route group, in the order of the list (routes.Lines)
 	Mode      string
 	MixedPort int
 	AllowLan  bool
 	Tun       bool
 	Gateway   bool // LAN devices use this Mac as gateway and DNS (needs Tun): the resolver answers them on port 53, with fake IPs
-	LogLevel  string
-	TestURL   string
-	MainURLs  map[string]string // route id → what its automatic group tests; TestURL where absent
+	// GatewayLAN is the network the gateway serves, as this machine's
+	// address on it has it; zero when unknown, and then the private
+	// ranges stand for it (stunLines).
+	GatewayLAN netip.Prefix
+	// GatewayAddr is this machine's address on the gateway's LAN, where
+	// the resolver listens on systems that bind it there
+	// (gatewayDNSListen); zero when unknown.
+	GatewayAddr netip.Addr
+	LogLevel    string
+	TestURL     string
+	MainURLs    map[string]string // route id → what its automatic group tests; TestURL where absent
 	// Scopes are the nodes a route's automatic group may pick from, by
 	// route id; every node where absent. An empty list is no node at all:
 	// a range is never widened on its own.
@@ -72,6 +108,9 @@ type Input struct {
 
 	// Dev keeps the machine's own networks off the proxy; see devnet.
 	Dev devnet.Overlay
+	// Devices are the gateway's devices with a route of their own
+	// (devices.go): the app gives them only while the gateway is in effect.
+	Devices []DeviceRoute
 
 	// IPv6Usable is what Options.IPv6 Auto found of the current network.
 	IPv6Usable bool
@@ -155,7 +194,8 @@ func withTarget(rule, target string) string {
 // BuildConfig writes the mihomo config: one file proxy-provider per enabled
 // provider, a selector per route with the groups it can point at (an
 // automatic url-test one, and a fallback one if it has an order), every
-// rule, the more specific first, and a listener bound to the probe group.
+// rule in the order of the route list after the developer networks' own
+// (and the user's inside them), and a listener bound to the probe group.
 func BuildConfig(in Input) ([]byte, error) {
 	o := in.Options.Clone()
 	o.Fill()
@@ -237,6 +277,9 @@ func BuildConfig(in Input) ([]byte, error) {
 	for _, list := range dnsPolicy(o.NameserverPolicy, dev.Policy) {
 		servers = append(servers, list...)
 	}
+	for _, list := range dnsPolicy(o.ProxyNameserverPolicy, nil) {
+		servers = append(servers, list...)
+	}
 	for _, s := range servers {
 		if host := nameserverHost(s); len(NameserverHosts[host]) > 0 {
 			hosts[host] = NameserverHosts[host]
@@ -286,16 +329,55 @@ func BuildConfig(in Input) ([]byte, error) {
 	for _, p := range in.Providers {
 		name := providerName(p.ID)
 		use = append(use, name)
-		providers[name] = map[string]any{
+		override := map[string]any{"additional-suffix": NodeSep + p.ID}
+		pv := map[string]any{
 			"type":         "file",
 			"path":         p.Path,
 			"health-check": expecting(map[string]any{"enable": true, "url": in.TestURL, "interval": o.HealthInterval, "lazy": true}, in.TestURL),
-			"override":     map[string]any{"additional-suffix": NodeSep + p.ID},
+			"override":     override,
 			// Entries that only say how much traffic is left and the like
 			// are no nodes (provider.InfoPattern), and nor are the ones
 			// the user removed.
 			"exclude-filter": excludeFilter(p),
 		}
+		if p.Payload != nil {
+			delete(pv, "path")
+			pv["type"], pv["payload"] = "inline", p.Payload
+		}
+		if p.Only != nil {
+			// The filter sees the names as the file has them, before the
+			// suffix; one that matches nothing leaves the provider empty.
+			pv["filter"] = exactly(p.Only)
+		}
+		if p.Via != "" {
+			// The core looks the name up among the top-level groups when
+			// the node dials: an entry group, never one of the routes, so
+			// that no chain can lead back to itself.
+			override["dialer-proxy"] = p.Via
+		}
+		providers[name] = pv
+	}
+	var entries []any
+	for _, e := range in.Entries {
+		g := map[string]any{"name": EntryGroup(e.ID), "hidden": true, "use": []string{providerName(e.Provider)}}
+		full := make([]string, len(e.Nodes))
+		for i, n := range e.Nodes {
+			full[i] = n + NodeSep + e.Provider
+		}
+		switch {
+		case len(full) == 0:
+			g["type"], g["proxies"] = "select", []string{"REJECT"}
+			delete(g, "use")
+		case e.Fastest:
+			g["type"], g["filter"], g["url"], g["interval"], g["lazy"] = "url-test", exactly(full), in.TestURL, o.URLTestInterval, true
+			// The same tolerance the route groups get: without it the core moves
+			// to whatever answered a millisecond sooner.
+			g["tolerance"] = o.URLTestTolerance
+			expecting(g, in.TestURL)
+		default:
+			g["type"], g["filter"] = "select", exactly(full[:1])
+		}
+		entries = append(entries, g)
 	}
 	if len(providers) > 0 {
 		cfg["proxy-providers"] = providers
@@ -320,7 +402,7 @@ func BuildConfig(in Input) ([]byte, error) {
 		if groups, err = im.runtimeGroups(); err != nil {
 			return nil, err
 		}
-		rules = importedRules(in.Mode, dev, im.Rules)
+		rules = importedRules(in.Mode, dev, im.Rules, stunLines(in, o))
 		if len(im.Proxies) > 0 {
 			out, _ := cfg["proxies"].([]any)
 			for _, p := range im.Proxies {
@@ -330,7 +412,7 @@ func BuildConfig(in Input) ([]byte, error) {
 		}
 		for name, p := range im.ProxyProviders {
 			if _, taken := providers[name]; taken {
-				return nil, fmt.Errorf(i18n.T("「%s」这个名字是 bowel 自己用的", "The name %s is bowel's own"), name)
+				return nil, fmt.Errorf(i18n.T("「%s」这个名字是 Bowel 自己用的", "The name %s is Bowel's own"), name)
 			}
 			providers[name] = p
 			use = append(use, name) // the probe has to reach these nodes too
@@ -347,6 +429,9 @@ func BuildConfig(in Input) ([]byte, error) {
 	} else if groups, rules, err = templateRouting(in, o, dev, cfg, use, withNodes); err != nil {
 		return nil, err
 	}
+	// The entries are there under a provider's routing too: they name none
+	// of its groups.
+	groups = append(groups, entries...)
 	groups = append(groups, withNodes(map[string]any{"name": ProbeGroup, "type": "select"}, "DIRECT"))
 	cfg["proxy-groups"] = groups
 	cfg["rules"] = rules
@@ -355,7 +440,9 @@ func BuildConfig(in Input) ([]byte, error) {
 	}}
 	// A provider's own routing has none of the route groups: there a port
 	// names one of the config's own groups. One that names nothing that is
-	// there stays closed.
+	// there stays closed. A port is the way in that the mixed port is, UDP
+	// for SOCKS5 included; one open to the LAN has the mixed port's guards,
+	// which the core gives every listener that has no users of its own.
 	for _, e := range o.ExtraPorts {
 		// A port is a way in to its group of its own, takeover or not.
 		exit, ok := exitOf(in.Routes, e.Route, false)
@@ -364,8 +451,12 @@ func BuildConfig(in Input) ([]byte, error) {
 			_, ok = im.GroupOf(e.Route)
 		}
 		if ok {
+			listen := "127.0.0.1"
+			if e.Lan && in.AllowLan {
+				listen = anyAddr()
+			}
 			listeners = append(listeners, map[string]any{
-				"name": ExtraPortListener(e.Port), "type": "mixed", "listen": "127.0.0.1", "port": e.Port, "proxy": exit,
+				"name": ExtraPortListener(e.Port), "type": "mixed", "listen": listen, "port": e.Port, "proxy": exit, "udp": true,
 			})
 		}
 	}
@@ -382,6 +473,9 @@ func BuildConfig(in Input) ([]byte, error) {
 		}
 		if len(dev.TunExclude) > 0 {
 			tun["route-exclude-address"] = dev.TunExclude
+		}
+		if in.Gateway && gatewayFakeIPOnly {
+			tun["route-address"] = []string{fakeIPPrefix(o.FakeIPRange)}
 		}
 		cfg["tun"] = tun
 	}
@@ -407,7 +501,11 @@ func BuildConfig(in Input) ([]byte, error) {
 		}
 		if o.DNSMode == "fake-ip" {
 			dns["fake-ip-range"] = o.FakeIPRange
-			dns["fake-ip-filter"] = devnet.Merge(o.FakeIPFilter, dev.FakeIPFilter)
+			filter := o.FakeIPFilter
+			if blocksSTUN(in, o) && !in.Gateway {
+				filter = withoutSTUNFilter(filter)
+			}
+			dns["fake-ip-filter"] = devnet.Merge(filter, dev.FakeIPFilter)
 		}
 		if len(o.Fallback) > 0 {
 			dns["fallback"] = o.Fallback
@@ -429,7 +527,7 @@ func BuildConfig(in Input) ([]byte, error) {
 		}
 		switch {
 		case gateway:
-			dns["listen"] = "0.0.0.0:53"
+			dns["listen"] = gatewayDNSListen(in.GatewayAddr)
 		case in.Tun:
 			dns["listen"] = fmt.Sprintf("127.0.0.1:%d", LocalDNSPort)
 		}
@@ -470,10 +568,36 @@ func BuildConfig(in Input) ([]byte, error) {
 		directDNS(dns, o, nil)
 		cfg["dns"] = dns
 	}
-	if len(o.ProxyNameservers) > 0 {
-		cfg["dns"].(map[string]any)["proxy-server-nameserver"] = o.ProxyNameservers
-	}
+	nodeDNS(cfg["dns"].(map[string]any), o)
 	return yaml.Marshal(cfg)
+}
+
+// nodeDNS gives the nodes' own names their servers: those the user chose
+// for all of them, then, by pattern, those for some (#413). A provider's
+// nodes may be names only its own DoH answers for, which the public servers
+// say do not exist; a pattern hands them that DoH and leaves the other
+// providers' nodes to theirs. Adding the DoH to the list for all instead
+// would not do: the core asks a list's servers at once and takes the first
+// answer, an empty one among them. The core refuses a policy with no list
+// to fall back on, so the names the policy doesn't match keep the upstream
+// servers, which answered for them before. A developer network's policy is
+// the traffic's and doesn't come in here.
+func nodeDNS(dns map[string]any, o Options) {
+	if len(o.ProxyNameservers) > 0 {
+		dns["proxy-server-nameserver"] = o.ProxyNameservers
+	}
+	policy := dnsPolicy(o.ProxyNameserverPolicy, nil)
+	if len(policy) == 0 {
+		return
+	}
+	if len(o.ProxyNameservers) == 0 {
+		ns := o.Nameservers
+		if len(ns) == 0 {
+			ns = DefaultNameservers
+		}
+		dns["proxy-server-nameserver"] = ns
+	}
+	dns["proxy-server-nameserver-policy"] = policy
 }
 
 // directDNS gives the connections that go direct servers of their own. The
@@ -584,37 +708,61 @@ func templateRouting(in Input, o Options, dev devnet.Overlay, cfg map[string]any
 	// With the exit lock, rule mode's list is kept outside it too, and while
 	// takeover is off (guard): a group that isn't locked sends its traffic
 	// where the mode (or, off, no bowel) would, and a locked one's rules keep
-	// their place, so that a more specific rule elsewhere still comes first.
+	// their place, so that a group above it still comes first.
 	guard := in.guarding()
 	lockMode := in.locks() && (guard || in.Mode != "rule")
 	other := modeTarget(in.Mode)
 	if guard {
 		other = "DIRECT"
 	}
+	// A rule of the user's inside a developer network goes before the
+	// network's own, which go before every route group's: the interface
+	// shows both at the top of the list.
 	var mine, rest []string
-	for _, l := range routes.Lines(in.Routes, in.UserRules) {
-		if _, ok := sets[routes.RuleSetProvider(l.Set)]; l.Set != "" && !ok {
-			continue
+	// The lines are taken group by group (Lines of one group is its part of
+	// the list), for the devices with a route of their own: their rules go
+	// in before the first group that holds for every device (heldFor), and
+	// the held groups' lines further down are repeated for them there.
+	devAt, held := -1, []heldLine{}
+	for _, r := range routes.Listed(in.Routes) {
+		if devAt < 0 && !heldFor(in.Routes, r.ID) {
+			devAt = len(rest)
 		}
-		target, ok := exitOf(in.Routes, l.Route, guard)
-		if !ok {
-			continue
-		}
-		locked := isLocked(in.Routes, l.Route)
-		if lockMode && !locked {
-			target = other
-		}
-		lines := []string{withTarget(l.Text, target)}
-		if locked && target != "REJECT" {
-			if hold, ok := udpHold(l.Text); ok {
-				lines = append(lines, hold)
+		for _, l := range routes.Lines([]routes.Route{r}, in.UserRules) {
+			if _, ok := sets[routes.RuleSetProvider(l.Set)]; l.Set != "" && !ok {
+				continue
+			}
+			target, ok := exitOf(in.Routes, l.Route, guard)
+			if !ok {
+				continue
+			}
+			locked := isLocked(in.Routes, l.Route)
+			if lockMode && !locked {
+				target = other
+			}
+			lines := []string{withTarget(l.Core(), target)}
+			if locked && target != "REJECT" {
+				if hold, ok := udpHold(l.Core()); ok {
+					lines = append(lines, hold)
+				}
+			}
+			if l.Mine && dev.Covers(l.Text) {
+				mine = append(mine, lines...)
+				continue
+			}
+			rest = append(rest, lines...)
+			if devAt >= 0 && heldFor(in.Routes, r.ID) {
+				held = append(held, heldLine{l, target, locked && target != "REJECT"})
 			}
 		}
-		if l.Mine && dev.Covers(l.Text) {
-			mine = append(mine, lines...)
-		} else {
-			rest = append(rest, lines...)
-		}
+	}
+	if devAt < 0 {
+		devAt = len(rest)
+	}
+	if !lockMode && in.Mode == "rule" { // the app gives devices only while the gateway is in effect
+		top, section := deviceRules(in, held, guard)
+		mine = append(top, mine...)
+		rest = slices.Concat(rest[:devAt], section, rest[devAt:])
 	}
 	var def routes.Route
 	for _, r := range in.Routes {
@@ -630,9 +778,88 @@ func templateRouting(in Input, o Options, dev devnet.Overlay, cfg map[string]any
 		match = "DIRECT"
 	}
 	if lockMode {
-		return groups, slices.Concat(mine, ownRules(dev), rest, []string{"MATCH," + other}), nil
+		return groups, slices.Concat(mine, ownRules(dev), stunLines(in, o), rest, []string{"MATCH," + other}), nil
 	}
-	return groups, rulesFor(in.Mode, dev, mine, rest, match), nil
+	return groups, rulesFor(in.Mode, dev, mine, slices.Concat(stunLines(in, o), rest), match), nil
+}
+
+// stunPorts are the ports STUN servers listen on: the standard ones (RFC
+// 8489: 3478, and 5349 over TLS/DTLS) and Google's, which browsers and
+// many apps use by default.
+var stunPorts = []string{"3478", "5349", "19302-19309"}
+
+// stunDomains match the names STUN servers go by: a label "stun",
+// "stun1", "stun2"… followed by the rest of a name, as in
+// stun.l.google.com, stun1.l.google.com, stun.cloudflare.com and
+// global.stun.twilio.com. Two patterns, the name's first label and a later
+// one, with no parentheses, which a logic rule can't hold.
+var stunDomains = []string{`^stun[0-9]*\.`, `\.stun[0-9]*\.`}
+
+// lanSources stand for the LAN when the gateway's own network is unknown
+// (Input.GatewayLAN): the ranges a device on a LAN sends from.
+var lanSources = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+
+// blocksSTUN says whether the switch is in effect: under TUN, which brings
+// browsers' UDP to the rules, and in rule mode alone. In direct mode a
+// page leaves by this machine's address anyway, which is what STUN would
+// find; in global mode STUN leaves by the same exit as the page. Only rule
+// mode can send the two different ways.
+func blocksSTUN(in Input, o Options) bool {
+	return o.BlockSTUN && in.Tun && in.Mode == "rule"
+}
+
+// stunLines are the lines that refuse STUN, or none when the switch is
+// not in effect (blocksSTUN). They go after the way to this machine's own
+// networks (ownRules: the LAN, the tailnet) and before every route group's
+// rules, so that a STUN server under a site's name (stun.l.google.com
+// under google.com) is refused before that site's rule takes it. The lines
+// themselves also pass over private names and addresses and the tailnet's,
+// so that with those networks' rules turned off a STUN or TURN server on
+// the LAN (coturn, Jitsi) still answers. Both a server's name and its
+// ports are refused for UDP alone, which is what WebRTC's STUN uses, so
+// that TCP to them (TURN over TCP, a site on the same name) still goes by
+// the rules. With the gateway on, the lines hold for this machine's own
+// traffic alone, by leaving out what comes from the LAN it serves: 3478 is
+// also where game consoles test their NAT type.
+func stunLines(in Input, o Options) []string {
+	if !blocksSTUN(in, o) {
+		return nil
+	}
+	var notFrom string
+	if in.Gateway {
+		if in.GatewayLAN.IsValid() {
+			notFrom = ",(NOT,((SRC-IP-CIDR," + in.GatewayLAN.Masked().String() + ")))"
+		} else {
+			var lan []string
+			for _, src := range lanSources {
+				lan = append(lan, "(SRC-IP-CIDR,"+src+")")
+			}
+			notFrom = ",(NOT,((OR,(" + strings.Join(lan, ",") + "))))"
+		}
+	}
+	var rules []string
+	for _, d := range stunDomains {
+		rules = append(rules, "AND,((NETWORK,UDP),(DOMAIN-REGEX,"+d+"),(NOT,((GEOSITE,private)))"+notFrom+"),REJECT")
+	}
+	for _, port := range stunPorts {
+		rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,"+port+"),(NOT,((OR,((GEOIP,private),(IP-CIDR,"+tailnetRange+")))))"+notFrom+"),REJECT")
+	}
+	return rules
+}
+
+// tailnetRange is where Tailscale gives its nodes their addresses.
+const tailnetRange = "100.64.0.0/10"
+
+// withoutSTUNFilter is the fake-ip filter without the default entry that
+// keeps STUN servers' names out of fake-ip. With that entry their real
+// addresses come back, and a connection to one reaches the core as an
+// address alone, which the name rule can't match; without it the core
+// knows the name and refuses it. With the gateway on the entry stays: the
+// LAN's devices ask the same resolver, and a console's NAT test wants
+// STUN servers' real addresses. The port lines still refuse this
+// machine's own STUN then.
+func withoutSTUNFilter(filter []string) []string {
+	return slices.DeleteFunc(slices.Clone(filter), func(f string) bool { return f == "+.stun.*.*" })
 }
 
 // modeTarget is where a mode other than rule sends everything.
@@ -657,6 +884,49 @@ func ownRules(dev devnet.Overlay) []string {
 // (VpnService.Builder.allowFamily), and bowel's gives it IPv4 alone.
 var ipv6Leaks = runtime.GOOS != "android"
 
+// gatewayFakeIPOnly says whether TUN takes only the fake IPs while the
+// gateway is on. On Windows the LAN's adapter must forward for the
+// gateway (Windows forwards only what arrives on an adapter that
+// forwards), and an adapter that forwards sends what this machine's own
+// programs send by the route table alone: the adapter the core binds its
+// connections to (IP_UNICAST_IF, or its address) no longer counts. With
+// TUN's routes taking the whole internet, the core's own connections, to
+// its nodes, its resolvers and DIRECT, would come back into TUN, which
+// refuses them as a loop, and nothing would get out. The fake IPs are
+// what the devices are given (the gateway answers their queries with
+// them) and nothing the core dials is one, so with TUN taking those alone
+// the devices' traffic goes to the core and the core's own goes out by
+// the LAN. A connection to an address no query gave goes on to the
+// router, as without the gateway.
+var gatewayFakeIPOnly = runtime.GOOS == "windows"
+
+// gatewayDNSOnLAN says whether the gateway's resolver listens on the LAN
+// address rather than on every address. On Windows, Internet Connection
+// Sharing's resolver (which WSL, Hyper-V and the mobile hotspot start)
+// may already hold 0.0.0.0:53; the core can bind beside it, but on :: or
+// 0.0.0.0 the queries the devices send go to Sharing's, which refuses
+// them. A socket bound to the address itself takes them first. This
+// machine's own queries reach the core through TUN's DNS hijack whatever
+// it listens on.
+var gatewayDNSOnLAN = runtime.GOOS == "windows"
+
+// gatewayDNSListen is where the gateway's resolver listens.
+func gatewayDNSListen(lan netip.Addr) string {
+	if gatewayDNSOnLAN && lan.Is4() {
+		return netip.AddrPortFrom(lan, 53).String()
+	}
+	return "0.0.0.0:53"
+}
+
+// fakeIPPrefix is the network of the fake IPs as a route; the setting is
+// the first address and the prefix ("198.18.0.1/16").
+func fakeIPPrefix(r string) string {
+	if p, err := netip.ParsePrefix(r); err == nil {
+		return p.Masked().String()
+	}
+	return "198.18.0.0/16"
+}
+
 // isLocked says whether route id has the exit lock.
 func isLocked(all []routes.Route, id string) bool {
 	return slices.ContainsFunc(all, func(r routes.Route) bool { return r.ID == id && r.Locked })
@@ -670,6 +940,15 @@ func isLocked(all []routes.Route, id string) bool {
 // QUIC falls back to TCP, which the node carries. TCP fails its first
 // condition at once. False for a rule it can't be written for.
 func udpHold(rule string) (string, bool) {
+	// A rule for ports held to a network is a logic rule already, which
+	// logicSafe can't take: TCP's has no UDP to hold, UDP's is held by
+	// its ports.
+	if network, ports, ok := routes.PortRule(rule); ok && network != "" {
+		if network == "tcp" {
+			return "", false
+		}
+		rule = "DST-PORT," + ports
+	}
 	sub, ok := logicSafe(rule)
 	if !ok {
 		return "", false
@@ -763,6 +1042,9 @@ func tsnetProxy(name string, t devnet.Tsnet) map[string]any {
 	if t.AuthKey != "" {
 		p["auth-key"] = t.AuthKey
 	}
+	if t.ControlURL != "" {
+		p["control-url"] = t.ControlURL
+	}
 	return p
 }
 
@@ -809,8 +1091,11 @@ func addAbsent(policy, more map[string][]string) {
 }
 
 // lockedDNS is the nameserver-policy that asks a locked group's names of
-// DNS servers by the group: the core's own servers, through its node. The
-// core answers an app's A and AAAA questions itself under fake-ip, but asks
+// DNS servers by the group, through its node: the user's fallback servers,
+// those for names abroad, or else LockedNameservers. Not the core's own
+// nameservers, which are for this country's names: asked from abroad they
+// answer slowly, fail, or answer for the wrong place (#349). The core
+// answers an app's A and AAAA questions itself under fake-ip, but asks
 // upstream the others (the HTTPS records browsers want, TXT) and, in other
 // modes, all of them: from this machine's address, to servers it can see,
 // for names that are to leave by the node alone. Through the group they
@@ -824,9 +1109,9 @@ func lockedDNS(in Input, o Options) map[string][]string {
 	if !in.locks() || in.guarding() {
 		return nil
 	}
-	servers := proxiable(o.Nameservers)
+	servers := proxiable(o.Fallback)
 	if len(servers) == 0 {
-		servers = DefaultNameservers
+		servers = LockedNameservers
 	}
 	behavior := map[string]string{}
 	for _, s := range in.RuleSets {

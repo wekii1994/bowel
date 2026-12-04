@@ -250,6 +250,31 @@ func TestDeleteGroupClearsTargets(t *testing.T) {
 	}
 }
 
+// Deleting a group with drop takes the user's rules in it along, and the
+// group tells beforehand how many there are.
+func TestDeleteGroupDropsRules(t *testing.T) {
+	x := testBridge(t)
+	ctx := context.Background()
+	if err := x.routeOp(ctx, callArgs{Op: "newGroup", Name: "工作"}); err != nil {
+		t.Fatal(err)
+	}
+	g := group(t, x, "工作")
+	if err := x.change(ctx, func(s *settings.Settings) {
+		s.Rules = append(s.Rules, routes.UserRule{Kind: routes.KindSuffix, Value: "work.example", Route: g.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if g = group(t, x, "工作"); g.OwnRules != 1 || g.OwnServices != 0 {
+		t.Fatalf("own: %d rules, %d services", g.OwnRules, g.OwnServices)
+	}
+	if err := x.routeOp(ctx, callArgs{Op: "deleteGroup", ID: g.ID, To: routes.Default, Drop: true}); err != nil {
+		t.Fatal(err)
+	}
+	if r := x.set.Get().Rules; len(r) != 0 {
+		t.Fatalf("rules stayed: %+v", r)
+	}
+}
+
 // 测试一个地址 and an activity row both lead to the service holding the rule.
 func TestRuleLeadsToItsService(t *testing.T) {
 	x := testBridge(t)
@@ -390,9 +415,9 @@ func TestReloadKeepsTunDescriptor(t *testing.T) {
 }
 
 // A route group moves on the phone as it does on the desktop: it takes
-// another's place in the list, and of two equally specific rules the core
-// is given the one of the group listed first before the other's. 直连 and
-// 拦截 move too; the default route neither moves nor gives up its place.
+// another's place in the list, and the core is given the rules of the group
+// listed first before the other's. 直连 and 拦截 move too; the default route
+// neither moves nor gives up its place.
 func TestMoveGroup(t *testing.T) {
 	x := testBridge(t)
 	ctx := context.Background()
@@ -423,23 +448,27 @@ func TestMoveGroup(t *testing.T) {
 			t.Fatalf("%s at %d, %s at %d: the first should come first", a, ia, b, ib)
 		}
 	}
-	const ai, media = "DOMAIN-SUFFIX,chatgpt.com", "DOMAIN-SUFFIX,netflix.com" // as specific as each other
-	want(routes.Default, "ai", "media", "dev", "direct", routes.Reject)
+	const ai, media = "DOMAIN-SUFFIX,chatgpt.com", "DOMAIN-SUFFIX,netflix.com"
+	want(routes.Default, routes.Reject, "ai", "media", "dev", "direct")
 	first(ai, media)
 
 	if err := x.routeOp(ctx, callArgs{Op: "moveGroup", ID: "media", To: "ai"}); err != nil {
 		t.Fatal(err)
 	}
-	want(routes.Default, "media", "ai", "dev", "direct", routes.Reject)
+	want(routes.Default, routes.Reject, "media", "ai", "dev", "direct")
 	first(media, ai)
 
 	if err := x.routeOp(ctx, callArgs{Op: "moveGroup", ID: "media", To: "dev"}); err != nil {
 		t.Fatal(err)
 	}
-	want(routes.Default, "ai", "dev", "media", "direct", routes.Reject)
+	want(routes.Default, routes.Reject, "ai", "dev", "media", "direct")
 	first(ai, media)
 
-	// 直连 and 拦截 move too: 拦截 first, its rules before the others'.
+	// 直连 and 拦截 move too: 拦截 below 开发, then back on top.
+	if err := x.routeOp(ctx, callArgs{Op: "moveGroup", ID: routes.Reject, To: "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	want(routes.Default, "ai", "dev", routes.Reject, "media", "direct")
 	if err := x.routeOp(ctx, callArgs{Op: "moveGroup", ID: routes.Reject, To: "ai"}); err != nil {
 		t.Fatal(err)
 	}
@@ -458,8 +487,18 @@ func TestHideNode(t *testing.T) {
 	ctx := context.Background()
 	node := x.view().Nodes[0].Name
 	name, _, _ := strings.Cut(node, core.NodeSep)
-	if _, err := x.hideNode(ctx, node, true); err != nil {
+	if err := x.change(ctx, func(s *settings.Settings) {
+		s.Routing.ChangePolicy("ai", func(q *routes.Policy) { q.Nodes, q.ExceptNodes = []string{node}, true })
+		s.Routing.ChangePolicy("media", func(q *routes.Policy) { q.Nodes = []string{node} })
+	}); err != nil {
 		t.Fatal(err)
+	}
+	picked, err := x.hideNode(ctx, node, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(picked, []string{group(t, x, "流媒体").Name}) {
+		t.Fatalf("groups picking the hidden node: %v", picked)
 	}
 	v := x.view()
 	if len(v.Nodes) != 1 || v.Nodes[0].Name == node || v.Providers[0].Nodes != 1 {
@@ -539,5 +578,138 @@ func TestGroupGoesDirect(t *testing.T) {
 	}
 	if g := group(t, x, "AI 服务"); g.Direct || g.Mode != routes.ModeOrder {
 		t.Fatalf("back on a node: %+v", g)
+	}
+}
+
+// The list is the order on the phone too: a rule a group above takes all
+// of says what takes it, and counts for the word over the list; moving
+// its group above that one ends it. 其他流量's rules change nothing, and
+// 国内网站 shows the hosts it leaves to it.
+func TestRoutingSaysWhatNeverMatches(t *testing.T) {
+	x := testBridge(t)
+	ctx := context.Background()
+	if err := x.routeOp(ctx, callArgs{Op: "addRule", Kind: routes.KindSuffix, Text: "api.openai.com", Route: "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	find := func(d routingData, group, value string) (ruleData, serviceData) {
+		for _, g := range d.Groups {
+			for _, s := range g.Services {
+				for _, r := range s.Rules {
+					if g.ID == group && r.Value == value {
+						return r, s
+					}
+				}
+			}
+		}
+		t.Fatalf("no %s in %s", value, group)
+		return ruleData{}, serviceData{}
+	}
+	d := x.routing()
+	if r, _ := find(d, "dev", "api.openai.com"); d.Hidden != 1 || r.Shadowed != "不会生效：上面「AI 服务 / OpenAI」的 *.openai.com 先匹配" {
+		t.Errorf("hidden %d, the rule %+v", d.Hidden, r)
+	}
+	if _, cn := find(d, "direct", "cn"); !slices.Equal(cn.Except, []string{"googleapis.cn", "xn--ngstr-lra8j.com"}) {
+		t.Errorf("国内网站: %+v", cn)
+	}
+	for _, g := range d.Groups {
+		if g.Pointless != (g.ID == routes.Default) {
+			t.Errorf("%s: pointless %v", g.ID, g.Pointless)
+		}
+	}
+	if err := x.routeOp(ctx, callArgs{Op: "moveGroup", ID: "dev", To: "ai"}); err != nil {
+		t.Fatal(err)
+	}
+	if d := x.routing(); d.Hidden != 0 {
+		t.Errorf("with 开发 above AI 服务: hidden %d", d.Hidden)
+	}
+}
+
+func TestSetScopePicks(t *testing.T) {
+	x := testBridge(t)
+	ctx := context.Background()
+	if err := x.routeOp(ctx, callArgs{Op: "newGroup", Name: "工作"}); err != nil {
+		t.Fatal(err)
+	}
+	g := group(t, x, "工作")
+	set := func(payload string) groupData {
+		t.Helper()
+		a := callArgs{Op: "setScope", ID: g.ID}
+		if err := json.Unmarshal([]byte(payload), &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := x.routeOp(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		return group(t, x, "工作")
+	}
+	set(`{"regions":["JP"], "providers":["p"], "exceptProviders":true}`)
+	g = set(`{"pickNodes":["jp1","jp2"]}`)
+	if !slices.Equal(g.Picks, []string{"jp1", "jp2"}) || !slices.Equal(g.Regions, []string{"JP"}) || !slices.Equal(g.Providers, []string{"p"}) || !g.Except {
+		t.Fatalf("partial pick update: %+v", g)
+	}
+	g = set(`{"pickNodesExcept":true}`)
+	if !g.PicksExcept || !slices.Equal(g.Picks, []string{"jp1", "jp2"}) {
+		t.Fatalf("partial mode update: %+v", g)
+	}
+	g = set(`{"regions":[], "providers":[]}`)
+	if len(g.Regions) != 0 || len(g.Providers) != 0 || g.Except || !g.PicksExcept || len(g.Picks) != 2 {
+		t.Fatalf("clear regions and reset provider scope while keeping node scope: %+v", g)
+	}
+	g = set(`{"pickNodes":[]}`)
+	if len(g.Picks) != 0 || !g.PicksExcept {
+		t.Fatalf("clear just picks: %+v", g)
+	}
+	g = set(`{"pickNodes":[], "pickNodesExcept":false}`)
+	if len(g.Picks) != 0 || g.PicksExcept {
+		t.Fatalf("reset the node scope: %+v", g)
+	}
+	q := routes.Policy{Nodes: []string{"jp1"}, ExceptNodes: true, Regions: []string{"JP"}, Providers: []string{"p"}, ExceptProviders: true}
+	if inScope(q, "jp1", "other", "JP") || inScope(q, "jp2", "p", "JP") || inScope(q, "jp2", "other", "HK") || !inScope(q, "jp2", "other", "JP") {
+		t.Fatal("node, region and provider filters should all apply")
+	}
+}
+
+// A rule of addresses resolves as the switch says: the user's in the rule,
+// set when it is added and kept through an edit, a built-in's in the plan.
+func TestSetResolve(t *testing.T) {
+	x := testBridge(t)
+	ctx := context.Background()
+	if err := x.routeOp(ctx, callArgs{Op: "addRule", Kind: routes.KindIP, Text: "10.9.0.0/16", Route: "direct", Resolve: true}); err != nil {
+		t.Fatal(err)
+	}
+	mine := routes.UserRule{Kind: routes.KindIP, Value: "10.9.0.0/16", Route: "direct", Resolve: true}
+	if got := x.set.Get().Rules; !slices.Equal(got, []routes.UserRule{mine}) {
+		t.Fatalf("added: %+v", got)
+	}
+	if err := x.routeOp(ctx, callArgs{Op: "editRule", Old: mine, Kind: routes.KindIP, Text: "10.8.0.0/16", Route: "direct", Resolve: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := x.set.Get().Rules; len(got) != 1 || !got[0].Resolve || got[0].Value != "10.8.0.0/16" {
+		t.Fatalf("edited: %+v", got)
+	}
+	if err := x.routeOp(ctx, callArgs{Op: "setResolve", ID: routes.MineID("direct"), Text: "IP-CIDR,10.8.0.0/16,no-resolve", On: false}); err != nil {
+		t.Fatal(err)
+	}
+	if got := x.set.Get().Rules; len(got) != 1 || got[0].Resolve {
+		t.Fatalf("switched off: %+v", got)
+	}
+	if err := x.routeOp(ctx, callArgs{Op: "setResolve", ID: "cn", Text: "GEOIP,CN,no-resolve", On: true}); err != nil {
+		t.Fatal(err)
+	}
+	var got []ruleData
+	for _, g := range x.routing().Groups {
+		for _, s := range g.Services {
+			for _, r := range s.Rules {
+				if s.ID == "cn" && r.Text == "GEOIP,CN,no-resolve" {
+					got = append(got, r)
+				}
+			}
+		}
+	}
+	if len(got) != 1 || !got[0].Resolvable || !got[0].Resolve {
+		t.Fatalf("国内网站's GeoIP rule: %+v", got)
+	}
+	if err := x.routeOp(ctx, callArgs{Op: "setResolve", ID: "cn", Text: "GEOSITE,cn", On: true}); err == nil {
+		t.Fatal("a GeoSite rule took resolve")
 	}
 }

@@ -9,8 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
 // Servers maps a provider's node names, as the provider's content has
@@ -26,7 +24,22 @@ func (s *Store) Servers(id string) map[string]string {
 	for _, n := range s.hidden(id) {
 		delete(out, n)
 	}
+	if only, ok := s.only(id); ok {
+		for n := range out {
+			if n != only {
+				delete(out, n)
+			}
+		}
+	}
 	return out
+}
+
+// only is the one node a composite node takes from its file.
+func (s *Store) only(id string) (string, bool) {
+	if p, _ := s.Get(id); p.Chain != nil {
+		return p.Chain.Landing, true
+	}
+	return "", false
 }
 
 // Names are the names of provider id's nodes as its file has them, those
@@ -40,20 +53,16 @@ func (s *Store) Names(id string) []string {
 		return nil
 	}
 	hidden := s.hidden(id)
-	return slices.DeleteFunc(parseNames(b), func(n string) bool { return slices.Contains(hidden, n) })
+	only, one := s.only(id)
+	return slices.DeleteFunc(parseNames(b), func(n string) bool { return slices.Contains(hidden, n) || one && n != only })
 }
 
 func parseNames(data []byte) []string {
-	var doc struct {
-		Proxies []struct {
-			Name string `yaml:"name"`
-		} `yaml:"proxies"`
-	}
 	var out []string
-	if yaml.Unmarshal(data, &doc) == nil && len(doc.Proxies) > 0 {
-		for _, p := range doc.Proxies {
-			if p.Name != "" && !IsInfo(p.Name) {
-				out = append(out, p.Name)
+	if list, _ := clashProxies(data); len(list) > 0 {
+		for _, p := range list {
+			if n := str(p["name"]); n != "" && !IsInfo(n) {
+				out = append(out, n)
 			}
 		}
 		return out
@@ -67,17 +76,11 @@ func parseNames(data []byte) []string {
 // parseServers reads what mihomo reads: Clash YAML, or node links, perhaps
 // in Base64.
 func parseServers(data []byte) map[string]string {
-	var doc struct {
-		Proxies []struct {
-			Name   string `yaml:"name"`
-			Server string `yaml:"server"`
-		} `yaml:"proxies"`
-	}
 	out := map[string]string{}
-	if yaml.Unmarshal(data, &doc) == nil && len(doc.Proxies) > 0 {
-		for _, p := range doc.Proxies {
-			if p.Server != "" && !IsInfo(p.Name) {
-				out[p.Name] = p.Server
+	if list, _ := clashProxies(data); len(list) > 0 {
+		for _, p := range list {
+			if n, server := str(p["name"]), str(p["server"]); server != "" && !IsInfo(n) {
+				out[n] = server
 			}
 		}
 		return out

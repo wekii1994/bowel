@@ -4,6 +4,8 @@ import 'package:flutter/widgets.dart';
 import '../app/i18n.dart';
 import '../app/state.dart';
 import '../ui/atoms.dart';
+import '../ui/christmas.dart';
+import '../ui/focus.dart';
 import '../ui/skin.dart';
 
 /// How much room the window has, which decides the board and the navigation.
@@ -11,11 +13,37 @@ import '../ui/skin.dart';
 /// is never a question of which device the app is on.
 enum WindowForm { phone, medium, wide }
 
-/// Under 600 tall, with the bars taken off, the grids can't hold their cards.
-WindowForm windowFormOf(Size s) => s.width < 600 || s.height < 600 ? WindowForm.phone : (s.width < 900 ? WindowForm.medium : WindowForm.wide);
+/// Under 520 tall, with the bars and margins taken off, the grids can't hold
+/// their cards: a phone on its side stays a phone.
+WindowForm windowFormOf(Size s) => s.width < 600 || s.height < 520 ? WindowForm.phone : (s.width < 900 ? WindowForm.medium : WindowForm.wide);
+
+/// A big window as wide and short as a TV's.
+bool _tvShaped(Size s) => windowFormOf(s) != WindowForm.phone && s.width >= s.height * 1.7;
+
+/// The height a TV-shaped window is drawn at. A TV's screen is 960x540 as
+/// Flutter counts it, which only just holds the grid at a phone's sizes; drawn
+/// 720 tall it has the room of a desktop window, and the board is the
+/// desktop's, at the desktop's sizes.
+const tvCanvasHeight = 720.0;
+
+/// How much smaller than Flutter counts it a window is drawn: under 1 for a
+/// TV-shaped one shorter than [tvCanvasHeight], 1 for anything else.
+double canvasScaleOf(Size s) => _tvShaped(s) && s.height < tvCanvasHeight ? s.height / tvCanvasHeight : 1;
+
+/// A TV-shaped window keeps a thin margin all round, since a TV may draw its
+/// picture a little past the edges of the glass; most draw all of it now, so
+/// it is less than the 5% the old guidance asked. A system bar along an
+/// edge is margin already: [bars] is what they keep, and this only adds what
+/// they leave short.
+EdgeInsets overscanOf(Size s, [EdgeInsets bars = EdgeInsets.zero]) {
+  if (!_tvShaped(s)) return EdgeInsets.zero;
+  final h = (s.width * .025).roundToDouble(), v = (s.height * .03).roundToDouble();
+  double over(double want, double kept) => want > kept ? want - kept : 0;
+  return EdgeInsets.fromLTRB(over(h, bars.left), over(v, bars.top), over(h, bars.right), over(v, bars.bottom));
+}
 
 class FrameData {
-  const FrameData({required this.top, required this.barInset, required this.nativeBar, required this.homeIndicator, required this.form});
+  const FrameData({required this.top, required this.barInset, required this.nativeBar, required this.homeIndicator, required this.form, this.overscan = EdgeInsets.zero});
 
   final double top;
 
@@ -23,6 +51,9 @@ class FrameData {
   final double barInset, homeIndicator;
   final bool nativeBar;
   final WindowForm form;
+
+  /// What a TV may not show: everything that reads or acts stays inside it.
+  final EdgeInsets overscan;
 
   /// Flutter draws the tabs along the top, as the desktop window has them.
   bool get drawnTopBar => !nativeBar && form != WindowForm.phone;
@@ -41,7 +72,7 @@ class Frame extends InheritedWidget {
   @override
   bool updateShouldNotify(Frame oldWidget) {
     final a = data, b = oldWidget.data;
-    return a.top != b.top || a.barInset != b.barInset || a.nativeBar != b.nativeBar || a.homeIndicator != b.homeIndicator || a.form != b.form;
+    return a.top != b.top || a.barInset != b.barInset || a.nativeBar != b.nativeBar || a.homeIndicator != b.homeIndicator || a.form != b.form || a.overscan != b.overscan;
   }
 }
 
@@ -72,7 +103,8 @@ class ListPage extends StatelessWidget {
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         pageTitle(l, title),
         SizedBox(height: marginTop),
-        Expanded(child: list(10)),
+        // a focused row stands out past the list's sides
+        Expanded(child: ClipRect(clipper: const SideRoomClip(), child: list(10))),
         if (dock != null)
           Container(
             padding: EdgeInsets.fromLTRB(16, 8, 16, kb > 0 ? kb + 8 : 8),
@@ -87,7 +119,7 @@ class ListPage extends StatelessWidget {
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         pageTitle(l, title),
         SizedBox(height: marginTop),
-        Expanded(child: list(dock == null ? clearance + 10 : clearance + dockH + 10)),
+        Expanded(child: ClipRect(clipper: const SideRoomClip(), child: list(dock == null ? clearance + 10 : clearance + dockH + 10))),
       ]),
       if (dock != null) ...[
         Positioned(
@@ -124,7 +156,7 @@ class Toast extends StatelessWidget {
     return Positioned(
       left: 0,
       right: 0,
-      bottom: Frame.of(context).barReserve + 12,
+      bottom: Frame.of(context).barReserve + 12 + Frame.of(context).overscan.bottom,
       child: IgnorePointer(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -169,8 +201,8 @@ class UpdateNotice extends StatelessWidget {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    Text(tr('去下载', 'Download'), maxLines: 1, style: l.text(13.5, weight: 600, color: l.ink2, lh: 20)),
-                    Ic('chev', size: 13, color: l.ink2),
+                    Text(app.updateOpening ? tr('正在检查…', 'Checking…') : tr('去下载', 'Download'), maxLines: 1, style: l.text(13.5, weight: 600, color: l.ink2, lh: 20)),
+                    if (!app.updateOpening) Ic('chev', size: 13, color: l.ink2),
                   ]),
                 ),
               ),
@@ -186,8 +218,11 @@ class UpdateNotice extends StatelessWidget {
 /// Android has no system tab bar to host, so Flutter draws Material 3's. It
 /// follows the skin. iOS uses the real one, from the native shell.
 class AndroidBar extends StatelessWidget {
-  const AndroidBar({super.key, required this.app});
+  const AndroidBar({super.key, required this.app, this.focus});
   final AppState app;
+
+  /// One node per tab, for a remote's Back to bring focus to.
+  final List<FocusNode>? focus;
 
   static List<(IconData, String)> get items => [
         (Icons.speed, tr('代理', 'Proxy')),
@@ -199,24 +234,34 @@ class AndroidBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l = Skin.of(context);
+    // Three-button navigation sits right under the labels at its bare inset
+    // (48dp), where a gesture handle's (about 24dp) is mostly empty already.
     final inset = MediaQuery.paddingOf(context).bottom;
-    return Container(
-      padding: EdgeInsets.fromLTRB(8, 10, 8, inset > 0 ? inset : 12),
+    final bar = Container(
+      padding: EdgeInsets.fromLTRB(8, 10, 8, inset >= 40 ? inset + 6 : (inset > 0 ? inset : 12)),
       decoration: BoxDecoration(color: l.card, border: Border(top: BorderSide(color: l.hair2))),
       child: Row(children: [
         for (final (i, it) in items.indexed)
           Expanded(
-            child: GestureDetector(
+            child: KeyTarget(onActivate: () => app.selectTab(i), onLit: (lit) {
+              if (lit && app.tab != i) app.selectTab(i);
+            }, radius: 16, focusNode: focus?[i], child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () => app.selectTab(i),
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Stack(clipBehavior: Clip.none, alignment: Alignment.center, children: [
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 240),
-                    curve: const Cubic(.2, 0, 0, 1),
-                    width: app.tab == i ? 64 : 26,
-                    height: 32,
-                    decoration: BoxDecoration(color: app.tab == i ? l.accent.withValues(alpha: .34) : const Color(0x00000000), borderRadius: l.br(16)),
+                  SnowCapped(
+                    seed: i,
+                    radius: l.r(16),
+                    // snow on the pill of the tab that's open, none where there's no pill
+                    show: app.tab == i,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 240),
+                      curve: const Cubic(.2, 0, 0, 1),
+                      width: app.tab == i ? 64 : 26,
+                      height: 32,
+                      decoration: BoxDecoration(color: app.tab == i ? l.accent.withValues(alpha: .34) : const Color(0x00000000), borderRadius: l.br(16)),
+                    ),
                   ),
                   Icon(it.$1, size: 24, color: app.tab == i ? l.ink : l.ink2),
                   if (i == 2) Positioned(top: 1, right: 16, child: Dot(l.warn)),
@@ -225,17 +270,22 @@ class AndroidBar extends StatelessWidget {
                 const SizedBox(height: 3),
                 Text(it.$2, maxLines: 1, style: l.text(12, weight: app.tab == i ? 700 : 500, color: app.tab == i ? l.ink : l.ink2, lh: 16).copyWith(shadows: const [])),
               ]),
-            ),
+            )),
           ),
       ]),
     );
+    // Christmas's snowbank lies along the bar's top
+    return BarSnow(child: bar);
   }
 }
 
 /// The tabs on a big Android window: the desktop's segmented row, along the top.
 class TopTabs extends StatelessWidget {
-  const TopTabs({super.key, required this.app});
+  const TopTabs({super.key, required this.app, this.focus});
   final AppState app;
+
+  /// One node per tab, for a remote's Back to bring focus to.
+  final List<FocusNode>? focus;
 
   @override
   Widget build(BuildContext context) {
@@ -250,17 +300,36 @@ class TopTabs extends StatelessWidget {
             decoration: BoxDecoration(color: l.hair2, borderRadius: l.br(10)),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               for (final (i, it) in AndroidBar.items.indexed)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => app.selectTab(i),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 200),
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                    decoration: BoxDecoration(color: app.tab == i ? l.accent : const Color(0x00000000), borderRadius: l.br(7)),
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      Text(it.$2, maxLines: 1, style: l.text(13, weight: 600, color: app.tab == i ? l.onAccent : l.ink2, lh: 18).copyWith(shadows: const [])),
-                      if (i == 2) ...[const SizedBox(width: 6), Dot(l.warn)],
-                    ]),
+                // Focused, a tab inverts; the one shown keeps a mark then. A
+                // remote shows a tab's page as it gets there, no OK needed.
+                KeyTarget(
+                  onActivate: () => app.selectTab(i),
+                  onLit: (lit) {
+                    if (lit && app.tab != i) app.selectTab(i);
+                  },
+                  radius: 7,
+                  focusNode: focus?[i],
+                  look: FocusLook.invert,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => app.selectTab(i),
+                    child: Builder(builder: (context) {
+                      final lit = focusLit(context), on = app.tab == i;
+                      final inv = invertedOf(l, fill: on ? l.accent : null);
+                      return AnimatedContainer(
+                        duration: lit || keyDriven ? focusMotion(context) : const Duration(milliseconds: 200),
+                        curve: focusCurve,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                        decoration: BoxDecoration(color: lit ? inv.fill : (on ? l.accent : const Color(0x00000000)), borderRadius: l.br(7)),
+                        child: Stack(clipBehavior: Clip.none, alignment: Alignment.center, children: [
+                          Row(mainAxisSize: MainAxisSize.min, children: [
+                            invertContent(lit ? inv.on : null, Text(it.$2, maxLines: 1, style: l.text(13, weight: 600, color: on ? l.onAccent : l.ink2, lh: 18).copyWith(shadows: const []))),
+                            if (i == 2) ...[const SizedBox(width: 6), Dot(l.warn)],
+                          ]),
+                          if (lit && on) Positioned(bottom: -4, child: selectedMark(l)),
+                        ]),
+                      );
+                    }),
                   ),
                 ),
             ]),

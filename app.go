@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"github.com/egoist/mygo/netproxy"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/oboo/moho/internal/asn"
 	"github.com/oboo/moho/internal/core"
 	"github.com/oboo/moho/internal/devnet"
 	"github.com/oboo/moho/internal/gateway"
@@ -62,12 +64,12 @@ type App struct {
 	loc       *locate.Locator
 	http      *http.Client
 	coreBin   string      // the bundled core
-	tunBin    string      // the setuid copy TUN runs
+	tunBin    string      // the copy TUN runs: setuid, or on Windows started elevated
 	tunStale  atomic.Bool // tunBin is another version than coreBin
 	// tunFault is why the core at tunBin did not start; while it is set
 	// the bundled core runs in its place, with TUN out of its config.
 	tunFault  atomic.Pointer[string]
-	tunGone   atomic.Bool // what tunBin's installation stands for was removed: it is to be made again
+	tunAsking atomic.Bool // Windows' UAC prompt for TUN's core waits for an answer (tunPrompt)
 	lockFell  atomic.Bool // the exit lock's fallback to the system proxy, as refresh last found it
 	tunUp     tunUpProbe  // whether the core's TUN device is up, as last asked (app_tun.go); under mu
 	probePort int
@@ -75,6 +77,9 @@ type App struct {
 	// tunFirewall is whether a firewall that may drop what comes back on
 	// the TUN device was on at the last look (probeTunDNS).
 	tunFirewall atomic.Bool
+	// handingOver: the quit under way is a restart for an update, which
+	// leaves the core running for the new version (app_handover.go).
+	handingOver atomic.Bool
 
 	setMu     sync.Mutex // serialises updateSettings
 	routesMu  sync.Mutex // guards the two below: see routes
@@ -90,17 +95,24 @@ type App struct {
 	// when they are.
 	dnsErr  atomic.Pointer[string]
 	dnsHeld atomic.Pointer[time.Time]
+	// proxyAdmin and dnsAdmin say that the last failure of each was the
+	// Mac asking for an administrator: the status then offers the
+	// authorization in place of another try (issue 189).
+	proxyAdmin, dnsAdmin atomic.Bool
 	// openAtLogin is whether Moho is a login item, as last read.
 	openAtLogin bool
-	mu          sync.Mutex
-	pending     map[string]bool
-	locating    map[string]bool
-	sys         sysproxy.Status
-	proxyErr    string       // why the last try to take the system proxy failed
-	failed      *failedWrite // that try, if the OS refused it: see retryWrite
-	writtenLine string       // what noteWritten last put in the log
-	proxies     map[string]mihomo.Proxy
-	provNodes   map[string][]string // provider id → node names, in the provider's order
+	// loginNeedsAdmin: Windows won't start it at login, for the program is
+	// marked to run as administrator (login_layers.go).
+	loginNeedsAdmin bool
+	mu              sync.Mutex
+	pending         map[string]bool
+	locating        map[string]bool
+	sys             sysproxy.Status
+	proxyErr        string       // why the last try to take the system proxy failed
+	failed          *failedWrite // that try, if the OS refused it: see retryWrite
+	writtenLine     string       // what noteWritten last put in the log
+	proxies         map[string]mihomo.Proxy
+	provNodes       map[string][]string // provider id → node names, in the provider's order
 	// nodesSig is the names /proxies had when provNodes was read, at
 	// nodesAt: the providers' lists are read again when they change.
 	nodesSig uint64
@@ -118,6 +130,12 @@ type App struct {
 	// refused tells the failed tests a site answered with a refusal from
 	// the ones nothing answered, read off each refresh's node lists.
 	refused speed.Refusals
+	// carry holds the nodes' tests across a reload that changes only the
+	// route groups: the core loses them with its old providers.
+	carry speed.Carry
+	// rechecks are the second tests asked for a route's node that failed
+	// once, by what was tested (failureSure).
+	rechecks map[speed.Target]recheck
 	// viewing is what each window last drew, by window.
 	viewing map[string]viewing
 	// nodeProxies are the providers' nodes as last read. The maps below are
@@ -127,6 +145,7 @@ type App struct {
 	bandwidth   map[string]bandwidthResult // each node's last download test, by node
 	pingMu      sync.Mutex                 // guards pingEnv
 	pingEnv     pingEnv
+	names       nameChecks // lookups of failed nodes' server names (app_nodedns.go)
 	you         *locate.Result
 	lastNode    map[string]string // route id → node, to notice automatic switches
 	switched    *switchNote
@@ -149,6 +168,8 @@ type App struct {
 	// winShown is whether the main window is shown, kept from its events
 	// for goroutines that may not wait on the main thread to ask.
 	winShown atomic.Bool
+	// hk is the global shortcut that shows and hides it (app_hotkey.go).
+	hk       hotkeyState
 	tray     *mygo.Tray
 	quitting bool
 	quitOnce sync.Once
@@ -158,6 +179,7 @@ type App struct {
 	gwProbe   gwProbe
 	gwProbing bool
 	gwErr     error
+	gwAddr    netip.Addr // the LAN address the last config was built with (gatewayAddr)
 	// Whether the system's DNS is pointed at TUN, as last asked (app_tun.go).
 	tunDNS     tunDNSProbe
 	tunDNSBusy bool
@@ -213,23 +235,26 @@ func newApp() (*App, error) {
 	if tun.RootCore() {
 		tunBin = bin // root's child has TUN's rights already: no copy
 	}
-	run := bin
-	stale := false
-	if tunBin != bin && tun.Installed(tunBin) {
-		// A root copy older than this version, or on macOS one signed under
-		// a name that cannot tell applications apart: while TUN needs it, it
-		// stays until the user authorizes a new one; otherwise the new core
-		// runs.
-		stale = tun.Stale(bin, tunBin)
-		if !stale || st.Get().Tun {
-			run = tunBin
-		}
-	}
+	run, stale := startBin(st.Get(), bin, tunBin, tun.AsksEachStart, tun.Installed, tun.Stale)
 	cm, err := core.New(run, tun.CoreDir)
 	if err != nil {
 		return nil, err
 	}
-	cm.Spawn = spawnTun
+	cm.Spawn = func(b string) (core.Process, error) { return spawnTun(b, bin) }
+	if tun.AsksEachStart {
+		// Windows makes the copy from the bundled core as it starts it, so
+		// until then the bundled one stands for it.
+		cm.Source = func(b string) string {
+			if b == tunBin {
+				return bin
+			}
+			return b
+		}
+	}
+	// By the copy TUN runs on whatever the next start runs: on Windows a
+	// core left running elevated is not the app's to end as a process
+	// (tun.Attach), also when it is replaced.
+	cm.Attach = func(pid int) core.Process { return attachTun(tunBin, pid) }
 	probe, err := core.FreePort()
 	if err != nil {
 		return nil, err
@@ -254,6 +279,12 @@ func newApp() (*App, error) {
 	a.mon.Mine = gateway.LocalAddrs
 	a.mon.Every = a.pollEvery
 	a.devs.path = filepath.Join(data, "gateway-devices.json")
+	nets := asn.New(filepath.Join(data, "ASN.mmdb"), a.http)
+	nets.OnLoad = a.emit
+	a.loc.Network = func(ip string) (uint32, string, bool) {
+		n, ok := nets.Lookup(ip)
+		return n.Number, n.Org, ok
+	}
 	a.revive = &reviver{state: func() core.State { return cm.Status().State }, quitting: a.isQuitting, apply: a.applyConfig, sleep: time.Sleep}
 	cm.OnStatus = func(s core.Status) { a.onCoreStatus(s) }
 	cm.OnListenError = func() { a.emit() }
@@ -266,10 +297,11 @@ func newApp() (*App, error) {
 // kept, which the core's config names. mihomo reads nothing outside its
 // own directory unless a SAFE_PATHS variable allows it, and only a core
 // that is the app's child can be given one. On Windows the core TUN runs
-// on is started by a scheduled task, with no environment of the app's, so
-// there the files live inside the core's directory, and what an earlier
-// version kept beside it is moved in once. A move that fails (a file in
-// use) leaves the files where they were, for the next start to try again.
+// on is started elevated, through a UAC prompt, with the user's own
+// environment and none of the app's, so there the files live inside the
+// core's directory, and what an earlier version kept beside it is moved
+// in once. A move that fails (a file in use) leaves the files where they
+// were, for the next start to try again.
 func storeDir(data, name, goos string) string {
 	old := filepath.Join(data, name)
 	if goos != "windows" {
@@ -306,12 +338,14 @@ func bundledCore() string {
 	return filepath.Join(dir, runtime.GOOS+"-"+runtime.GOARCH, "bin", name)
 }
 
-// bundledFonts are the faces shipped in resources/fonts, each unmodified
-// beside its license, as the licenses require: the interface face (ui.go's
-// sans) under its own name, and the skins' (skins.go) under one family
-// each, since their files name themselves by weight ("Jost* Semi").
+// bundledFonts are the faces shipped in resources/fonts, each beside its
+// license, as the licenses require, under one family each, since the skins'
+// (skins.go) files name themselves by weight ("Jost* Semi"). The interface
+// face (ui.go's sans), Raise Sans, ships with Windows and Linux alone, in
+// resources/windows and resources/linux: a Mac has PingFang, whose Chinese
+// is of the same design, and the app is 4 MB smaller without it.
 var bundledFonts = []struct{ file, family, license string }{
-	{"OPPOSans4.0.ttf", "", "OPPO Sans License.txt"},
+	{"RaiseSans.ttf", "Raise Sans", "Raise Sans License.txt"},
 	{"Jost-500-Medium.ttf", "Jost", "Jost License.txt"},
 	{"Jost-600-Semi.ttf", "Jost", "Jost License.txt"},
 	{"Jost-700-Bold.ttf", "Jost", "Jost License.txt"},
@@ -321,11 +355,17 @@ var bundledFonts = []struct{ file, family, license string }{
 	{"IBMPlexMono-Bold.ttf", "IBM Plex Mono", "IBM Plex Mono License.txt"},
 }
 
-// registerFonts adds the bundled faces.
+// registerFonts adds the bundled faces this platform has: a built app finds
+// them all in fonts, where its platform's directory is merged, and a run
+// from the source the platform's own in resources/<GOOS>/fonts.
 func registerFonts() {
 	res, _ := mygo.App.Path(mygo.PathResources)
 	for _, f := range bundledFonts {
-		b, err := os.ReadFile(filepath.Join(res, "fonts", f.file))
+		p := fontPath(res, f.file)
+		if p == "" {
+			continue // Raise Sans on a Mac
+		}
+		b, err := os.ReadFile(p)
 		if err == nil {
 			err = ui.RegisterFont(b, f.family)
 		}
@@ -333,6 +373,17 @@ func registerFonts() {
 			log.Println("font:", err)
 		}
 	}
+}
+
+// fontPath is where the bundled font file is among the resources res, or ""
+// when this platform has none.
+func fontPath(res, file string) string {
+	for _, p := range []string{filepath.Join(res, "fonts", file), filepath.Join(res, runtime.GOOS, "fonts", file)} {
+		if exists(p) {
+			return p
+		}
+	}
+	return ""
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -359,13 +410,18 @@ func (a *App) start() {
 	mygo.Theme.SetSource(mygo.ThemeSource(appearanceOf(a.settings.Get())))
 	registerFonts()
 	a.openAtLogin = mygo.App.OpenAtLogin()
+	a.loginNeedsAdmin = loginNeedsAdmin()
 	a.upd.notify = a.emit
 	a.loadUpdateOutcome(mygo.App.Version())
 	a.openWindow()
 	a.setupTray()
+	a.startHotkey()
 	a.copyGeo()
 	geodata.Use(a.core.Dir)
+	tun.OnPrompt = a.tunPrompt
 	go func() {
+		tun.EndOldTasks(a.tunBin) // Windows: what an earlier version's task still runs
+		a.takeOverCore()          // the core the last version left, if it left one
 		a.detectDev(2 * time.Second)
 		if err := a.applyConfig(); err != nil {
 			log.Println("core:", err)
@@ -373,6 +429,7 @@ func (a *App) start() {
 	}()
 	go a.loop()
 	go a.updateLoop()
+	go a.webdavLoop()
 	go a.devLoop()
 	go a.refreshTools()
 	go a.probeSources()
@@ -388,7 +445,7 @@ func (a *App) openWindow() {
 	u.setSnapshot(a.snapshot())
 	u.setup.on = len(u.snap.Providers) == 0
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title: "bowel", Width: 1060, Height: 760, MinWidth: 960, MinHeight: 660,
+		Title: "Bowel", Width: 1060, Height: 760, MinWidth: 960, MinHeight: 660,
 		TitleBarStyle: mygo.TitleBarHidden, StateKey: "main",
 		// The title bar is then as tall as the controls plus twice Y, and
 		// they sit in its middle: with 14pt buttons, 50, as ui.go's
@@ -404,6 +461,9 @@ func (a *App) openWindow() {
 		Hidden: a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin(),
 	})
 	u.win = win
+	// Files dropped on the window: a .bowel backup (with its password, if it
+	// has one) or a Clash config / node list.
+	win.OnFileDrop(func(e *mygo.FileDropEvent) { u.dropFiles(e.Paths) })
 	a.mu.Lock()
 	a.ui = u
 	a.mu.Unlock()
@@ -570,6 +630,7 @@ func (a *App) refresh() {
 			a.sys = s
 			if s.Ours {
 				a.proxyErr = ""
+				a.proxyAdmin.Store(false)
 			}
 			a.mu.Unlock()
 		}
@@ -619,6 +680,7 @@ func (a *App) refresh() {
 						homes[n.Name] = name
 					}
 				}
+				a.carry.Fill(known)
 			}
 		}
 		cancel()
@@ -707,9 +769,10 @@ func (a *App) takeoverOn(s settings.Settings) bool { return !s.Paused && (s.Syst
 // guarding says whether the exit lock holds while takeover is off: a route
 // group of bowel's own has it, so the system proxy stays on the core, which
 // lets everything out directly but that group's traffic, which it refuses
-// (core.Input.Guard).
+// (core.Input.Guard). Not in a container, which has no system proxy: there
+// the ports keep the lock (app_container_egress.go).
 func (a *App) guarding(s settings.Settings) bool {
-	return !a.takeoverOn(s) && locks(s)
+	return !a.takeoverOn(s) && locks(s) && !inContainer()
 }
 
 // locks says whether a route group of bowel's own has the exit lock.
@@ -747,17 +810,30 @@ func (a *App) proxyWanted(s settings.Settings) bool {
 }
 
 // applyConfig rebuilds the runtime config and makes the core use it.
-func (a *App) applyConfig() error { return a.applyConfigKeep(false) }
+func (a *App) applyConfig() error { return a.applyConfigKeep(false, false) }
 
 // applyConfigIfChanged is applyConfig for a change that may leave the
 // core's config as it was, as the system proxy's switch does: then the core
 // keeps what it has. A reload would build every provider and group anew,
 // and the core then tests every node on each route's target again, which
 // with a big subscription is seconds of a busy core for nothing (#200).
-func (a *App) applyConfigIfChanged() error { return a.applyConfigKeep(true) }
+func (a *App) applyConfigIfChanged() error { return a.applyConfigKeep(true, false) }
 
-func (a *App) applyConfigKeep(keep bool) error {
+// applyRouting is applyConfig for a change of the route groups alone, as
+// ticking a node in 挑选: every node stays as it was, and so do the tests
+// of it the view shows, which the core drops with its old providers. Were
+// they dropped, every node would read as not tested and the list would
+// move while the user picks (#282).
+func (a *App) applyRouting() error { return a.applyConfigKeep(false, true) }
+
+func (a *App) applyConfigKeep(keep, sameNodes bool) error {
 	began := time.Now()
+	if sameNodes {
+		a.mu.Lock()
+		shown := a.nodeProxies
+		a.mu.Unlock()
+		a.carry.Keep(shown)
+	}
 	a.dropImported() // a provider's file, or whether it is in use, may have changed
 	s := a.settings.Get()
 	a.useTunCore(s)
@@ -776,6 +852,9 @@ func (a *App) applyConfigKeep(keep bool) error {
 	}
 	applied := time.Now()
 	defer func() { a.mon.Note(applyNote(err, began, applied, time.Now(), build, a.core.Timing())) }()
+	if err != nil || !sameNodes {
+		a.carry.Drop() // the nodes may be other ones now
+	}
 	if err != nil {
 		a.emit()
 		return err
@@ -788,7 +867,7 @@ func (a *App) applyConfigKeep(keep bool) error {
 	a.mu.Lock()
 	a.nodesAt = time.Time{} // providers may hold other nodes now
 	a.mu.Unlock()
-	a.tests.Forget() // and the core has none of its results any more
+	a.tests.Forget() // and the core has none of its results any more, but what carry holds
 	a.syncGateway()
 	a.refresh()
 	return nil
@@ -824,22 +903,49 @@ func applyNote(err error, began, applied, done time.Time, build time.Duration, t
 // use in place of the route groups.
 func (a *App) buildConfig(s settings.Settings, dev devnet.Overlay, im *core.Imported) ([]byte, error) {
 	var refs []core.ProviderRef
+	var entries []core.Entry
 	for _, p := range a.providers.List() {
-		// A config whose nodes are all its own proxy-providers' is no node
-		// file: those come with its routing, when that is in use.
-		if p.Enabled && a.providers.OwnNodes(p.ID) {
-			refs = append(refs, core.ProviderRef{ID: p.ID, Path: a.providers.Path(p.ID), Hidden: p.Hidden})
+		if p.Chain != nil {
+			if !p.Enabled {
+				continue
+			}
+			if _, err := a.providers.SyncLanding(p.ID); err != nil {
+				log.Println("composite node", p.ID+":", err)
+			}
+			// One that can't carry anything is left out, as a provider
+			// turned off is: its row says why.
+			if a.providers.Problem(p.ID) != "" {
+				continue
+			}
+			refs = append(refs, core.ProviderRef{ID: p.ID, Path: a.providers.Path(p.ID), Only: []string{p.Chain.Landing}, Via: core.EntryGroup(p.ID), Payload: a.providers.Payload(p.ID)})
+			entries = append(entries, core.Entry{ID: p.ID, Provider: p.Chain.EntryFrom, Nodes: a.providers.EntryNodes(p.ID), Fastest: p.Chain.Entry == ""})
+			continue
+		}
+		if !p.Enabled {
+			continue
+		}
+		// A config's own proxy-providers come with its routing when that is
+		// in use; otherwise its inline ones are its nodes. One whose nodes
+		// are all downloaded ones is no node file: the core refuses a file
+		// without `proxies`.
+		ref := core.ProviderRef{ID: p.ID, Path: a.providers.Path(p.ID), Hidden: p.Hidden}
+		if im == nil || s.ImportedRouting != p.ID {
+			ref.Payload = a.providers.Payload(p.ID)
+		}
+		if ref.Payload != nil || a.providers.OwnNodes(p.ID) {
+			refs = append(refs, ref)
 		}
 	}
 	all := a.routes()
 	scopes, orders := a.nodeLists(all)
+	tun := a.tunOn(s)
 	return core.BuildConfig(core.Input{
-		Providers: refs, RuleSets: a.ruleSetRefs(s), Routes: all, UserRules: routes.Active(all, s.Rules), Scopes: scopes, Orders: orders, Mode: s.Mode, MixedPort: s.MixedPort, AllowLan: s.AllowLan,
-		Tun:      a.tunOn(s),
-		Guard:    a.guarding(s),
-		Gateway:  a.gatewayOn(s),
+		Providers: refs, Entries: entries, RuleSets: a.ruleSetRefs(s), Routes: all, UserRules: routes.Active(all, s.Rules), Scopes: scopes, Orders: orders, Mode: s.Mode, MixedPort: s.MixedPort, AllowLan: s.AllowLan,
+		Tun:     tun,
+		Guard:   a.guarding(s),
+		Gateway: a.gatewayOn(s), GatewayLAN: a.stunLAN(s), GatewayAddr: a.gatewayAddr(s),
 		LogLevel: s.LogLevel, TestURL: s.TestURL, MainURLs: mainURLs(s), ProbePort: a.probePort, Controller: a.core.ControllerFields(),
-		Options: s.Options, Dev: dev, IPv6Usable: a.devEnv().IPv6.Usable, Imported: im,
+		Options: tunOptions(s, tun), Dev: dev, IPv6Usable: a.devEnv().IPv6.Usable, Imported: im, Devices: a.deviceRoutes(s),
 	})
 }
 
@@ -927,6 +1033,7 @@ func (a *App) pointProxy(s settings.Settings, ports []int, keep bool) error {
 	if err != nil {
 		a.proxyErr = failure(err)
 	}
+	a.proxyAdmin.Store(needsAdmin(err))
 	a.mu.Unlock()
 	return err
 }
@@ -1080,11 +1187,18 @@ func (a *App) disableProxy(ctx context.Context, port int) error {
 	saved.TurnOffDead(func(host string, port int) bool { return osProxy.listening(ctx, host, port) })
 	if err := osProxy.restore(ctx, saved); err != nil {
 		if ctx.Err() != nil {
-			return err
+			return err // the copy stays on disk, for the next launch to finish from
 		}
 		// Never leave it pointing at Moho, whatever else failed.
+		var fallback error
 		if cur, cerr := osProxy.check(port); cerr == nil && cur.Ours {
-			_ = osProxy.disable()
+			fallback = osProxy.disable()
+		}
+		if fallback != nil {
+			// It still points at a core that is gone, and the copy on disk
+			// is the only way back to what the system had: keep it, and say
+			// both failures rather than swallow the fallback's.
+			return errors.Join(err, fallback)
 		}
 		a.dropProxyBackup()
 		return err
@@ -1182,7 +1296,7 @@ func (a *App) setTun(on bool) error {
 // another device than the settings now do, is one that does.
 func (a *App) tunNeedsInstall() bool {
 	a.tellTunDevice()
-	return !osTun.installed(a.tunBin) || a.tunStale.Load() || a.tunGone.Load() || osTun.needsRule(a.tunBin)
+	return !osTun.installed(a.tunBin) || a.tunStale.Load() || osTun.needsRule(a.tunBin)
 }
 
 // tellTunDevice gives the installation the device's name as the settings
@@ -1205,9 +1319,6 @@ func (a *App) leaveTunCore(err error) bool {
 	}
 	why := err.Error()
 	a.tunFault.Store(&why)
-	if errors.Is(err, tun.ErrGone) {
-		a.tunGone.Store(true)
-	}
 	log.Println("tun: its core did not start, running the bundled one:", why)
 	a.core.Stop()
 	a.core.SetBin(a.coreBin)
@@ -1239,7 +1350,9 @@ func (a *App) tunFailed() bool {
 	return tk.Status == "error"
 }
 
-// installTun puts this version's core in the root copy and runs on it.
+// installTun puts this version's core in the root copy and runs on it. On
+// Windows nothing is installed ahead: the copy's next start, elevated,
+// makes it (tun.Spawn), and that is the only prompt.
 func (a *App) installTun() error {
 	a.tellTunDevice()
 	err := osTun.install(a.coreBin, a.tunBin)
@@ -1254,7 +1367,6 @@ func (a *App) installTun() error {
 // tunInstalled moves the core to the root copy, just (re)installed.
 func (a *App) tunInstalled() {
 	a.tunStale.Store(false)
-	a.tunGone.Store(false)
 	a.tunFault.Store(nil)
 	a.core.Stop()
 	a.core.SetBin(a.tunBin)
@@ -1307,8 +1419,9 @@ func (a *App) setMode(mode string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// With the exit lock the core stays in rule mode: the mode is in the
-	// rules (core.BuildConfig).
-	if s := a.settings.Get(); s.ImportedRouting == "" && s.Routing.AnyLocked() {
+	// rules (core.BuildConfig). Blocking STUN holds in rule mode alone, so
+	// its lines come and go with the mode.
+	if s := a.settings.Get(); s.ImportedRouting == "" && s.Routing.AnyLocked() || s.BlockSTUN {
 		if err := a.applyConfig(); err != nil {
 			return err
 		}
@@ -1395,11 +1508,14 @@ func migrateData(dir string) {
 
 // appOnly says whether next differs from old only in what the core does
 // not see: the language, starting hidden, the menu bar's speed, the theme
-// color, the appearance, the skin and the board's borders.
+// color, the appearance, the skin and whether it moves, the board's
+// borders and the route its first card shows.
 func appOnly(old, next settings.Settings) bool {
 	next.Language, next.StartHidden, next.Accent, next.Appearance = old.Language, old.StartHidden, old.Accent, old.Appearance
-	next.Skin, next.Borders, next.CommonRegions = old.Skin, old.Borders, old.CommonRegions
+	next.Skin, next.Borders, next.CommonRegions, next.HeroRoute = old.Skin, old.Borders, old.CommonRegions, old.HeroRoute
+	next.SkinStill = old.SkinStill
 	next.TraySpeed, next.TraySpeedTwoLines = old.TraySpeed, old.TraySpeedTwoLines
+	next.ToggleShortcut = old.ToggleShortcut
 	next.MCPPolicy = old.MCPPolicy                  // the MCP server's, not the core's
 	if routingCoreSame(old.Routing, next.Routing) { // a strategy is a selector's position
 		next.Routing = old.Routing
@@ -1408,6 +1524,14 @@ func appOnly(old, next settings.Settings) bool {
 		next.RouteTargets = old.RouteTargets
 	}
 	return reflect.DeepEqual(old, next)
+}
+
+// routingOnly says whether next differs from old only in the route groups,
+// their targets, the user's rules and what appOnly leaves out: no node is
+// another for it.
+func routingOnly(old, next settings.Settings) bool {
+	next.Routing, next.RouteTargets, next.Rules = old.Routing, old.RouteTargets, old.Rules
+	return appOnly(old, next)
 }
 
 func (a *App) updateSettings(fn func(*settings.Settings)) error {
@@ -1441,7 +1565,7 @@ func (a *App) updateSettingsAnd(fn func(*settings.Settings), reapply bool) error
 			continue // the core's already: it moves between listeners on reload
 		}
 		if p == a.probePort {
-			return fmt.Errorf(i18n.T("端口 %d 已被 bowel 自己占用", "Port %d is taken by bowel itself"), p)
+			return fmt.Errorf(i18n.T("端口 %d 已被 Bowel 自己占用", "Port %d is taken by Bowel itself"), p)
 		}
 		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
 		if err != nil {
@@ -1467,7 +1591,18 @@ func (a *App) updateSettingsAnd(fn func(*settings.Settings), reapply bool) error
 			}
 		}
 	}
+	// The system must give the new keys before they are saved: another app
+	// may have them.
+	hotkeyChanged := next.ToggleShortcut != old.ToggleShortcut && a.hasGUI()
+	if hotkeyChanged {
+		if err := a.setHotkey(next.ToggleShortcut); err != nil {
+			return err
+		}
+	}
 	if _, err := a.settings.Update(func(s *settings.Settings) { *s = next }); err != nil {
+		if hotkeyChanged {
+			_ = a.setHotkey(old.ToggleShortcut)
+		}
 		return err
 	}
 	i18n.Set(next.Language)
@@ -1486,7 +1621,11 @@ func (a *App) updateSettingsAnd(fn func(*settings.Settings), reapply bool) error
 		a.refresh()
 		return err
 	}
-	if err := a.applyConfig(); err != nil {
+	apply := a.applyConfig
+	if !reapply && routingOnly(old, next) {
+		apply = a.applyRouting
+	}
+	if err := apply(); err != nil {
 		// Back to what worked, so that the next start does not fail too.
 		_, _ = a.settings.Update(func(s *settings.Settings) { *s = old })
 		i18n.Set(old.Language)
@@ -1551,8 +1690,10 @@ func (a *App) setOpenAtLogin(on bool) error {
 	if err := mygo.App.SetOpenAtLogin(on); err != nil {
 		return err
 	}
+	needsAdmin := loginNeedsAdmin()
 	a.mu.Lock()
 	a.openAtLogin = mygo.App.OpenAtLogin()
+	a.loginNeedsAdmin = needsAdmin
 	a.mu.Unlock()
 	a.refresh()
 	return nil
@@ -1655,19 +1796,15 @@ func (a *App) testRoute(ctx context.Context, routeID string) error {
 
 // testProvider tests, now, what a provider's row shows: each of its nodes
 // on the default route's main target, a few at a time, and their pings.
+// The row of a config in use lists its own subscriptions' nodes too, which
+// carry no marker of the source.
 func (a *App) testProvider(ctx context.Context, id string) error {
 	if _, err := a.core.Client(); err != nil {
 		return err
 	}
 	a.mu.Lock()
-	px := a.proxies
+	nodes := slices.Clone(a.provNodes[id])
 	a.mu.Unlock()
-	var nodes []string
-	for name := range px {
-		if providerOf(name) == id {
-			nodes = append(nodes, name)
-		}
-	}
 	if len(nodes) == 0 {
 		return errors.New(i18n.T("这个来源没有可测的节点", "This source has no nodes to test"))
 	}
@@ -1681,8 +1818,14 @@ func (a *App) testProvider(ctx context.Context, id string) error {
 	for i, n := range nodes {
 		list[i] = speed.Target{Node: n, URL: url}
 	}
+	var pinged []string // a ping needs the server, which only bowel's sources say
+	for _, n := range nodes {
+		if providerOf(n) != "" {
+			pinged = append(pinged, n)
+		}
+	}
 	var wg sync.WaitGroup
-	wg.Go(func() { a.pinger.Now(ctx, nodes) })
+	wg.Go(func() { a.pinger.Now(ctx, pinged) })
 	a.tests.Now(ctx, list)
 	wg.Wait()
 	a.readTests()
@@ -1795,7 +1938,7 @@ func (a *App) noticeSwitches() {
 		if len(targets) == 0 {
 			continue
 		}
-		if h, ok := speed.Last(a.proxies[prev].HistoryOf(targets[0].URL), speed.StaleAfter(s.HealthInterval, s.URLTestInterval), time.Now()); ok && h.Delay == 0 {
+		if speed.Failed(a.proxies[prev].HistoryOf(targets[0].URL)) {
 			note := &switchNote{route: r.ID, from: prev, to: n, at: time.Now()}
 			a.switched = note
 			a.hideSwitchAt(note)
@@ -2053,12 +2196,12 @@ func (a *App) hideNode(node string, hide bool) (pickedBy []string, err error) {
 }
 
 // pickedBy are the titles of the route groups that name node in their
-// strategy: as their fixed node, on their list, or in their range.
+// strategy: as their fixed node, on their list, or in their inclusion range.
 func (a *App) pickedBy(node string) []string {
 	var out []string
 	for _, r := range a.routes() {
 		q := r.Policy
-		if q.Fixed == node || slices.Contains(q.Order, node) || slices.Contains(q.Nodes, node) {
+		if q.Fixed == node || slices.Contains(q.Order, node) || (!q.ExceptNodes && slices.Contains(q.Nodes, node)) {
 			out = append(out, routes.Title(r))
 		}
 	}
@@ -2277,7 +2420,7 @@ func display(node string) string {
 func (a *App) label(provNodes map[string][]string, node string) string {
 	id := providerOf(node)
 	if len(provNodes[id]) == 1 {
-		if p, ok := a.providers.Get(id); ok && p.Kind == provider.Link {
+		if p, ok := a.providers.Get(id); ok && (p.Kind == provider.Link || p.Kind == provider.Composite) {
 			return trimFlag(geo.Visible(p.Name))
 		}
 	}
@@ -2552,8 +2695,12 @@ func (a *App) emit() {
 		a.emitQueued = false
 		a.mu.Unlock()
 		s := a.snapshot()
-		b, _ := json.Marshal(s)
-		h := sha256.Sum256(b)
+		// Encoded straight into the hash: json.Marshal would copy the
+		// whole snapshot into a new slice each time, every 2 s (#407).
+		hw := sha256.New()
+		_ = json.NewEncoder(hw).Encode(s)
+		var h [sha256.Size]byte
+		hw.Sum(h[:0])
 		a.mu.Lock()
 		same := h == a.lastHash
 		a.lastHash = h
@@ -2574,7 +2721,7 @@ func (a *App) snapshot() Snapshot {
 	sys, proxyErr, px, provNodes, you := a.sys, a.proxyErr, a.proxies, a.provNodes, a.you
 	note := a.switched // taken with px: a refresh may record a newer switch
 	pings, bandwidth, picks := a.pings, a.bandwidth, a.picks
-	openAtLogin := a.openAtLogin
+	openAtLogin, loginAdmin := a.openAtLogin, a.loginNeedsAdmin
 	gwp, gwErr := a.gwProbe, a.gwErr
 	pending := make([]string, 0, len(a.pending))
 	for k := range a.pending {
@@ -2592,7 +2739,7 @@ func (a *App) snapshot() Snapshot {
 	snap := Snapshot{
 		Update: a.updateView(), UpdateInfo: a.updateInfo(),
 		Mode: s.Mode, Pending: pending, Version: mygo.App.Version(), RuleCount: a.ruleCount(s),
-		Settings: s, ConfigPath: a.core.ConfigPath(), OpenAtLogin: openAtLogin, RuleSets: a.ruleSetViews(s),
+		Settings: s, ConfigPath: a.core.ConfigPath(), OpenAtLogin: openAtLogin, LoginNeedsAdmin: loginAdmin, RuleSets: a.ruleSetViews(s),
 		ControllerTCP: a.core.TCPAddr(),
 		CanUndoImport: a.canUndoImport(),
 		Core:          Core{State: string(cs.State), Version: cs.Version, Error: cs.Error},
@@ -2626,10 +2773,8 @@ func (a *App) snapshot() Snapshot {
 	if f := a.tunFault.Load(); f != nil {
 		fault = *f
 	}
-	tk.Tun = tunEntry(s.Tun, on, osTun.installed(a.tunBin) && !a.tunGone.Load(), fault, cs.State)
-	if tk.Tun.Status == "install" {
-		tk.Tun.Detail = osTun.failure() // an installation that stopped half way says where
-	}
+	tk.Tun = tunEntry(s.Tun, on, osTun.installed(a.tunBin), fault, cs.State)
+	tk.Tun.Asking = a.tunAsking.Load()
 	if tk.Tun.Status == "on" {
 		// The setting is not the device: a core that could not bring it up
 		// goes on without it.
@@ -2647,15 +2792,15 @@ func (a *App) snapshot() Snapshot {
 	// The exit lock, as it really holds: by TUN while that carries traffic,
 	// by the system proxy otherwise, and not at all when neither brings
 	// the locked groups' traffic to the core.
-	held := a.proxyWanted(s) && sys.Ours || on && s.Tun && !a.tunLost(s, cs)
-	tk.Lock = lockEntry(locks(s), guard, a.lockFallback(s, cs), held, proxyErr)
+	held := a.proxyWanted(s) && sys.Ours || on && s.Tun && !a.tunLost(s, cs) || portsHold(s)
+	tk.Lock = containerLock(lockEntry(locks(s), guard, a.lockFallback(s, cs), held, proxyErr))
 	if s.AllowLan {
 		tk.LanAddr = lanAddr(s.MixedPort)
 	}
 	tk.Gateway = gatewayView(s, on, tk.Tun.Status, a.gw.System().Ready(), a.gw.Awake(), gwp, gwErr)
 	tk.Gateway.Auto = a.autoView(s, tk.Gateway.Status == "on")
 	if s.Gateway {
-		snap.Devices = a.devs.view(a.mon.Conns())
+		snap.Devices = a.withRoutes(a.devs.view(a.mon.Conns()), s) // app_gateway_devices.go
 	}
 	snap.Takeover = tk
 	snap.Dev = a.devReport(s, tk.Tun.Status == "on")
@@ -2665,15 +2810,29 @@ func (a *App) snapshot() Snapshot {
 	// Nodes, in their providers' order.
 	mains := mainURLs(s)
 	stale, now := speed.StaleAfter(s.HealthInterval, s.URLTestInterval), time.Now()
+	composite := map[string]bool{}
+	for _, p := range a.providers.List() {
+		composite[p.ID] = p.Chain != nil
+	}
 	view := func(name string) NodeView {
 		p := px[name]
 		v := NodeView{Name: name, Display: a.label(provNodes, name), Provider: providerOf(name), Type: p.Type, UDP: p.UDP, History: []int{}}
 		v.Routes = make(map[string]NodeTest, len(mains))
+		var check nameCheck
+		checked, known := false, false
 		for id, u := range mains {
-			v.Routes[id] = nodeTest(&a.refused, name, u, p, stale, now)
+			t := nodeTest(&a.refused, name, u, p, stale, now)
+			if failureKind(t, nameCheck{}, true) != "" {
+				if !checked {
+					check, known = a.nameCheckOf(name, true)
+					checked = true
+				}
+				t.Error = failureKind(t, check, known)
+			}
+			v.Routes[id] = t
 		}
 		t := v.Routes[routes.Default]
-		v.Delay, v.Tested, v.Refused = t.Delay, t.Tested, t.Refused
+		v.Delay, v.Tested, v.Refused, v.Error = t.Delay, t.Tested, t.Refused, t.Error
 		if t.History != nil {
 			v.History = t.History
 		}
@@ -2686,6 +2845,12 @@ func (a *App) snapshot() Snapshot {
 		if via := p.DialerProxy; via != "" {
 			if _, there := px[via]; !there {
 				v.MissingDialer = via
+			}
+		}
+		if composite[v.Provider] {
+			v.Composite, v.MissingDialer = true, "" // its entry is bowel's own, and there whenever the node is
+			if now := px[core.EntryGroup(v.Provider)].Now; now != "" {
+				v.Entry = a.label(provNodes, now)
 			}
 		}
 		v.Where = located(a.loc.Guess(name, display(name)))
@@ -2783,6 +2948,7 @@ func (a *App) snapshot() Snapshot {
 	for _, p := range a.providers.List() {
 		v := a.providerView(p)
 		v.Nodes = len(provNodes[p.ID])
+		v.NamesUnresolved = namesUnresolved(snap.Nodes, p.ID)
 		snap.Providers = append(snap.Providers, v)
 	}
 
@@ -2810,7 +2976,7 @@ func (a *App) switchFor(n *switchNote, px map[string]mihomo.Proxy, provNodes map
 		return nil
 	}
 	note := *n // the fields are written once, before the note is published
-	if !on || cs.State != core.Running || switchExpired(&note, time.Now()) || a.switchStale(&note, px, s) {
+	if !judgedOn(on) || cs.State != core.Running || switchExpired(&note, time.Now()) || a.switchStale(&note, px, s) {
 		a.dropSwitch(n)
 		return nil
 	}
@@ -2856,7 +3022,7 @@ func (a *App) switchStale(n *switchNote, px map[string]mihomo.Proxy, s settings.
 }
 
 func (a *App) judge(on bool, s settings.Settings, cs core.Status, tk Takeover, snap Snapshot, sw *switchSay) (State, *Issue) {
-	if !on {
+	if !judgedOn(on) { // a container's ports are always on: app_container_status.go
 		return StateOff, nil
 	}
 	if cs.State == core.Failed {
@@ -2866,25 +3032,30 @@ func (a *App) judge(on bool, s settings.Settings, cs core.Status, tk Takeover, s
 		return StateError, &Issue{Level: "error", Text: i18n.T("代理端口打不开", "The proxy port can't be opened"), Detail: firstLine(cs.Error)}
 	}
 	if tk.System.Status == "error" {
-		return StateError, &Issue{Level: "error", Text: i18n.T("没能接管系统代理", "Couldn't take over the system proxy"), Detail: tk.System.Detail, Action: "retake", Label: i18n.T("重新接管", "Take over again")}
+		is := &Issue{Level: "error", Text: i18n.T("没能接管系统代理", "Couldn't take over the system proxy"), Detail: tk.System.Detail, Action: "retake", Label: i18n.T("重新接管", "Take over again")}
+		if a.proxyAdmin.Load() {
+			offerAuthorization(is)
+		}
+		return StateError, is
 	}
 	if tk.System.Status == "hijacked" {
-		return StateError, &Issue{Level: "error", Text: i18n.T("系统代理被其他程序改掉了", "Another program changed the system proxy"), Detail: i18n.T("网页流量现在没有经过 bowel。", "Web traffic isn't going through bowel now."), Action: "retake", Label: i18n.T("重新接管", "Take over again")}
+		return StateError, &Issue{Level: "error", Text: i18n.T("系统代理被其他程序改掉了", "Another program changed the system proxy"), Detail: i18n.T("网页流量现在没有经过 Bowel。", "Web traffic isn't going through Bowel now."), Action: "retake", Label: i18n.T("重新接管", "Take over again")}
 	}
 	if is := lockIssue(tk.Lock); is != nil {
 		if is.Level == "error" {
 			return StateError, is
 		}
+		is.Short = tunShort()
 		return StateDegraded, is
 	}
 	if tk.Tun.Wanted && tk.Tun.Status == "error" && a.tunDown(cs) != "" {
-		return StateDegraded, &Issue{Level: "warn", Text: i18n.T("TUN 没有生效", "TUN isn't working"), Detail: tk.Tun.Detail}
+		return StateDegraded, &Issue{Level: "warn", Short: tunShort(), Text: i18n.T("TUN 没有生效", "TUN isn't working"), Detail: tk.Tun.Detail}
 	}
 	if g := tk.Gateway; g.Status == "error" {
-		return StateDegraded, &Issue{Level: "warn", Text: i18n.T("网关模式没有生效", "Gateway mode isn't working"), Detail: g.Detail}
+		return StateDegraded, &Issue{Level: "warn", Short: i18n.T("网关未生效", "Gateway off"), Text: i18n.T("网关模式没有生效", "Gateway mode isn't working"), Detail: g.Detail}
 	}
 	if names := lockedNames(snap.Routes); len(snap.Nodes) == 0 && (s.Mode != "direct" || names != "") {
-		is := &Issue{Level: "warn", Text: i18n.T("还没有节点，流量正在直连", "No nodes yet; traffic is going direct"), Action: "providers", Label: i18n.T("添加提供商", "Add Provider")}
+		is := &Issue{Level: "warn", Short: i18n.T("没有节点", "No nodes"), Text: i18n.T("还没有节点，流量正在直连", "No nodes yet; traffic is going direct"), Action: "providers", Label: i18n.T("添加提供商", "Add Provider")}
 		if names != "" {
 			// Not all of it: what the lock holds has nowhere to go.
 			is.Detail = fmt.Sprintf(i18n.T("出口锁定正在拦下 %s 的连接，不会改走直连。添加节点，或解除出口锁定。", "The exit lock is refusing %s's connections rather than sending them direct. Add nodes, or unlock."), names)
@@ -2897,7 +3068,7 @@ func (a *App) judge(on bool, s settings.Settings, cs core.Status, tk Takeover, s
 		return StateDegraded, is
 	}
 	if sw != nil {
-		return StateDegraded, &Issue{Level: "warn", Text: fmt.Sprintf(i18n.T("%s：%s 不可用，已换到 %s", "%s: %s is down, switched to %s"), sw.title, sw.from, sw.to), Action: "activity", Label: i18n.T("查看", "View")}
+		return StateDegraded, &Issue{Level: "warn", Short: i18n.T("已换节点", "Node switched"), Text: fmt.Sprintf(i18n.T("%s：%s 不可用，已换到 %s", "%s: %s is down, switched to %s"), sw.title, sw.from, sw.to), Action: "activity", Label: i18n.T("查看", "View")}
 	}
 	var broken []RouteView
 	for _, r := range snap.Routes {
@@ -2917,19 +3088,31 @@ func (a *App) judge(on bool, s settings.Settings, cs core.Status, tk Takeover, s
 		return 1
 	})
 	if len(broken) > 0 {
-		return StateDegraded, a.brokenIssue(broken[0], snap.Nodes, len(broken)-1)
+		is := a.brokenIssue(broken[0], snap.Nodes, len(broken)-1)
+		is.Short = i18n.T("节点不通", "Node down")
+		if broken[0].Locked {
+			is.Short = i18n.T("锁定拦截中", "Lock refusing")
+		}
+		return StateDegraded, is
 	}
+	now := time.Now()
 	for _, r := range snap.Routes {
 		if r.Direct || r.Node == "" {
 			continue
 		}
 		for _, n := range snap.Nodes {
-			if n = n.On(r.ID); n.Name == r.Node && n.Tested && n.Delay == 0 && (s.Mode == "rule" || r.ID == routes.Default) {
+			if n = n.On(r.ID); n.Name == r.Node && n.Tested && n.Delay == 0 && (s.Mode == "rule" || r.ID == routes.Default) && a.failureSure(n.Name, r.Main.URL, now) {
 				text := fmt.Sprintf(i18n.T("%s：%s 测速失败", "%s: %s failed the speed test"), r.Name, n.Display)
+				detail := fmt.Sprintf(i18n.T("经 %s 连不上 %s，马上重测也没连上。其他网站可能还能打开；换一个节点，或者等下一轮测速。", "%s couldn't reach %s, and an immediate retest didn't either. Other sites may still open; pick another node, or wait for the next test."), n.Display, r.Main.Name)
 				if n.Refused { // the node works, and the route's main site won't have it
 					text = fmt.Sprintf(i18n.T("%s：%s 被 %s 拒绝", "%s: %s is refused by %s"), r.Name, n.Display, r.Main.Name)
+					detail = fmt.Sprintf(i18n.T("节点能连上，但 %s 不接受从它来的访问。换一个节点，%s 才能用。", "The node connects, but %s turns its traffic away. Pick another node to use %s."), r.Main.Name, r.Main.Name)
 				}
-				return StateDegraded, &Issue{Level: "warn", Text: text, Action: "", Label: ""}
+				short := i18n.T("节点不通", "Node down")
+				if n.Refused {
+					short = i18n.T("节点被拒", "Node refused")
+				}
+				return StateDegraded, &Issue{Level: "warn", Short: short, Text: text, Detail: detail}
 			}
 		}
 	}
@@ -2940,6 +3123,7 @@ func (a *App) judge(on bool, s settings.Settings, cs core.Status, tk Takeover, s
 		return StateOK, is
 	}
 	if is := a.dnsIssue(s, cs); is != nil {
+		is.Short = i18n.T("DNS 未接管", "DNS bypassed")
 		return StateDegraded, is
 	}
 	// The takeover works, so the light stays green; the user's list does not.
@@ -2948,7 +3132,7 @@ func (a *App) judge(on bool, s settings.Settings, cs core.Status, tk Takeover, s
 	}
 	// Nothing is wrong yet, so the light stays green.
 	if s.Tun && a.tunStale.Load() {
-		return StateOK, &Issue{Level: "warn", Text: i18n.T("TUN 内核需要更新", "The TUN core needs updating"), Detail: i18n.T("bowel 升级后带了新内核，TUN 还在用旧的。授权一次就能换上，网络会中断几秒。", "This version of bowel has a newer core and TUN still runs the old one. One authorization replaces it; the network drops for a few seconds."), Action: "tun-update", Label: i18n.T("更新", "Update")}
+		return StateOK, &Issue{Level: "warn", Text: i18n.T("TUN 内核需要更新", "The TUN core needs updating"), Detail: i18n.T("Bowel 升级后带了新内核，TUN 还在用旧的。授权一次就能换上，网络会中断几秒。", "This version of Bowel has a newer core and TUN still runs the old one. One authorization replaces it; the network drops for a few seconds."), Action: "tun-update", Label: i18n.T("更新", "Update")}
 	}
 	if is := a.tunDNSIssue(s, cs, tk); is != nil {
 		return StateOK, is
@@ -2960,6 +3144,12 @@ func (a *App) providerView(p provider.Provider) ProviderView {
 	v := ProviderView{ID: p.ID, Name: p.Name, Kind: string(p.Kind), Source: maskSource(p), Enabled: p.Enabled,
 		AutoUpdate: p.AutoUpdate, UpdatedAt: p.UpdatedAt, Error: p.Error, Hidden: p.Hidden}
 	v.Routing = a.providerRouting(p)
+	if ch := p.Chain; ch != nil {
+		_, kind := a.providers.Landing(p.ID)
+		entry, _ := a.providers.Get(ch.EntryFrom)
+		v.Chain = &ChainView{Landing: ch.Landing, LandingFrom: ch.LandingFrom, LandingKind: kind, EntryFrom: ch.EntryFrom, EntryName: entry.Name, Entry: ch.Entry}
+		v.Error = a.providers.Problem(p.ID)
+	}
 	if u := p.Usage; u != nil {
 		v.Usage = &Usage{Upload: u.Upload, Download: u.Download, Total: u.Total, Expire: u.Expire}
 		v.Warn = u.Warn(time.Now())
@@ -2976,7 +3166,7 @@ func (a *App) renewIssue(provs []ProviderView, warns ...string) *Issue {
 		}
 		u := provider.Usage{Upload: pv.Usage.Upload, Download: pv.Usage.Download, Total: pv.Usage.Total, Expire: pv.Usage.Expire}
 		text, detail := provider.Reminder(pv.Name, pv.Warn, &u, time.Now())
-		is := &Issue{Level: "warn", Text: text, Detail: detail, Action: "providers", Label: i18n.T("查看", "View")}
+		is := &Issue{Level: "warn", Short: renewShort(pv.Warn), Text: text, Detail: detail, Action: "providers", Label: i18n.T("查看", "View")}
 		if a.providers == nil {
 			return is
 		}
@@ -2989,6 +3179,22 @@ func (a *App) renewIssue(provs []ProviderView, warns ...string) *Issue {
 	}
 	return nil
 }
+
+// renewShort is the light's word for a plan's reminder.
+func renewShort(warn string) string {
+	switch warn {
+	case provider.Expired:
+		return i18n.T("订阅已到期", "Plan ended")
+	case provider.Spent:
+		return i18n.T("流量已用完", "Data used up")
+	case provider.Quota:
+		return i18n.T("流量快用完", "Data low")
+	}
+	return i18n.T("订阅快到期", "Plan ending")
+}
+
+// tunShort is the light's word for a TUN that doesn't work.
+func tunShort() string { return i18n.T("TUN 未生效", "TUN off") }
 
 // maskSource hides a subscription's token: only scheme and host are shown.
 func maskSource(p provider.Provider) string {
@@ -3004,7 +3210,7 @@ func maskSource(p provider.Provider) string {
 }
 
 func located(r locate.Result) Located {
-	l := Located{Source: r.Source, IP: r.IP}
+	l := Located{Source: r.Source, IP: r.IP, ASN: r.ASN, Org: r.Org}
 	if r.Place != nil {
 		l.Place = &Place{Country: r.Place.Country, City: geo.Display(r.Place.City), Flag: r.Place.Flag, Lat: r.Place.Lat, Lon: r.Place.Lon}
 	}

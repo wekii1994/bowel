@@ -16,15 +16,21 @@ import (
 	"github.com/oboo/moho/internal/i18n"
 )
 
-// ExtraPort is a mixed port on 127.0.0.1 whose traffic all leaves by one
-// route group, whatever the rules and the mode say: two programs given
-// different ports reach the same site by different exits. Route is the
-// route's id, so that renaming the group keeps the port; under a provider's
-// own routing (Input.Imported), which has no route ids, it is the name of
-// one of that config's groups.
+// ExtraPort is a mixed port whose traffic all leaves by one route group,
+// whatever the rules and the mode say: two programs given different ports
+// reach the same site by different exits. Route is the route's id, so that
+// renaming the group keeps the port; under a provider's own routing
+// (Input.Imported), which has no route ids, it is the name of one of that
+// config's groups.
+//
+// A port is on 127.0.0.1 unless Lan opens it as the mixed port is opened
+// while Input.AllowLan is on: on every address of the machine, to the
+// networks of LanAllowedIPs, behind Authentication. With AllowLan off, Lan
+// changes nothing: that switch is the one that opens the machine.
 type ExtraPort struct {
 	Port  int    `json:"port"`
 	Route string `json:"route"`
+	Lan   bool   `json:"lan,omitempty"`
 }
 
 // Options are the core's options the 设置 window edits, as Clash clients
@@ -39,8 +45,7 @@ type Options struct {
 	// skip it, so it only asks the LAN.
 	Authentication []string `json:"authentication"`
 	LanAllowedIPs  []string `json:"lanAllowedIps"`
-	// ExtraPorts are mixed ports of this machine alone, each for one route
-	// group; see ExtraPort.
+	// ExtraPorts are mixed ports, each for one route group; see ExtraPort.
 	ExtraPorts []ExtraPort `json:"extraPorts"`
 
 	// Core.
@@ -69,6 +74,10 @@ type Options struct {
 	Fallback           []string `json:"fallback"`
 	// ProxyNameservers resolve the nodes' own addresses.
 	ProxyNameservers []string `json:"proxyNameservers"`
+	// ProxyNameserverPolicy is "pattern=server" entries for the nodes' own
+	// names alone: a provider whose nodes only its own DoH can resolve gets
+	// it for those, and the others keep theirs. A pattern may repeat.
+	ProxyNameserverPolicy []string `json:"proxyNameserverPolicy"`
 	// DirectNameservers resolve the names of connections that go direct;
 	// with none the upstream servers do. "system" is the system's own.
 	DirectNameservers []string `json:"directNameservers"`
@@ -91,6 +100,11 @@ type Options struct {
 	AutoDetectInterface    bool     `json:"autoDetectInterface"`
 	DNSHijack              []string `json:"dnsHijack"`
 	EndpointIndependentNAT bool     `json:"endpointIndependentNat"`
+	// BlockSTUN refuses the common STUN servers and ports under TUN in
+	// rule mode, so that a page can't probe its exit address by a way the
+	// page itself doesn't take; see stunLines. Calls and meetings that
+	// need STUN to find a way through then fail or fall back to a relay.
+	BlockSTUN bool `json:"blockStun"`
 
 	// Sniffer: domains read from the traffic itself.
 	Sniff                bool     `json:"sniff"`
@@ -175,6 +189,13 @@ var (
 // DefaultNameservers are the resolvers DNS uses when none are given.
 var DefaultNameservers = []string{"https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"}
 
+// LockedNameservers are the resolvers a locked group's names are asked of,
+// through its node, when the user gives no fallback servers. The node is
+// abroad, and so are these: DefaultNameservers, asked from there, answer
+// slowly or not at all, and for the country they are in. They are written
+// by address, so the node needs no name of theirs looked up first.
+var LockedNameservers = []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}
+
 // NameserverHosts are the addresses of the DNS servers Moho knows by name,
 // as their operators publish them. The core has to look a server's own name
 // up before it can ask it anything, and does so over plain port 53; where
@@ -251,7 +272,7 @@ func (o Options) Clone() Options {
 
 func (o *Options) lists() []*[]string {
 	return []*[]string{&o.Authentication, &o.LanAllowedIPs, &o.Nameservers, &o.DefaultNameservers,
-		&o.Fallback, &o.ProxyNameservers, &o.DirectNameservers, &o.NameserverPolicy, &o.FakeIPFilter, &o.Hosts, &o.DNSHijack,
+		&o.Fallback, &o.ProxyNameservers, &o.ProxyNameserverPolicy, &o.DirectNameservers, &o.NameserverPolicy, &o.FakeIPFilter, &o.Hosts, &o.DNSHijack,
 		&o.SniffHTTP, &o.SniffTLS, &o.SniffQUIC, &o.SniffSkip, &o.DevOffScenarios, &o.DevExtra}
 }
 
@@ -381,7 +402,7 @@ func (o Options) Validate() error {
 	if o.RespectRules && len(o.ProxyNameservers) == 0 {
 		return errors.New(i18n.T("DNS 遵循规则要先填写节点域名的 DNS 服务器", "Following the rules needs DNS servers for the nodes' names first"))
 	}
-	for _, p := range o.NameserverPolicy {
+	for _, p := range slices.Concat(o.NameserverPolicy, o.ProxyNameserverPolicy) {
 		if _, _, ok := Pair(p); !ok {
 			return fmt.Errorf(i18n.T("DNS 策略要写成 域名=服务器: %s", "DNS policy entries must be domain=server: %s"), p)
 		}

@@ -5,17 +5,19 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 
 	"github.com/egoist/mygo"
 
 	"github.com/oboo/moho/internal/cli"
+	"github.com/oboo/moho/internal/provider"
 	"github.com/oboo/moho/internal/tun"
 )
 
 func main() {
-	// Windows' second TUN task runs a copy of this program, elevated, to
-	// start the core (tun.Launch): before anything else, so that nothing
-	// of the app runs with those rights.
+	// On Windows a copy of this program, elevated, starts TUN's core and
+	// ends it with the app (tun.Launch): before anything else, so that
+	// nothing of the app runs with those rights.
 	if len(os.Args) > 1 && os.Args[1] == tun.LauncherArg {
 		os.Exit(tun.Launch(os.Args[2:]))
 	}
@@ -38,6 +40,7 @@ func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
+	limitMemory()
 	app, err := newApp()
 	if err != nil {
 		log.Fatal(err)
@@ -46,6 +49,16 @@ func main() {
 		app.separateFromRelease()
 	}
 	mygo.App.OnSecondInstance(app.onSecondInstance)
+	// bowel:// links (ui_link.go): declared in mygo.json, which registers
+	// them on macOS and Linux and in the Windows installer. A Windows copy
+	// that was not installed registers them itself; a development build
+	// never does, so it takes nothing from the release.
+	mygo.App.OnOpenURL(app.onOpenURL)
+	if runtime.GOOS == "windows" && !mygo.IsDev() {
+		if err := mygo.App.RegisterURLScheme(provider.LinkScheme); err != nil {
+			log.Println("link: registering bowel://:", err)
+		}
+	}
 	mygo.App.WhenReady(app.start)
 	// The window hides to the menu bar; quitting comes from the menu.
 	mygo.App.OnWindowAllClosed(func() {})

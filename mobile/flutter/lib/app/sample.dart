@@ -3,9 +3,16 @@ import 'i18n.dart';
 // shots use; once the core is attached, AppState replaces them with real ones.
 
 class Node {
-  const Node(this.name, this.flag, this.city, this.source, this.proto, this.provider, this.delay, this.history, {this.providerId = '', this.lat, this.lon, this.routes, this.refused = const {}});
+  const Node(this.name, this.flag, this.city, this.source, this.proto, this.provider, this.delay, this.history, {this.providerId = '', this.lat, this.lon, this.routes, this.refused = const {}, this.ip = '', this.asn = 0, this.org = ''});
 
   final String name, flag, city, source, proto, provider;
+
+  /// The measured exit IP and the network it belongs to ('' and 0 until known).
+  final String ip, org;
+  final int asn;
+
+  /// The exit IP and its network, e.g. "203.0.113.7 · AS13335 Cloudflare, Inc."; '' until measured.
+  String get net => ip.isEmpty ? '' : (asn == 0 ? ip : '$ip · AS$asn${org.isEmpty ? '' : ' $org'}');
 
   /// Which Provider this is from. Two Providers can share a name.
   final String providerId;
@@ -87,6 +94,7 @@ class ProviderInfo {
     this.subscription = false,
     this.shareable = true,
     this.routing,
+    this.chain,
   });
 
   final String id, name, kind, updated, source;
@@ -101,6 +109,34 @@ class ProviderInfo {
 
   /// The route groups and rules its config brings; null when it has none.
   final ProviderRouting? routing;
+
+  /// What a composite node is made of; null for any other kind.
+  final ProviderChain? chain;
+}
+
+/// A composite node's two segments: a landing reached through an entry.
+class ProviderChain {
+  const ProviderChain({required this.landing, this.landingFrom = '', this.landingKind = '', required this.entryFrom, this.entryName = '', this.entry = '', this.now = ''});
+
+  ProviderChain.from(Map m)
+      : landing = m['landing'] as String? ?? '',
+        landingFrom = m['landingFrom'] as String? ?? '',
+        landingKind = m['landingKind'] as String? ?? '',
+        entryFrom = m['entryFrom'] as String? ?? '',
+        entryName = m['entryName'] as String? ?? '',
+        entry = m['entry'] as String? ?? '',
+        now = m['now'] as String? ?? '';
+
+  /// The landing node's name in its file, and its provider's id: '' for a
+  /// link pasted in. landingKind is ss, hysteria2, …
+  final String landing, landingFrom, landingKind;
+
+  /// The entry's provider, by id and by name, and its node: '' for the
+  /// fastest of that provider's.
+  final String entryFrom, entryName, entry;
+
+  /// The entry new connections go out through now; '' when not known.
+  final String now;
 }
 
 /// What a complete config brings beside its nodes: its own route groups and
@@ -240,6 +276,37 @@ int Function(Node, Node) byLatencyOn(String route) {
   int slow(Node n) => n.on(route) <= 0 ? 100000 : n.on(route);
   return (a, b) => slow(a).compareTo(slow(b));
 }
+/// By name as people read it: letters without case, and a run of digits by
+/// its number, so 香港 2 comes before 香港 10.
+int byName(Node a, Node b) => naturalCompare(a.name, b.name);
+
+int naturalCompare(String a, String b) {
+  final x = a.toLowerCase().runes.toList(), y = b.toLowerCase().runes.toList();
+  bool digit(int r) => r >= 0x30 && r <= 0x39;
+  var i = 0, j = 0;
+  while (i < x.length && j < y.length) {
+    if (digit(x[i]) && digit(y[j])) {
+      final si = i, sj = j;
+      while (i < x.length && digit(x[i])) {
+        i++;
+      }
+      while (j < y.length && digit(y[j])) {
+        j++;
+      }
+      final na = String.fromCharCodes(x.sublist(si, i)).replaceFirst(RegExp(r'^0+'), '');
+      final nb = String.fromCharCodes(y.sublist(sj, j)).replaceFirst(RegExp(r'^0+'), '');
+      if (na.length != nb.length) return na.length.compareTo(nb.length);
+      final c = na.compareTo(nb);
+      if (c != 0) return c;
+      continue;
+    }
+    if (x[i] != y[j]) return x[i].compareTo(y[j]);
+    i++;
+    j++;
+  }
+  return (x.length - i).compareTo(y.length - j);
+}
+
 /// -1 untested, 0 timed out, then fast to slow.
 int latTone(int d) => d < 0 ? -1 : (d == 0 ? 0 : (d < 130 ? 1 : (d < 220 ? 2 : 3)));
 /// A test in words; [refused] says a failed one was the site's refusal.

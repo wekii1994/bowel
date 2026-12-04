@@ -8,6 +8,7 @@ import '../app/shown.dart';
 import '../app/state.dart';
 import '../pages/sheet.dart' show PickOption, pickSheet;
 import '../ui/atoms.dart';
+import '../ui/focus.dart';
 import '../ui/skin.dart';
 import 'fly.dart';
 
@@ -172,7 +173,8 @@ class _DetailState extends State<_Detail> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [widget.kicker, Unroll(child: widget.title)]),
         ),
       ),
-      Expanded(child: widget.body),
+      // a focused row in the list stands out past the card's sides
+      Expanded(child: ClipRect(clipper: const SideRoomClip(), child: widget.body)),
       ?widget.above,
       _Foot(s: widget.s, children: widget.footer),
       ?widget.below,
@@ -400,7 +402,7 @@ class _SpeedCard extends StatelessWidget {
       flyId: 'speed',
       kicker: _detKicker(l, 'speed', tr('流量', 'Traffic')),
       title: _flyText('spd', spdValue, _h3(l)),
-      body: ListView(padding: EdgeInsets.zero, children: [
+      body: ListView(padding: EdgeInsets.zero, clipBehavior: Clip.none, children: [
         const Unroll(child: Padding(padding: EdgeInsets.fromLTRB(16, 2, 16, 12), child: TrafficStack(40, 72))),
         for (final (i, r) in s.routes.indexed)
           Unroll(
@@ -507,7 +509,7 @@ class _AppsCard extends StatelessWidget {
       flyId: 'apps',
       kicker: _detKicker(l, 'apps', name),
       title: Text(tr('{0} 条连接', stats.active == 1 ? '{0} connection' : '{0} connections', [stats.active]), style: _h3(l)),
-      body: ListView(padding: EdgeInsets.zero, children: [
+      body: ListView(padding: EdgeInsets.zero, clipBehavior: Clip.none, children: [
         for (final (i, t) in topApps.indexed)
           Unroll(
             step: (i * 2).clamp(0, 8),
@@ -597,7 +599,7 @@ class _RoutesCard extends StatelessWidget {
       flyId: 'routes',
       kicker: _detKicker(l, 'routes', tr('路由', 'Route')),
       title: Text(tr('每类流量走哪里', 'Where each kind of traffic goes'), style: _h3(l)),
-      body: ListView(padding: EdgeInsets.zero, children: [
+      body: ListView(padding: EdgeInsets.zero, clipBehavior: Clip.none, children: [
         for (final (i, r) in s.routes.indexed)
           Unroll(step: (i * 2).clamp(0, 8), child: _routeDetail(l, r)),
       ]),
@@ -675,7 +677,7 @@ class _RoutesCard extends StatelessWidget {
         ]),
       ),
     );
-    return r.direct ? content : Tap(onTap: () => s.openSub(r.id), child: content);
+    return r.direct ? content : FocusMark('route:${r.id}', child: Tap(onTap: () => s.openSub(r.id), child: content));
   }
 }
 
@@ -737,6 +739,22 @@ class _PickerTool extends StatelessWidget {
     );
   }
 
+  /// Says how the nodes are ordered; a tap switches between delay and name.
+  Widget _sortBtn() {
+    final byName = s.nodeSort == 'name';
+    return Semantics(
+      hint: byName ? tr('点按改为按延迟排序', 'Tap to sort by delay') : tr('点按改为按名字排序', 'Tap to sort by name'),
+      child: Btn(
+        byName ? tr('按名字', 'By name') : tr('按延迟', 'By delay'),
+        key: const ValueKey('node-sort'),
+        minH: 36,
+        padH: 10,
+        fontSize: 13,
+        onTap: () => s.set(() => s.nodeSort = byName ? 'delay' : 'name'),
+      ),
+    );
+  }
+
   Widget _regionChips(Look l) {
     final count = <String, int>{};
     for (final n in nodes) {
@@ -747,7 +765,10 @@ class _PickerTool extends StatelessWidget {
           padding: const EdgeInsets.only(right: 6),
           child: Chip(text: text, on: s.region == v, count: c, leading: flag == null ? null : FlagDot(flag, 15), onTap: () => s.set(() => s.region = v)),
         );
+    // The order comes first, where the strip starts, and scrolls away with
+    // the regions instead of taking room from them on a narrow phone.
     return ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+      Padding(padding: const EdgeInsets.only(right: 10), child: Center(child: _sortBtn())),
       chip('all', tr('全部', 'All'), null, nodes.length),
       for (final k in keys) chip(k, regionName(k), k, count[k]!),
       if (count[''] != null) chip('none', tr('未识别', 'Unidentified'), '', count['']!),
@@ -768,9 +789,10 @@ class _PickerList extends StatelessWidget {
       final inRegion = s.region == 'all' || (s.region == 'none' ? n.flag.isEmpty : n.flag == s.region);
       return inRegion && (q.isEmpty || n.name.toLowerCase().contains(q));
     }).toList()
-      ..sort(byLatencyOn(route.id));
+      ..sort(s.nodeSort == 'name' ? byName : byLatencyOn(route.id));
     if (list.isEmpty) return Center(child: Text(tr('没有匹配的节点', 'No matching nodes'), style: l.text(14, color: l.mute, lh: 20)));
     return ListView.builder(
+      clipBehavior: Clip.none,
       padding: EdgeInsets.zero,
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       itemCount: list.length + 1,
@@ -811,7 +833,7 @@ class _PickRow extends StatelessWidget {
       app: s,
       node: n.name,
       route: route.id,
-      child: Tap(
+      child: FocusMark(on ? 'picked' : 'node:${n.name}', child: Tap(
       onTap: () => s.pickNode(route.id, n.name),
       child: Container(
         constraints: const BoxConstraints(minHeight: 58),
@@ -831,6 +853,7 @@ class _PickRow extends StatelessWidget {
                   SourceTag(n.source),
                   Flexible(child: Line1(' · ${n.proto} · ${n.provider}', sub)),
                 ]),
+              if (!switching && n.net.isNotEmpty) Line1(n.net, l.text(11.5, color: l.mute, lh: 16)),
             ]),
           ),
           SizedBox(
@@ -844,7 +867,7 @@ class _PickRow extends StatelessWidget {
           SizedBox(width: 17, child: on ? Ic('check', size: 17, color: l.ink) : null),
         ]),
       ),
-      ),
+      )),
     );
   }
 }
@@ -885,9 +908,9 @@ class _ModeCard extends StatelessWidget {
       flyId: 'mode',
       kicker: _detKicker(l, 'mode', tr('模式', 'Mode')),
       title: Text(tr('模式与规则', 'Mode and rules'), style: _h3(l)),
-      body: ListView(padding: EdgeInsets.zero, children: [
+      body: ListView(padding: EdgeInsets.zero, clipBehavior: Clip.none, children: [
         for (final (i, x) in modes.indexed)
-          Unroll(
+          FocusMark(x.$1 == s.mode ? 'picked' : 'mode:${x.$1}', child: Unroll(
             step: (i + 1) * 2,
             child: Tap(
               onTap: () => s.setMode(x.$1),
@@ -906,7 +929,7 @@ class _ModeCard extends StatelessWidget {
                 ),
               ),
             ),
-          ),
+          )),
         Unroll(
           step: 8,
           child: _Hairline(

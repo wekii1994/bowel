@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/oboo/moho/internal/asn"
 	"github.com/oboo/moho/internal/core"
 	"github.com/oboo/moho/internal/geo"
 	"github.com/oboo/moho/internal/geodata"
@@ -58,6 +61,12 @@ type bridge struct {
 	ruleSets *ruleset.Store
 
 	locating atomic.Bool
+	// tailnetStarting is set while tailnetAutoStart's start is under way.
+	tailnetStarting atomic.Bool
+
+	// webdavOp serializes a backup and a restore: both write latest.bowel on
+	// the server, and a restore changes what a backup would snapshot.
+	webdavOp sync.Mutex
 
 	setMu sync.Mutex // one change of the config at a time
 
@@ -100,6 +109,7 @@ type bridge struct {
 	tests      *speed.Queue[speed.Target] // requests through nodes
 	sweeps     *speed.Queue[string]       // the providers' own checks
 	nodeHome   map[string]string          // node → the core's provider that has it
+	carry      speed.Carry                // the nodes' tests across a reload of the groups alone
 	shownNodes []shownNode                // what the interface shows now
 	shownSites string                     // the route whose other sites it shows
 }
@@ -138,9 +148,16 @@ func Start(dir string, sink Sink) error {
 	}
 	nb.mon.SkipGroup = core.ProbeGroup
 	nb.startSpeed()
+	go nb.webdavAutoLoop()
 	store.Vet = nb.vetUpdate
 	nb.loc = locate.New(filepath.Join(dir, "locations.json"))
 	nb.loc.Login = nb.probeLogin
+	nets := asn.New(filepath.Join(dir, "ASN.mmdb"), nil)
+	nets.OnLoad = nb.push
+	nb.loc.Network = func(ip string) (uint32, string, bool) {
+		n, ok := nets.Lookup(ip)
+		return n.Number, n.Org, ok
+	}
 	if err := nb.openRuleSets(); err != nil {
 		return err
 	}
@@ -194,6 +211,7 @@ func (x *bridge) connect() {
 	x.client, x.cancel = c, cancel
 	x.mu.Unlock()
 	x.tests.Forget() // a core just started has no results
+	x.carry.Drop()   // and the nodes may be other ones since the last
 	go x.mon.Run(ctx, c)
 	go func() {
 		// The core answers a moment after the tunnel reports connected.
@@ -202,6 +220,7 @@ func (x *bridge) connect() {
 				return
 			}
 			if x.refresh(ctx) == nil {
+				_ = x.pointGlobal(ctx, c)
 				x.push()
 				x.measure(ctx)
 				return
@@ -262,7 +281,7 @@ func (x *bridge) refresh(ctx context.Context) error {
 		return err
 	}
 	im := x.importedNow()
-	nodes, home := map[string][]string{}, map[string]string{}
+	nodes, home, found := map[string][]string{}, map[string]string{}, map[string]mihomo.Proxy{}
 	for name, p := range pv {
 		id, ok := strings.CutPrefix(name, "p-")
 		if im != nil && slices.Contains(im.ProviderNames(), name) { // the nodes of a source's own provider count as its
@@ -274,10 +293,12 @@ func (x *bridge) refresh(ctx context.Context) error {
 		for _, n := range p.Proxies {
 			nodes[id] = append(nodes[id], n.Name)
 			// /proxies has the groups only: a node and its tests are here.
-			px[n.Name] = n
+			found[n.Name] = n
 			home[n.Name] = name
 		}
 	}
+	x.carry.Fill(found)
+	maps.Copy(px, found)
 	version := ""
 	x.mu.Lock()
 	known := x.version != ""
@@ -315,7 +336,7 @@ func (x *bridge) noticeSwitchesLocked(all []routes.Route, s settings.Settings) {
 		if now := x.proxies[routes.Group(r)].Now; prev == "" || prev == n || (now != routes.Auto(r) && now != routes.Backup(r)) {
 			continue
 		}
-		if h, ok := speed.Last(x.proxies[prev].HistoryOf(s.TargetsOf(r.ID)[0].URL), speed.StaleAfter(s.HealthInterval, s.URLTestInterval), time.Now()); ok && h.Delay == 0 {
+		if speed.Failed(x.proxies[prev].HistoryOf(s.TargetsOf(r.ID)[0].URL)) {
 			x.switched = &switchNote{route: r.ID, from: display(prev), to: display(n), at: time.Now()}
 		}
 	}
@@ -420,6 +441,28 @@ func Call(method, payload string) (string, error) {
 		// The latency probe does nothing else, on purpose.
 		return payload, nil
 	}
+	if method == "qr" {
+		// Needs nothing started, so the receive sheet shows its code
+		// whatever state the core is in.
+		var args struct {
+			Input string `json:"input"`
+		}
+		if err := json.Unmarshal([]byte(payload), &args); err != nil {
+			return "", err
+		}
+		return encode(qrData(args.Input))
+	}
+	if method == "parseLink" {
+		// A bowel:// link Android opened the app with, read before the core
+		// is up: the app asks before adding, and adds through addProvider.
+		var args struct {
+			Input string `json:"input"`
+		}
+		if err := json.Unmarshal([]byte(payload), &args); err != nil {
+			return "", err
+		}
+		return encode(parseLink(args.Input))
+	}
 	bMu.Lock()
 	x := b
 	bMu.Unlock()
@@ -458,10 +501,22 @@ func Call(method, payload string) (string, error) {
 		return encode(x.updateAll())
 	case "renameProvider":
 		return "null", x.renameProvider(ctx, args.ID, args.Name)
+	case "moveProvider":
+		return "null", x.moveProvider(ctx, args.ID, args.To)
 	case "useRouting": // a provider's own groups and rules, or bowel's for ""
 		return "null", x.setImportedRouting(ctx, args.ID)
 	case "selectMember": // a member of an imported config's group
 		return "null", x.selectMember(ctx, args.Name, args.Node)
+	case "segments": // what a composite node's form offers
+		return encode(x.segments())
+	case "addComposite":
+		id, err := x.addComposite(ctx, args.Chain, args.Input)
+		if err != nil {
+			return "", err
+		}
+		return encode(map[string]string{"id": id})
+	case "editComposite":
+		return "null", x.editComposite(ctx, args.ID, args.Chain, args.Input)
 	case "deleteProvider":
 		return "null", x.deleteProvider(ctx, args.ID)
 	case "hideNode":
@@ -536,6 +591,10 @@ func Call(method, payload string) (string, error) {
 		return "null", x.flushDNS(ctx)
 	case "updateGeo":
 		return "null", x.updateGeo()
+	case "setLan": // share the proxy with the LAN, or stop
+		return "null", x.setLan(ctx, args.On)
+	case "renewLan": // a new password for it
+		return "null", x.renewLan(ctx)
 	case "tailnet":
 		return encode(x.tailnet())
 	case "tailnetLogin":
@@ -544,6 +603,9 @@ func Call(method, payload string) (string, error) {
 			return "", err
 		}
 		return encode(d)
+	case "tailnetKick":
+		x.tailnetAutoStart()
+		return "null", nil
 	case "tailnetLogout":
 		return "null", x.tailnetLogout(ctx)
 	case "checkUpdate":
@@ -552,6 +614,49 @@ func Call(method, payload string) (string, error) {
 			return "", err
 		}
 		return encode(d)
+	case "webdav":
+		return encode(x.webdavData())
+	case "setWebdav":
+		return "null", x.saveWebdav(args.Webdav)
+	case "webdavBackup":
+		name, n, err := x.webdavBackup(ctx)
+		if err != nil {
+			return "", err
+		}
+		return encode(map[string]any{"name": name, "bytes": n})
+	case "webdavRestore":
+		if err := x.webdavRestore(ctx, args.Mode); err != nil {
+			return "", err
+		}
+		return encode(map[string]any{"ok": true})
+	case "webdavPreview":
+		v, err := x.webdavPreview(ctx, args.Mode)
+		if err != nil {
+			return "", err
+		}
+		return encode(v)
+	case "bundlePreview":
+		v, err := x.bundlePreview(ctx, args.Path, args.Password, args.Mode)
+		if err != nil {
+			return "", err
+		}
+		return encode(v)
+	case "exportBundle":
+		p, n, err := x.exportBundle(args.Password)
+		if err != nil {
+			return "", err
+		}
+		return encode(map[string]any{"path": p, "bytes": n})
+	case "importBundleFile":
+		if err := x.importBundleFile(ctx, args.Path, args.Password, args.Mode); err != nil {
+			return "", err
+		}
+		return encode(map[string]any{"ok": true})
+	case "undoImport":
+		if err := x.undoImport(ctx); err != nil {
+			return "", err
+		}
+		return encode(map[string]any{"ok": true})
 	}
 	return "", fmt.Errorf("unknown method %q", method)
 }
@@ -570,21 +675,36 @@ type callArgs struct {
 	Hours     int             `json:"hours"`
 	Op        string          `json:"op"`
 	To        string          `json:"to"`
+	Drop      bool            `json:"drop"` // deleteGroup's: the user's rules and services in it go too
 	Text      string          `json:"text"`
 	Kind      string          `json:"kind"`
 	Service   string          `json:"service"`
 	Regions   []string        `json:"regions"`
 	Providers []string        `json:"providers"`
 	Except    *bool           `json:"exceptProviders"` // setScope's: Providers are left out; unsent keeps it
+	PickNodes *[]string       `json:"pickNodes"`       // setScope's: the nodes Auto picks among; unsent keeps them
 	Order     []string        `json:"order"`
 	Targets   []routes.Target `json:"targets"`
 	Patch     json.RawMessage `json:"patch"`
 	Version   string          `json:"version"`
+
+	PickNodesExcept *bool `json:"pickNodesExcept"`
+
 	// Old is the rule editRule changes, as stored.
 	Old routes.UserRule `json:"old"`
+	// Resolve is addRule's and setResolve's: a rule of addresses looks
+	// names up to match (routes.UserRule.Resolve).
+	Resolve bool `json:"resolve"`
 	// Nodes and Sites are what "viewing" says the interface shows.
 	Nodes []shownNode `json:"nodes"`
 	Sites string      `json:"sites"`
+	// Webdav is setWebdav's: the server, account and folders to keep.
+	Webdav webdavSettings `json:"webdav"`
+	// Password seals an exported file and opens an imported one.
+	Password string `json:"password"`
+	// Chain is what addComposite and editComposite make a composite node
+	// of; Input is then its landing's link, when Chain takes none.
+	Chain provider.Chain `json:"chain"`
 }
 
 func encode(v any) (string, error) {
@@ -612,6 +732,9 @@ func (x *bridge) setMode(ctx context.Context, mode string) error {
 		if err != nil {
 			return err
 		}
+		_ = x.pointGlobal(ctx, c)
+		_ = c.CloseAllConnections(ctx) // old connections keep their old route otherwise
+		_ = x.refresh(ctx)
 	}
 	x.push()
 	return nil
@@ -675,7 +798,7 @@ func (x *bridge) change(ctx context.Context, fn func(*settings.Settings)) error 
 	}
 	if c, _ := x.core(); c != nil {
 		if !coreSame(old, next) {
-			if err := x.reload(ctx, c); err != nil {
+			if err := x.reloadNodes(ctx, c, routingOnly(old, next)); err != nil {
 				_, _ = x.set.Update(func(s *settings.Settings) { *s = old })
 				_ = x.writeConfig()
 				x.push()
@@ -683,6 +806,7 @@ func (x *bridge) change(ctx context.Context, fn func(*settings.Settings)) error 
 			}
 		}
 		_ = x.followPolicies(ctx, c)
+		_ = x.pointGlobal(ctx, c)
 		_ = x.refresh(ctx)
 	}
 	x.push()
@@ -699,7 +823,9 @@ func (x *bridge) applyConfig(ctx context.Context) error {
 			return err
 		}
 		_ = x.followPolicies(ctx, c)
+		_ = x.pointGlobal(ctx, c)
 		_ = x.refresh(ctx)
+		x.tailnetAutoStart()
 	}
 	x.push()
 	return nil
@@ -764,12 +890,33 @@ func (x *bridge) writeConfig() error {
 // config is the tunnel's config for s, with im's routing when that is set.
 func (x *bridge) config(s settings.Settings, im *core.Imported) (map[string]any, error) {
 	refs := []core.ProviderRef{}
+	var entries []core.Entry
 	for _, p := range x.store.List() {
-		// A config whose nodes are all its own proxy-providers' is no node
-		// file: the core refuses one without `proxies`. Its nodes come with
-		// its routing, when that is in use.
-		if p.Enabled && x.store.OwnNodes(p.ID) {
-			refs = append(refs, core.ProviderRef{ID: p.ID, Path: x.store.Path(p.ID), Hidden: p.Hidden})
+		if !p.Enabled {
+			continue
+		}
+		if p.Chain != nil {
+			// A composite node, as on the desktop (App.buildConfig): its
+			// landing dials out through its entry group. One that can't
+			// carry anything is left out; its row says why.
+			if _, err := x.store.SyncLanding(p.ID); err != nil {
+				log.Println("composite node", p.ID+":", err)
+			}
+			if x.store.Problem(p.ID) != "" {
+				continue
+			}
+			refs = append(refs, core.ProviderRef{ID: p.ID, Path: x.store.Path(p.ID), Only: []string{p.Chain.Landing}, Via: core.EntryGroup(p.ID)})
+			entries = append(entries, core.Entry{ID: p.ID, Provider: p.Chain.EntryFrom, Nodes: x.store.EntryNodes(p.ID), Fastest: p.Chain.Entry == ""})
+			continue
+		}
+		// As on the desktop (App.buildConfig): inline proxy-providers are a
+		// config's nodes unless its routing, which brings them, is in use.
+		ref := core.ProviderRef{ID: p.ID, Path: x.store.Path(p.ID), Hidden: p.Hidden}
+		if im == nil || s.ImportedRouting != p.ID {
+			ref.Payload = x.store.Payload(p.ID)
+		}
+		if ref.Payload != nil || x.store.OwnNodes(p.ID) {
+			refs = append(refs, ref)
 		}
 	}
 	all := routes.Build(s.Routing, s.Rules)
@@ -784,8 +931,8 @@ func (x *bridge) config(s settings.Settings, im *core.Imported) (map[string]any,
 		opts.IPv6 = core.IPv6On // nothing here reads the network: as it always was
 	}
 	raw, err := core.BuildConfig(core.Input{
-		Providers: refs, Routes: all, UserRules: routes.Active(all, s.Rules), RuleSets: x.ruleSetRefs(s), Scopes: scopes, Orders: orders,
-		Mode: s.Mode, Tun: true, LogLevel: s.LogLevel, TestURL: s.TestURL, MainURLs: mainURLs(s), ProbePort: probePort, Options: opts,
+		Providers: refs, Entries: entries, Routes: all, UserRules: routes.Active(all, s.Rules), RuleSets: x.ruleSetRefs(s), Scopes: scopes, Orders: orders,
+		Mode: s.Mode, Tun: true, LogLevel: s.LogLevel, MixedPort: s.MixedPort, AllowLan: lanShared(s), TestURL: s.TestURL, MainURLs: mainURLs(s), ProbePort: probePort, Options: opts,
 		Dev: tailnetOverlay(s.Tailnet), Imported: im,
 	})
 	if err != nil {
@@ -806,7 +953,10 @@ func (x *bridge) config(s settings.Settings, im *core.Imported) (map[string]any,
 	if fd, ok := x.tunFD(); ok {
 		tun["file-descriptor"] = fd
 	}
-	delete(cfg, "mixed-port")
+	if !lanShared(s) {
+		// Nothing on the phone needs the port: apps go by the TUN.
+		delete(cfg, "mixed-port")
+	}
 	addTailnetListener(cfg, s.Tailnet)
 	addSelfListener(cfg)
 	if err := x.lockProbe(cfg); err != nil {
@@ -834,7 +984,7 @@ func (x *bridge) core() (*mihomo.Client, error) {
 	c := x.client
 	x.mu.Unlock()
 	if c == nil {
-		return nil, errors.New(i18n.T("未接管时不能这样做", "Turn bowel on first"))
+		return nil, errors.New(i18n.T("未接管时不能这样做", "Turn Bowel on first"))
 	}
 	return c, nil
 }
@@ -885,6 +1035,17 @@ func (x *bridge) renameProvider(ctx context.Context, id, name string) error {
 	return nil
 }
 
+// moveProvider gives provider id the place of provider to, as on the
+// desktop (App.moveProvider): their order is that of the nodes everywhere,
+// the core's groups too.
+func (x *bridge) moveProvider(ctx context.Context, id, to string) error {
+	moved, err := x.store.Move(id, to)
+	if err != nil || !moved {
+		return err
+	}
+	return x.applyConfig(ctx)
+}
+
 func (x *bridge) deleteProvider(ctx context.Context, id string) error {
 	if err := x.store.Delete(id); err != nil {
 		return err
@@ -914,7 +1075,7 @@ func (x *bridge) hideNode(ctx context.Context, node string, hide bool) ([]string
 	if hide {
 		for _, r := range x.routes() {
 			q := r.Policy
-			if q.Fixed == node || slices.Contains(q.Order, node) || slices.Contains(q.Nodes, node) {
+			if q.Fixed == node || slices.Contains(q.Order, node) || (!q.ExceptNodes && slices.Contains(q.Nodes, node)) {
 				picked = append(picked, routes.Title(r))
 			}
 		}
@@ -968,12 +1129,18 @@ func (x *bridge) testRoute(ctx context.Context, routeID string) error {
 	return nil
 }
 
-// testProvider runs a provider's own check, once however many ask.
+// testProvider runs a provider's own check, once however many ask. The
+// row of a config in use lists its own node providers' nodes too, which
+// have no p- provider of bowel's: theirs are run with it.
 func (x *bridge) testProvider(ctx context.Context, id string) error {
 	if _, err := x.core(); err != nil {
 		return err
 	}
-	x.sweeps.Now(ctx, []string{"p-" + id})
+	names := []string{"p-" + id}
+	if im := x.importedNow(); im != nil && x.set.Get().ImportedRouting == id {
+		names = append(names, im.ProviderNames()...)
+	}
+	x.sweeps.Now(ctx, names)
 	x.readTests()
 	return nil
 }
@@ -1015,13 +1182,34 @@ func (x *bridge) addRule(ctx context.Context, host, routeID string) error {
 }
 
 func (x *bridge) reload(ctx context.Context, c *mihomo.Client) error {
+	return x.reloadNodes(ctx, c, false)
+}
+
+// reloadNodes is reload; sameNodes says that every node stays as it was,
+// as when 勾选自动选择的节点 ticks one: the tests of them the view shows are
+// kept, which the core drops with its old providers. Were they dropped,
+// every node would read as not tested and the list would move while the
+// user picks (#282).
+func (x *bridge) reloadNodes(ctx context.Context, c *mihomo.Client, sameNodes bool) error {
+	if sameNodes {
+		x.mu.Lock()
+		shown := make(map[string]mihomo.Proxy, len(x.nodeHome))
+		for name := range x.nodeHome {
+			shown[name] = x.proxies[name]
+		}
+		x.mu.Unlock()
+		x.carry.Keep(shown)
+	}
 	path := filepath.Join(x.dir, "config.yaml")
 	looked := findsApps(path) // the config the core has now
 	if err := x.writeConfig(); err != nil {
 		return err
 	}
 	err := c.Reload(ctx, path)
-	x.tests.Forget() // the core has none of its results any more
+	if err != nil || !sameNodes {
+		x.carry.Drop() // the nodes may be other ones now
+	}
+	x.tests.Forget() // the core has none of its results any more, but what carry holds
 	if err == nil && !looked && findsApps(path) {
 		x.closeUnlooked(ctx, c)
 	}

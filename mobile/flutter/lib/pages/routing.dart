@@ -9,6 +9,7 @@ import '../app/shell.dart';
 import '../app/shown.dart';
 import '../app/state.dart';
 import '../ui/atoms.dart';
+import '../ui/focus.dart';
 import '../ui/skin.dart';
 import 'frame.dart';
 import 'rows.dart';
@@ -28,7 +29,7 @@ bool _editable(AppState app, Map r) => _list(app.routing, 'kinds').any((k) => k[
 bool _skipsVpn(AppState app, Map r) => r['kind'] == 'app' && app.excludedApps.contains(r['value']);
 
 /// Says a rule stops matching, as [_skipsVpn] finds.
-String _skipsWord() => tr('已设为不走 bowel，重新连接后规则不生效', 'Set to skip bowel; rule stops matching after a reconnect');
+String _skipsWord() => tr('已设为不走 Bowel，重新连接后规则不生效', 'Set to skip Bowel; rule stops matching after a reconnect');
 
 /// Opens the rule sheet on rule `r` of service `s` in group `route`.
 void _editRule(AppState app, String route, Map s, Map r) {
@@ -37,7 +38,7 @@ void _editRule(AppState app, String route, Map s, Map r) {
         route: route,
         service: s['id'] as String,
         serviceName: s['name'] as String? ?? '',
-        old: {'kind': r['kind'], 'value': r['value'], 'route': route, 'service': s['mine'] == true ? '' : s['id']},
+        old: {'kind': r['kind'], 'value': r['value'], 'route': route, 'service': s['mine'] == true ? '' : s['id'], if (r['resolvable'] == true) 'resolve': r['resolve'] == true},
       ));
 }
 List<String> _strs(Map m, String key) => ((m[key] as List?) ?? const []).cast<String>();
@@ -60,6 +61,8 @@ String _nodeDisplay(AppState app, String full) {
   return tr('已不存在的节点', 'Node no longer exists');
 }
 
+String _pickCount(int count, bool except) => except ? tr('已排除 {0} 个', '{0} excluded', [count]) : tr('已勾选 {0} 个', '{0} picked', [count]);
+
 /// A strategy in a few words: 自动最快 · 香港.
 String _policyWord(AppState app, Map g, RouteCfg? rc) {
   if (g['direct'] == true) return _noNodeWord(g);
@@ -72,9 +75,11 @@ String _policyWord(AppState app, Map g, RouteCfg? rc) {
     final names = {for (final r in _list(app.routing, 'regions')) r['code']: r['name'] as String};
     final providers = {for (final p in _list(app.routing, 'providers')) p['id']: p['name'] as String};
     final except = g['exceptProviders'] == true;
+    final picks = _strs(g, 'picks');
     final scope = [
       for (final r in _strs(g, 'regions')) names[r] ?? r,
       for (final p in _strs(g, 'providers')) except ? tr('不用 {0}', 'not {0}', [providers[p] ?? p]) : providers[p] ?? p,
+      if (picks.isNotEmpty) _pickCount(picks.length, g['picksExcept'] == true),
     ];
     if (scope.isNotEmpty) return '${_modeName(mode)} · ${scope.join(tr('、', ', '))}';
   }
@@ -205,6 +210,8 @@ class _RoutesPageState extends State<RoutesPage> {
         final imported = app.routing?['imported'];
         if (imported is Map) return _ImportedRoutes(app: app, data: imported);
         final all = _groups(app);
+        final tailnet = app.routing?['tailnet'] == true;
+        final ahead = app.routing?['ahead'] as int? ?? 0, hidden = app.routing?['hidden'] as int? ?? 0;
         // The default route keeps its place, so a group moves among the rest.
         final movable = [for (final g in all) if (g['movable'] == true) g['id'] as String];
         var services = 0, rules = 0;
@@ -225,18 +232,63 @@ class _RoutesPageState extends State<RoutesPage> {
             if (all.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
-                child: Text(tr('{0} 个路由组 · {1} 个服务 · {2} 条规则，写得越具体越优先', '{0} route groups · {1} services · {2} rules, the more specific first', [all.length, services, rules]), style: l.text(13, color: l.mute, lh: 18)),
+                child: Text(tr('{0} 个路由组 · {1} 个服务 · {2} 条规则，从上到下匹配', '{0} route groups · {1} services · {2} rules, tried from the top down', [all.length, services, rules]), style: l.text(13, color: l.mute, lh: 18)),
+              ),
+            // The list is the order, all of it: a rule a group above takes
+            // all of never matches, which is said here and under the rule.
+            if (hidden > 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Text(tr('你加的 {0} 条规则不会生效：上面的路由组先匹配了它们。把它们的路由组移到上面去，或者改掉挡住它们的规则。', '{0} of your rules never match: a group above takes them first. Move their group up, or change the rule in the way.', [hidden]), style: l.text(13, color: l.warnT, lh: 18)),
               ),
             if (_result != null) _explained(l),
             const SizedBox(height: 6),
+            if (tailnet) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _tailnetRow(l, ahead)),
+            // The default route takes what every group above missed, so it
+            // shows last wherever the plan keeps it, as on the desktop.
             for (final g in all)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: _groupRow(context, l, app, g, movable),
-              ),
+              if (g['id'] != 'default')
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: _groupRow(context, l, app, g, movable),
+                ),
+            for (final g in all)
+              if (g['id'] == 'default') ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                  child: Text(tr('以上规则都没命中', 'None of the rules above matched'), style: l.text(12.5, color: l.mute, lh: 17)),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: _groupRow(context, l, app, g, movable),
+                ),
+              ],
           ],
         );
       },
+    );
+  }
+
+  /// The tailnet at the top of the list: its rules go before every group's,
+  /// so it is first and doesn't move. The user's rules inside it go before it.
+  Widget _tailnetRow(Look l, int ahead) {
+    return hairBottom(
+      l,
+      Container(
+        constraints: const BoxConstraints(minHeight: 56),
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Row(children: [
+          Square(l.faint, size: 12),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Line1('Tailscale', l.text(15, color: l.ink, lh: 21)),
+              Text(tr('你的 Tailscale 网络 · 总在最前，不能移动', 'Your tailnet · always first, fixed'), style: l.text(12.5, color: l.mute, lh: 17)),
+              if (ahead > 0) Text(tr('你的 {0} 条规则在这些网络里，排在它前面', '{0} of your rules are inside them and go before it', [ahead]), style: l.text(12.5, color: l.ink2, lh: 17)),
+            ]),
+          ),
+        ]),
+      ),
     );
   }
 
@@ -324,14 +376,14 @@ class _ImportedRoutes extends StatelessWidget {
             Text(tr('新建路由组、改规则和测试一个地址现在不可用；实际命中了哪条规则，可以在「活动」里看。', "New route groups, rule changes and testing an address aren't available now; Activity shows which rule each connection matched."), style: small),
             if (paused + sets > 0) ...[
               const SizedBox(height: 6),
-              Text(tr('你的 {0} 条规则和 {1} 个规则集已暂停，改回 bowel 路由后恢复。', "Your {0} rules and {1} rule sets are paused until you go back to bowel's routing.", [paused, sets]), style: small),
+              Text(tr('你的 {0} 条规则和 {1} 个规则集已暂停，改回 Bowel 路由后恢复。', "Your {0} rules and {1} rule sets are paused until you go back to Bowel's routing.", [paused, sets]), style: small),
             ],
             if (unused.isNotEmpty) ...[
               const SizedBox(height: 6),
-              Text(tr('这份配置里的 {0} 不会生效：DNS、TUN 和本机端口用的是 bowel 自己的设置。', "Not used from this config: {0}. DNS, TUN and local ports follow bowel's own settings.", [unused.join(tr('、', ', '))]), style: small.copyWith(color: l.warnT)),
+              Text(tr('这份配置里的 {0} 不会生效：DNS、TUN 和本机端口用的是 Bowel 自己的设置。', "Not used from this config: {0}. DNS, TUN and local ports follow Bowel's own settings.", [unused.join(tr('、', ', '))]), style: small.copyWith(color: l.warnT)),
             ],
             const SizedBox(height: 10),
-            Btn(tr('改回 bowel 路由', "Use bowel's routing"), kind: BtnKind.quiet, minH: 36, padH: 11, fontSize: 13, onTap: () => app.useRouting(null)),
+            Btn(tr('改回 Bowel 路由', "Use Bowel's routing"), kind: BtnKind.quiet, minH: 36, padH: 11, fontSize: 13, onTap: () => app.useRouting(null)),
           ]),
         ),
         const SizedBox(height: 6),
@@ -422,6 +474,7 @@ class _GroupPageState extends State<GroupPage> {
   final _serviceKeys = <String, GlobalKey>{};
   String? _scrollTo;
   bool _sitesBusy = false;
+  Future<void> _scopeSending = Future.value();
   final _updating = <String>{}; // rule sets being fetched again
 
   AppState get app => widget.app;
@@ -472,6 +525,45 @@ class _GroupPageState extends State<GroupPage> {
     pickSheet<String>(app, tr('固定到节点', 'Fix to node'), [for (final n in _nodes) _nodeOption(n)], (v) => app.routeOp('setFixed', {'id': id, 'node': v}), value: g['fixed'] as String?, search: _nodes.length > 8);
   }
 
+  List<Widget> _pickModes(bool except, ValueChanged<bool> change) => [
+        Chip(text: tr('只用所选', 'Only these'), on: !except, onTap: () => change(false)),
+        Chip(text: tr('排除所选', 'All but these'), on: except, onTap: () => change(true)),
+      ];
+
+  Future<void> _pickRange() async {
+    await _scopeSending;
+    if (!mounted) return;
+    final g = _g;
+    if (g == null) return;
+    final picked = {..._strs(g, 'picks')};
+    var except = g['picksExcept'] == true;
+    final nodes = _nodes;
+    final available = {for (final n in nodes) n['name']};
+    final choices = [
+      for (final n in nodes) _nodeOption(n),
+      for (final name in picked)
+        if (!available.contains(name)) PickOption(name, name.split('\u200b‹').first, sub: tr('已不存在的节点', 'Node no longer exists')),
+    ];
+    pickSheet<String>(
+      app,
+      tr('自动选择范围', 'Auto picks among'),
+      choices,
+      (v) {
+        if (!picked.remove(v)) picked.add(v);
+        _scope(picks: [...picked]);
+      },
+      keepOpen: true,
+      checked: (v) => !except && picked.contains(v),
+      struck: (v) => except && picked.contains(v),
+      header: (refresh) => _chips(_pickModes(except, (v) {
+        except = v;
+        _scope(picksExcept: v);
+        refresh();
+      })),
+      search: choices.length > 8,
+    );
+  }
+
   void _addOrder(Map g) {
     final have = _strs(g, 'order');
     pickSheet<String>(app, tr('加入备用列表', 'Add to fallback list'), [for (final n in _nodes) if (!have.contains(n['name'])) _nodeOption(n)], (v) => app.routeOp('setOrder', {'id': id, 'order': [...have, v]}), search: _nodes.length > 8);
@@ -484,13 +576,16 @@ class _GroupPageState extends State<GroupPage> {
     app.routeOp('setOrder', {'id': id, 'order': list});
   }
 
-  void _scope(Map g, {List<String>? regions, List<String>? providers, bool? except}) {
-    app.routeOp('setScope', {
+  void _scope({List<String>? regions, List<String>? providers, bool? except, List<String>? picks, bool? picksExcept}) {
+    final args = {
       'id': id,
-      'regions': regions ?? _strs(g, 'regions'),
-      'providers': providers ?? _strs(g, 'providers'),
-      'exceptProviders': except ?? g['exceptProviders'] == true,
-    });
+      'regions': ?regions,
+      'providers': ?providers,
+      'exceptProviders': ?except,
+      'pickNodes': ?picks,
+      'pickNodesExcept': ?picksExcept,
+    };
+    _scopeSending = _scopeSending.then((_) async { await app.routeOp('setScope', args); });
   }
 
   /// Where the group's traffic leaves, as on the desktop: by a node, or
@@ -530,7 +625,7 @@ class _GroupPageState extends State<GroupPage> {
         tr('锁定', 'Lock'),
         () => set(true),
         body: '${tr('这个路由组的流量只走节点：节点全部连不上时，它的连接会断开，不会改走手机网络；在全局或直连模式下，它也仍走自己的节点。', "This group's traffic only goes through a node: when no node can be reached, its connections are cut rather than sent over the phone's network, and in global or direct mode it still goes by its own node.")}\n'
-            '${tr('关闭 VPN 后 bowel 拦不住它。想在 VPN 断开时也不漏，可以在系统设置的 VPN 里为 bowel 打开「始终开启的 VPN」和「屏蔽未使用 VPN 的连接」，那会拦下手机上的全部流量。', "With the VPN off, bowel can't hold it back. To keep it from leaking then too, turn on \"Always-on VPN\" and \"Block connections without VPN\" for bowel in the system's VPN settings, which holds back all of the phone's traffic.")}',
+            '${tr('关闭 VPN 后 Bowel 拦不住它。想在 VPN 断开时也不漏，可以在系统设置的 VPN 里为 Bowel 打开「始终开启的 VPN」和「屏蔽未使用 VPN 的连接」，那会拦下手机上的全部流量。', "With the VPN off, Bowel can't hold it back. To keep it from leaking then too, turn on \"Always-on VPN\" and \"Block connections without VPN\" for Bowel in the system's VPN settings, which holds back all of the phone's traffic.")}',
       );
     }
 
@@ -601,7 +696,7 @@ class _GroupPageState extends State<GroupPage> {
 
   Widget _strategy(Look l, Map g, RouteCfg? rc) {
     final mode = _modeOf(g);
-    final regions = _strs(g, 'regions'), providers = _strs(g, 'providers'), order = _strs(g, 'order');
+    final regions = _strs(g, 'regions'), providers = _strs(g, 'providers'), order = _strs(g, 'order'), picks = _strs(g, 'picks');
     // Picked providers are the only ones used, or with except the ones left out.
     final except = g['exceptProviders'] == true;
     bool fromProvider(String p) => providers.isEmpty || providers.contains(p) != except;
@@ -636,18 +731,27 @@ class _GroupPageState extends State<GroupPage> {
       ),
     ];
     if (mode == 'auto') {
+      final picksExcept = g['picksExcept'] == true;
+      kids.addAll([
+        Padding(padding: const EdgeInsets.only(top: 4), child: Text(tr('自动选择范围', 'Auto picks among'), style: l.text(13, color: l.mute, lh: 18))),
+        _chips([
+          Chip(text: tr('全部', 'All'), on: picks.isEmpty, onTap: () => _scope(picks: const [], picksExcept: false)),
+          Chip(text: picks.isEmpty ? tr('挑选…', 'Pick…') : _pickCount(picks.length, picksExcept), on: picks.isNotEmpty, onTap: _pickRange),
+          if (picks.isNotEmpty) ..._pickModes(picksExcept, (v) => _scope(picksExcept: v)),
+        ]),
+      ]);
       if (regionChips.isNotEmpty) {
         kids.addAll([
           Padding(padding: const EdgeInsets.only(top: 8), child: Text(tr('地区', 'Regions'), style: l.text(13, color: l.mute, lh: 18))),
           _chips([
-            Chip(text: tr('全部', 'All'), on: regions.isEmpty, onTap: () => _scope(g, regions: const [])),
+            Chip(text: tr('全部', 'All'), on: regions.isEmpty, onTap: () => _scope(regions: const [])),
             for (final (code, name) in regionChips)
               Chip(
                 text: name,
                 count: regionCount(code),
                 leading: FlagDot(code.toLowerCase(), 16),
                 on: regions.contains(code),
-                onTap: () => _scope(g, regions: regions.contains(code) ? ([...regions]..remove(code)) : [...regions, code]),
+                onTap: () => _scope(regions: regions.contains(code) ? ([...regions]..remove(code)) : [...regions, code]),
               ),
           ]),
         ]);
@@ -656,22 +760,30 @@ class _GroupPageState extends State<GroupPage> {
         kids.addAll([
           Padding(padding: const EdgeInsets.only(top: 4), child: Text('Provider', style: l.text(13, color: l.mute, lh: 18))),
           _chips([
-            Chip(text: tr('全部', 'All'), on: providers.isEmpty, onTap: () => _scope(g, providers: const [])),
+            Chip(text: tr('全部', 'All'), on: providers.isEmpty, onTap: () => _scope(providers: const [], except: false)),
             for (final (pid, name) in providerChips)
               Chip(
                 text: name,
                 count: providerCount(pid),
                 on: providers.contains(pid),
                 struck: except && providers.contains(pid),
-                onTap: () => _scope(g, providers: providers.contains(pid) ? ([...providers]..remove(pid)) : [...providers, pid]),
+                onTap: () {
+                  final next = [...providers];
+                  if (!next.remove(pid)) next.add(pid);
+                  _scope(providers: next, except: next.isEmpty ? false : null);
+                },
               ),
           ]),
           if (providers.isNotEmpty)
             _chips([
-              Chip(text: tr('只用所选', 'Only these'), on: !except, onTap: () => _scope(g, except: false)),
-              Chip(text: tr('排除所选', 'All but these'), on: except, onTap: () => _scope(g, except: true)),
+              Chip(text: tr('只用所选', 'Only these'), on: !except, onTap: () => _scope(except: false)),
+              Chip(text: tr('排除所选', 'All but these'), on: except, onTap: () => _scope(except: true)),
             ]),
         ]);
+      }
+      final out = _outOfRange(regions, picks, g['picksExcept'] == true, fromProvider);
+      if (out.isNotEmpty) {
+        kids.add(Padding(padding: const EdgeInsets.only(top: 8), child: Text(out, style: l.text(13, color: l.mute, lh: 18))));
       }
     } else if (mode == 'fixed') {
       final fixed = g['fixed'] as String? ?? '';
@@ -697,6 +809,32 @@ class _GroupPageState extends State<GroupPage> {
       }
     }
     return section(l, tr('节点策略', 'Node strategy'), kids, top: 8);
+  }
+
+  /// How many nodes the range leaves out and by what, '' for none (#377): by
+  /// the first filter that does, in the order the rows above go; picked nodes
+  /// are what is left out with picksExcept. Only a count, as a list of them
+  /// would be tested on the group's target, where they mostly fail.
+  String _outOfRange(List<String> regions, List<String> picks, bool picksExcept, bool Function(String) fromProvider) {
+    var region = 0, provider = 0, node = 0, excluded = 0;
+    for (final n in _nodes) {
+      if (regions.isNotEmpty && !regions.contains(n['country'])) {
+        region++;
+      } else if (!fromProvider(n['providerId'] as String? ?? '')) {
+        provider++;
+      } else if (picks.isNotEmpty && picks.contains(n['name']) == picksExcept) {
+        picksExcept ? excluded++ : node++;
+      }
+    }
+    final total = region + provider + node + excluded;
+    if (total == 0) return '';
+    final parts = [
+      if (region > 0) tr('地区 {0}', '{0} by region', [region]),
+      if (provider > 0) tr('Provider {0}', '{0} by Provider', [provider]),
+      if (node > 0) tr('未勾选 {0}', '{0} not picked', [node]),
+      if (excluded > 0) tr('已排除 {0}', '{0} excluded', [excluded]),
+    ];
+    return tr('范围外还有 {0} 个节点：{1}', '{0} more nodes are out of range: {1}', [total, parts.join(' · ')]);
   }
 
   void _saveTargets(List<Map> list) {
@@ -835,7 +973,7 @@ class _GroupPageState extends State<GroupPage> {
             if (t.isNotEmpty) app.routeOp('renameService', {'id': sid, 'name': t});
           }, initial: name);
         case 'move':
-          pickSheet<String>(app, tr('移到', 'Move to'), [for (final o in _groups(app)) if (o['id'] != id) PickOption(o['id'] as String, o['name'] as String, leading: Builder(builder: (c) => Square(Skin.of(c).route(o['id'] as String))))], (to) async {
+          pickSheet<String>(app, tr('移到', 'Move to'), [for (final o in _groups(app)) if (o['id'] != id && o['pointless'] != true) PickOption(o['id'] as String, o['name'] as String, leading: Builder(builder: (c) => Square(Skin.of(c).route(o['id'] as String))))], (to) async {
             if (await app.routeOp('moveService', {'id': sid, 'to': to})) nav.pushReplacement(routeOf(GroupPage(app: app, id: to, service: sid)));
           });
         case 'split':
@@ -863,10 +1001,15 @@ class _GroupPageState extends State<GroupPage> {
     final builtin = r['builtin'] == true, off = r['off'] == true || s['off'] == true;
     final skips = _skipsVpn(app, r);
     final unlisted = r['unlisted'] == true; // its GeoSite or GeoIP list isn't in the data
+    // What the list's order makes of it: a group above may take all of it.
+    final shadowed = off ? '' : r['shadowed'] as String? ?? '';
+    final ahead = !off && r['ahead'] == true; // inside the tailnet, so before it
     final note = skips ? _skipsWord() : (unlisted ? tr('数据里没有这个列表，未生效', 'Not in the data: not in use') : null);
     final label = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Line1(r['shown'] as String? ?? '', l.text(14, color: off || note != null ? l.mute : l.ink, lh: 20)),
+      Line1(r['shown'] as String? ?? '', l.text(14, color: off || note != null || shadowed.isNotEmpty ? l.mute : l.ink, lh: 20)),
       Text(note != null ? '${r['kindName']} · $note' : r['kindName'] as String? ?? '', style: l.text(12, color: note != null ? l.warnT : l.mute, lh: 16)),
+      if (shadowed.isNotEmpty) Text(shadowed, style: l.text(12, color: l.warnT, lh: 16)),
+      if (ahead) Text(tr('在 Tailscale 网络里，所以排在它前面', 'Inside the tailnet, so it goes before it'), style: l.text(12, color: l.mute, lh: 16)),
     ]);
     return Container(
       constraints: const BoxConstraints(minHeight: 44),
@@ -877,6 +1020,14 @@ class _GroupPageState extends State<GroupPage> {
               ? label
               : Tap(label: tr('编辑规则', 'Edit rule'), onTap: () => _editRule(app, id, s, r), child: SizedBox(width: double.infinity, child: label)),
         ),
+        if (!fixed && r['resolvable'] == true) ...[
+          Chip(
+            text: tr('解析域名', 'Resolve'),
+            on: r['resolve'] == true,
+            onTap: () => app.routeOp('setResolve', {'id': s['id'], 'text': r['text'], 'on': r['resolve'] != true}),
+          ),
+          const SizedBox(width: 6),
+        ],
         if (fixed)
           const SizedBox.shrink()
         else if (builtin)
@@ -945,8 +1096,11 @@ class _GroupPageState extends State<GroupPage> {
     final sid = s['id'] as String;
     final open = _openServices.contains(sid);
     final rules = _list(s, 'rules');
+    final except = ((s['except'] as List?) ?? const []).cast<String>(); // domains its rules leave to 其他流量
     final off = s['off'] == true, mine = s['mine'] == true;
     final set = s['set'] as Map?;
+    final sets = [for (final o in _list(g, 'services')) if (o['set'] != null) o['id'] as String];
+    final at = sets.indexOf(sid);
     final tag = mine
         ? null
         : set != null
@@ -978,6 +1132,11 @@ class _GroupPageState extends State<GroupPage> {
               ),
             ),
           ),
+          // Rule sets apply in the order listed, which the desktop drags.
+          if (set != null && sets.length > 1) ...[
+            _small('up', tr('上移', 'Move up'), at == 0 ? null : () => app.routeOp('moveRuleSet', {'id': sid, 'to': sets[at - 1]})),
+            _small('down', tr('下移', 'Move down'), at == sets.length - 1 ? null : () => app.routeOp('moveRuleSet', {'id': sid, 'to': sets[at + 1]})),
+          ],
           if (!mine) Toggle(on: !off, scale: .82, label: s['name'] as String?, onTap: () => app.routeOp('toggleService', {'id': sid})),
         ]),
       ),
@@ -989,10 +1148,15 @@ class _GroupPageState extends State<GroupPage> {
             if (mine) Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(tr('在活动页点开一条连接，选「让它走…」加的规则放在这里。', 'Rules made with Send via… in Activity land here.'), style: l.text(12.5, color: l.mute, lh: 17))),
             if (rules.isEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Text(tr('还没有规则，在下面加一条。', 'No rules yet. Add one below.'), style: l.text(13, color: l.faint, lh: 18))),
             for (final r in rules) _ruleRow(l, s, r),
+            if (except.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(tr('例外：{0} 不走这里，交给「其他流量」（Google Play 下载应用用到它们）。', 'Except {0}, which go to Other instead (Google Play downloads apps from them).', [except.map((d) => '*.$d').join(tr('、', ', '))]), style: l.text(12.5, color: l.mute, lh: 17)),
+              ),
             const SizedBox(height: 6),
             Row(children: [
-              Btn(tr('添加规则', 'Add rule'), minH: 36, fontSize: 13, onTap: () => _addRule(s)),
-              const SizedBox(width: 6),
+              // A rule of the default route's would change nothing.
+              if (g['pointless'] != true) ...[Btn(tr('添加规则', 'Add rule'), minH: 36, fontSize: 13, onTap: () => _addRule(s)), const SizedBox(width: 6)],
               if (!mine) Btn(tr('更多', 'More'), minH: 36, fontSize: 13, padH: 0, kind: BtnKind.plain, onTap: () => _serviceMenu(g, s)),
             ]),
           ]),
@@ -1014,10 +1178,35 @@ class _GroupPageState extends State<GroupPage> {
         }, initial: name);
         return;
       }
-      pickSheet<String>(app, tr('「{0}」里的服务移到', 'Move the services in {0} to', [name]), [for (final o in _groups(app)) if (o['id'] != id && o['reject'] != true) PickOption(o['id'] as String, o['name'] as String)], (to) async {
-        if (await app.routeOp('deleteGroup', {'id': id, 'to': to})) nav.maybePop();
-      });
+      final rules = (g['ownRules'] as num?)?.toInt() ?? 0, services = (g['ownServices'] as num?)?.toInt() ?? 0;
+      final builtins = _list(g, 'services').any((s) => s['builtin'] == true);
+      Future<void> delete(bool drop) async {
+        if (drop && !builtins) {
+          if (await app.routeOp('deleteGroup', {'id': id, 'to': 'default', 'drop': true})) nav.maybePop();
+          return;
+        }
+        final title = drop ? tr('「{0}」里的内置服务移到', 'Move the built-in services in {0} to', [name]) : tr('「{0}」里的服务移到', 'Move the services in {0} to', [name]);
+        pickSheet<String>(app, title, [for (final o in _groups(app)) if (o['id'] != id && o['reject'] != true) PickOption(o['id'] as String, o['name'] as String)], (to) async {
+          if (await app.routeOp('deleteGroup', {'id': id, 'to': to, 'drop': drop})) nav.maybePop();
+        });
+      }
+
+      if (rules + services == 0) {
+        delete(false);
+        return;
+      }
+      pickSheet<bool>(app, tr('删除「{0}」', 'Delete {0}', [name]), [
+        PickOption(false, tr('把规则和服务移到别的组', 'Move my rules and services to another group')),
+        PickOption(true, _ownLabel(rules, services), sub: builtins ? tr('内置服务仍交给你选的组', 'Built-in services still go to a group you choose') : null, danger: true),
+      ], delete);
     });
+  }
+
+  /// What deleting a group with drop takes along (routes.OwnLabel).
+  String _ownLabel(int rules, int services) {
+    if (services == 0) return tr('连同我加的 {0} 条规则一起删除', 'Also delete my rules in it ({0})', [rules]);
+    if (rules == 0) return tr('连同我加的 {0} 个服务一起删除', 'Also delete my services in it ({0})', [services]);
+    return tr('连同我加的 {0} 条规则、{1} 个服务一起删除', 'Also delete my rules ({0}) and services ({1}) in it', [rules, services]);
   }
 
   /// 我的规则 with rules first, the services, then an empty 我的规则.
@@ -1066,7 +1255,8 @@ class _GroupPageState extends State<GroupPage> {
           title: g['name'] as String? ?? id,
           eager: true,
           actions: [
-            Btn(tr('添加服务', 'Add a service'), minH: 44, onTap: () => _addService(g)),
+            // A service in the default route would change nothing.
+            if (g['pointless'] != true) Btn(tr('添加服务', 'Add a service'), minH: 44, onTap: () => _addService(g)),
             if (canEdit) ...[const SizedBox(width: 8), IconBox('more', label: tr('更多', 'More'), onTap: () => _groupMenu(context, g))],
           ],
           children: [
@@ -1084,8 +1274,13 @@ class _GroupPageState extends State<GroupPage> {
               _note(l, tr('这里的流量直接连接，不经过节点，所以没有节点策略。', "Traffic here connects directly, with no node, so there's no node strategy."))
             else
               _strategy(l, g, _cfgOf(app, id)),
-            if (id == 'default') _note(l, tr('没命中任何规则的流量走这里。想让某个网站固定走这里，可以在这里加一条规则。', 'Traffic no rule matched goes here. To keep a site here on purpose, add a rule here.')),
-            section(l, tr('服务 · {0}', 'Services · {0}', [named]), [for (final s in _sorted(g)) _service(l, g, s)]),
+            if (g['pointless'] == true)
+              _note(l, tr('没命中上面任何规则的流量走这里。这里的规则排在最后，不会改变任何流量的去向，所以不能在这里加规则或服务；想让一个网站走这里的出口，就让上面的路由组都不认它。', 'Traffic no rule above matched goes here. Rules here come last and change nothing, so none can be added here; to send a site out this way, leave it to no group above.')),
+            // An empty 我的规则 of the default route: nothing can be added there.
+            section(l, tr('服务 · {0}', 'Services · {0}', [named]), [
+              for (final s in _sorted(g))
+                if (!(g['pointless'] == true && s['mine'] == true && _list(s, 'rules').isEmpty)) _service(l, g, s),
+            ]),
             if (!direct) _sites(l, g),
           ],
         );
@@ -1124,8 +1319,16 @@ class _RuleSheetState extends State<_RuleSheet> {
   List<({String id, String name})>? _apps; // the installed ones, once listed
   bool _listing = false;
   final _seen = <String, bool?>{}; // whether bowel can see a typed package; null while asked or unknown
+  late bool _resolve = widget.old?['resolve'] == true; // a rule of addresses looks names up to match
 
   bool get _editing => widget.old != null;
+
+  /// Whether the rule is one of addresses, which may look names up.
+  bool get _resolvable => _preview != null ? _preview!['resolvable'] == true : _kind == 'ip' || _kind == 'geoip';
+
+  /// The switch as shown: on, or the pasted rule resolves (a mihomo rule
+  /// without no-resolve).
+  bool get _resolveOn => _resolve || _preview?['resolve'] == true;
 
   /// A rule for an app, by its package: the field then also searches the
   /// installed apps listed under it.
@@ -1166,12 +1369,15 @@ class _RuleSheetState extends State<_RuleSheet> {
   }
 
   /// Why app `name` takes no rule.
-  String _skipsWhy(String name) => tr('{0} 已设为不走 bowel（设置 ›「不走 bowel 的 App」），重新连接 VPN 后它的连接不经过 bowel，这条规则不会生效。先在那里打开它。', '{0} is set to skip bowel (Settings › Apps that skip bowel): once the VPN reconnects its connections bypass bowel and this rule would not match. Turn it on there first.', [name]);
+  String _skipsWhy(String name) => tr('{0} 已设为不走 Bowel（设置 ›「不走 Bowel 的 App」），重新连接 VPN 后它的连接不经过 Bowel，这条规则不会生效。先在那里打开它。', '{0} is set to skip Bowel (Settings › Apps that skip Bowel): once the VPN reconnects its connections bypass Bowel and this rule would not match. Turn it on there first.', [name]);
 
   /// A link to a rule file. As a rule it would only give its domain.
   static final _setLink = RegExp(r'^https?://[^/\s]+/\S*\.(ya?ml|list|txt|mrs|conf)(\?\S*)?$', caseSensitive: false);
 
-  Map<String, Object?> get _args => _editing ? {'old': widget.old, 'kind': _kind, 'text': _c.text.trim(), 'route': _route} : {'kind': _kind, 'text': _c.text.trim(), 'route': widget.route, 'service': widget.service};
+  Map<String, Object?> get _args => {
+        ...(_editing ? {'old': widget.old, 'kind': _kind, 'text': _c.text.trim(), 'route': _route} : {'kind': _kind, 'text': _c.text.trim(), 'route': widget.route, 'service': widget.service}),
+        if (_resolvable) 'resolve': _resolveOn,
+      };
 
   @override
   void dispose() {
@@ -1280,7 +1486,8 @@ class _RuleSheetState extends State<_RuleSheet> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 220),
             child: ListView(shrinkWrap: true, padding: const EdgeInsets.only(top: 4), children: [
-              for (final g in groups)
+              // 其他流量 only for a rule already there: one sent there changes nothing.
+              for (final g in groups.where((g) => g['pointless'] != true || g['id'] == widget.route))
                 row(g['id'] as String, g['name'] as String? ?? '',
                     trailing: g['id'] == _route ? Ic('check', size: 16, color: l.ink2) : null,
                     onTap: () => setState(() {
@@ -1311,7 +1518,7 @@ class _RuleSheetState extends State<_RuleSheet> {
         return Flexible(
           child: SingleChildScrollView(
             padding: const EdgeInsets.only(top: 8),
-            child: Text(tr('bowel 看不到这个 App：没装，或者系统对其他 App 隐藏了它。看不到时，这条规则不会生效。', "bowel can't see this app: it isn't installed, or Android hides it from other apps. While bowel can't see it, the rule won't match."), style: l.text(13, color: l.warnT, lh: 18)),
+            child: Text(tr('Bowel 看不到这个 App：没装，或者系统对其他 App 隐藏了它。看不到时，这条规则不会生效。', "Bowel can't see this app: it isn't installed, or Android hides it from other apps. While Bowel can't see it, the rule won't match."), style: l.text(13, color: l.warnT, lh: 18)),
           ),
         );
       }
@@ -1340,7 +1547,7 @@ class _RuleSheetState extends State<_RuleSheet> {
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Line1(a.name, l.text(14, color: skips ? l.mute : l.ink, lh: 20)),
-                Line1(skips ? '${a.id} · ${tr('不走 bowel', 'skips bowel')}' : a.id, l.text(12, color: l.mute, lh: 16)),
+                Line1(skips ? '${a.id} · ${tr('不走 Bowel', 'skips Bowel')}' : a.id, l.text(12, color: l.mute, lh: 16)),
               ]),
             ),
             if (picked) Ic('check', size: 16, color: l.ink2),
@@ -1358,6 +1565,15 @@ class _RuleSheetState extends State<_RuleSheet> {
       ),
     );
   }
+
+  List<Widget> _resolveRow(Look l) => [
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(child: Text(tr('匹配时解析域名', 'Resolve to match'), style: l.text(14, lh: 20))),
+          Toggle(on: _resolveOn, scale: .7, label: tr('匹配时解析域名', 'Resolve to match'), onTap: () => setState(() => _resolve = !_resolveOn)),
+        ]),
+        Text(_resolveNote(), style: l.text(12, color: l.mute, lh: 16)),
+      ];
 
   Future<void> _move() async {
     final args = _args;
@@ -1419,6 +1635,7 @@ class _RuleSheetState extends State<_RuleSheet> {
                         'app' => tr('这个 App 的所有连接都走这个路由组，不管连到哪里，排在其他规则之前。', 'All of the app\'s connections go by this group, wherever they go, ahead of other rules.'),
                         'geo' => tr('写 GeoSite 列表的名字，列表里的域名都走这个路由组。', 'Type a GeoSite list\'s name: the domains in it go by this group.'),
                         'geoip' => tr('写 GeoIP 列表的名字，列表里的地址都走这个路由组。', 'Type a GeoIP list\'s name: the addresses in it go by this group.'),
+                        'port' => tr('写端口、范围，或用逗号隔开的几个；前面加 tcp 或 udp 只管一种。去这些端口的连接都走这个路由组。53、80、443 所有网站都用，不能写。', 'Type a port, a range, or several split by commas; put tcp or udp before them for that one alone. Connections to these ports go by this group. 53, 80 and 443 can\'t be used: every site uses them.'),
                         _ => tr('粘贴链接也可以，会自动提取域名；mihomo 的规则写法也认，如 GEOSITE,youtube。', 'A pasted link works too: the domain is taken from it. So does a rule as mihomo writes it, as GEOSITE,youtube.'),
                       }
                     : _editing
@@ -1446,21 +1663,27 @@ class _RuleSheetState extends State<_RuleSheet> {
               'app' => tr('搜索 App，或写包名', 'Search apps, or type a package name'),
               'geo' => tr('youtube、netflix 或 google@cn', 'youtube, netflix or google@cn'),
               'geoip' => tr('CN、private 或 telegram', 'CN, private or telegram'),
+              'port' => tr('22、6881-6889 或 udp 3478-3481', '22, 6881-6889 or udp 3478-3481'),
               _ => tr('域名、IP 或链接', 'A domain, IP or link'),
             },
             controller: _c,
             autofocus: !_editing,
-            keyboardType: _app ? TextInputType.text : TextInputType.url,
+            keyboardType: _app || _kind == 'port' ? TextInputType.text : TextInputType.url,
             onChanged: (_) => _changed(),
             onSubmitted: (_) => _save()),
       ),
       if (_app) _appList(l),
+      if (_resolvable) ..._resolveRow(l),
       if (_editing) ..._via(l),
       const SizedBox(height: 10),
       Btn(_editing ? tr('保存', 'Save') : tr('添加', 'Add'), kind: BtnKind.accent, expand: true, minH: 44, onTap: _busy ? null : _save),
     ]);
   }
 }
+
+/// What [_RuleSheet]'s resolve switch does, and what it costs.
+String _resolveNote() => tr('连接只带域名、没有 IP 时，先查 DNS 拿到 IP 再匹配；关闭时这样的连接直接交给下一条规则。打开后，前面规则没认出的每个域名都要多查一次 DNS。',
+    'When a connection comes with a domain and no IP, look the domain up and match its IP; off, such a connection goes on to the next rule. On, every domain the rules before this one miss costs a DNS lookup.');
 
 /// Imports a rule set into a group. A link or a picked file is fetched and
 /// checked as soon as it is given, and only what was shown can be imported: a
@@ -1651,7 +1874,7 @@ class _SetSheetState extends State<_SetSheet> {
         ]),
       if (more > 0) Text(tr('还有 {0} 条', '{0} more', [more]), style: l.text(13, color: l.mute, lh: 18)),
       const SizedBox(height: 4),
-      Text(tr('命中的流量走「{0}」。优先级：你的规则 → 规则集 → 内置规则。', 'Matching traffic goes by {0}. Order: your rules → rule sets → built-in rules.', [widget.routeName]), style: l.text(13, color: l.ink2, lh: 18)),
+      Text(tr('命中的流量走「{0}」。和这个路由组里的其他规则一样，按它在列表里的位置匹配：上面的路由组先匹配。', "Matching traffic goes by {0}. Like the group's other rules, it is tried where the group is in the list: the groups above come first.", [widget.routeName]), style: l.text(13, color: l.ink2, lh: 18)),
     ]);
   }
 
@@ -1698,8 +1921,7 @@ class _SetSheetState extends State<_SetSheet> {
       ),
       const SizedBox(height: 10),
       Row(children: [
-        Btn(tr('选择文件', 'Choose file'), minH: 44, onTap: _busy ? null : _pickFile),
-        const SizedBox(width: 8),
+        if (Shell.instance.files) ...[Btn(tr('选择文件', 'Choose file'), minH: 44, onTap: _busy ? null : _pickFile), const SizedBox(width: 8)],
         Expanded(child: Opacity(opacity: _ready ? 1 : .4, child: Btn(tr('导入', 'Import'), kind: BtnKind.accent, expand: true, minH: 44, onTap: _ready ? _save : null))),
       ]),
     ]);
@@ -1784,7 +2006,8 @@ void pushPage(BuildContext context, Widget page) {
 PageRoute<void> routeOf(Widget page) => PageRouteBuilder<void>(
       transitionDuration: const Duration(milliseconds: 320),
       reverseTransitionDuration: const Duration(milliseconds: 260),
-      pageBuilder: (_, _, _) => page,
+      // a level for the D-pad, which goes back to the row it came from
+      pageBuilder: (_, _, _) => FocusLevel(restore: true, child: page),
       transitionsBuilder: (_, a, _, child) => SlideTransition(
         position: Tween(begin: const Offset(1, 0), end: Offset.zero).animate(CurvedAnimation(parent: a, curve: easeCard)),
         child: child,

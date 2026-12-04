@@ -35,6 +35,9 @@ type viewData struct {
 	// AppRules says a rule can name an app here (SetAppRules), which the
 	// 我的规则 row then says.
 	AppRules bool `json:"appRules"`
+	// Lan is the port the proxy is shared with the LAN on, 0 when it isn't:
+	// the 局域网 row and the VPN's notification say so.
+	Lan int `json:"lan,omitempty"`
 	// Core is what the 设置 page says about mihomo.
 	Core string `json:"core"`
 	// Imported is there while a provider's own routing is in use, without
@@ -84,6 +87,11 @@ type nodeData struct {
 	Delay    int       `json:"delay"`
 	Where    placeData `json:"where"`
 	Source   string    `json:"source"` // 实测, 按名称, 未知
+	// IP, ASN and Org are the measured exit and the network it belongs to;
+	// empty until the node is measured (and its network known).
+	IP  string `json:"ip,omitempty"`
+	ASN uint32 `json:"asn,omitempty"`
+	Org string `json:"org,omitempty"`
 	// ProviderName is the Provider's name as a node row shows it.
 	ProviderName string `json:"providerName"`
 	// H is the node's latest delays, one bar each, oldest first.
@@ -136,6 +144,22 @@ type providerData struct {
 	Hidden []string `json:"hidden,omitempty"`
 	// Routing is the groups and rules its config brings, nil when it has none.
 	Routing *providerRouting `json:"routing,omitempty"`
+	// Chain is what a composite node is made of, nil for any other kind.
+	// What keeps it from carrying anything, if anything does, is Error.
+	Chain *chainData `json:"chain,omitempty"`
+}
+
+// chainData is a composite node's two segments, as the desktop's ChainView.
+type chainData struct {
+	Landing     string `json:"landing"`               // the landing node's name in its file
+	LandingFrom string `json:"landingFrom,omitempty"` // its provider's id, "" for a link pasted in
+	LandingKind string `json:"landingKind,omitempty"` // ss, hysteria2, …
+	EntryFrom   string `json:"entryFrom"`             // the entry's provider's id
+	EntryName   string `json:"entryName"`             // and its name
+	Entry       string `json:"entry,omitempty"`       // the entry node's name; "" the fastest
+	// Now is the entry new connections go out through, as people read it;
+	// "" while the core isn't running or hasn't chosen.
+	Now string `json:"now,omitempty"`
 }
 
 // tickData is the once-a-second push.
@@ -227,6 +251,12 @@ func (x *bridge) view() viewData {
 		}
 		pv := providerData{ID: p.ID, Name: p.Name, Kind: string(p.Kind), Nodes: len(names), Error: p.Error, Updated: p.UpdatedAt.UnixMilli(),
 			Enabled: p.Enabled, AutoUpdate: p.AutoUpdate, Source: maskSource(p), UsedBy: used[p.ID], Hidden: p.Hidden, Routing: x.providerRouting(p, st.ImportedRouting)}
+		broken := false
+		if p.Chain != nil {
+			pv.Chain = x.chainOf(p, px)
+			pv.Error = x.store.Problem(p.ID)
+			broken = pv.Error != "" // left out of the config: its node is on offer nowhere
+		}
 		if u := p.Usage; u != nil {
 			pv.Used, pv.Total, pv.Expire = u.Upload+u.Download, u.Total, u.Expire
 			if pv.Warn = u.Warn(time.Now()); pv.Warn != "" && p.Enabled {
@@ -234,15 +264,16 @@ func (x *bridge) view() viewData {
 			}
 		}
 		v.Providers = append(v.Providers, pv)
-		if !p.Enabled {
+		if !p.Enabled || broken {
 			continue // its nodes are not on offer
 		}
 		for _, n := range names {
 			nv := x.located(nodeView(n, p.ID, px[n], rd))
 			nv.ProviderName = pname
-			// A pasted link's node goes by its Provider's name, so renaming
-			// the Provider renames the node, as on the desktop.
-			if len(names) == 1 && p.Kind == provider.Link {
+			// A pasted link's node, and a composite node, go by their
+			// Provider's name, so renaming the Provider renames the node, as
+			// on the desktop.
+			if len(names) == 1 && (p.Kind == provider.Link || p.Kind == provider.Composite) {
 				nv.Display = geo.Visible(pname)
 			}
 			v.Nodes = append(v.Nodes, nv)
@@ -250,6 +281,9 @@ func (x *bridge) view() viewData {
 	}
 	v.UserRules = len(st.Rules)
 	v.AppRules = routes.AppRules
+	if lanShared(st) {
+		v.Lan = st.MixedPort
+	}
 	v.Core = i18n.T("mihomo · 未运行", "mihomo · stopped")
 	if vpn == "on" {
 		v.Core = i18n.T("mihomo · 运行中", "mihomo · running")
@@ -499,9 +533,9 @@ func nodeView(name, provider string, p mihomo.Proxy, rd reading) nodeData {
 	if n.Where.City == "" && n.Where.Country == "" {
 		n.Source = "未知"
 	}
-	tests, others := rd.tests(p)
+	tests, others := rd.tests(name, p)
 	n.Routes = others
-	n.Delay, n.Tested = rd.last(tests)
+	n.Delay, n.Tested = rd.last(name, rd.urls[routes.Default], tests)
 	n.Refused = rd.refused(name, p)
 	for _, h := range tests[max(0, len(tests)-10):] {
 		n.H = append(n.H, barHeight(h.Delay))

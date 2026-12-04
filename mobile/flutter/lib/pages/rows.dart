@@ -28,7 +28,7 @@ Widget navRow(Look l, String a, String b, {String? sub, VoidCallback? onTap, Col
       ]),
     ),
   );
-  return onTap == null ? row : Tap(onTap: onTap, child: row);
+  return onTap == null ? row : Tap(onTap: onTap, bleed: 12, child: row);
 }
 
 Widget toggleRow(Look l, String a, bool on, VoidCallback onTap, {String? sub}) => hairBottom(
@@ -77,7 +77,7 @@ class SubPage extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(child: dockChild ?? Row(mainAxisAlignment: MainAxisAlignment.end, children: actions)),
         ]),
-        list: (bottom) => ListView(scrollCacheExtent: eager ? const ScrollCacheExtent.pixels(100000) : null, padding: EdgeInsets.only(bottom: bottom), keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag, children: children),
+        list: (bottom) => ListView(scrollCacheExtent: eager ? const ScrollCacheExtent.pixels(100000) : null, padding: EdgeInsets.only(bottom: bottom), clipBehavior: Clip.none, keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag, children: children),
       ),
     );
   }

@@ -116,15 +116,17 @@ var summaryEn = map[string]string{
 }
 
 // Template returns the routes in the order their rules apply; the default
-// route comes first for display, its rule (MATCH) last.
+// route comes first for display, its rule (MATCH) last. 拦截 is first, so
+// that what the user blocks stays blocked whatever else would take it, and
+// 直连, whose lists are broad, last before the default route.
 func Template() []Route {
 	return []Route{
 		{ID: Default, Name: defaultGroup, Color: "--r-default", Summary: "没命中任何规则的流量"},
+		{ID: Reject, Name: "拦截", Color: "--r-reject", Summary: "命中规则的连接会被拒绝", Direct: true, Reject: true},
 		{ID: "ai", Name: "AI 服务", Color: "--r-ai", Summary: "OpenAI · Claude · Gemini · Perplexity 等", Rules: builtinRules("ai")},
 		{ID: "media", Name: "流媒体", Color: "--r-media", Summary: "YouTube · Netflix · Spotify · Disney+ 等", Rules: builtinRules("media")},
 		{ID: "dev", Name: "开发", Color: "--r-dev", Summary: "GitHub · npm · Docker · PyPI · Go 等", Rules: builtinRules("dev")},
 		{ID: "direct", Name: "直连", Color: "--r-direct", Summary: "国内网站 · 局域网", Direct: true, Rules: builtinRules("direct")},
-		{ID: Reject, Name: "拦截", Color: "--r-reject", Summary: "命中规则的连接会被拒绝", Direct: true, Reject: true},
 	}
 }
 
@@ -162,9 +164,10 @@ func DefaultTargets(id string) []Target {
 		return []Target{{"YouTube", "https://www.youtube.com/generate_204"}, {"Netflix", "https://www.netflix.com"},
 			{"Spotify", "https://open.spotify.com"}, {"Disney+", "https://www.disneyplus.com"}}
 	case "dev":
-		// raw, not github.com: that one times out on most nodes when they
-		// are all tested at once, and Auto would count them as dead.
-		return []Target{{"GitHub Raw", "https://raw.githubusercontent.com"}, {"GitHub", "https://github.com"}, {"npm", "https://registry.npmjs.org"},
+		// npm first: its registry answers everywhere a node can reach the
+		// public internet, while raw.githubusercontent.com is turned away or
+		// left unanswered on plenty of them.
+		return []Target{{"npm", "https://registry.npmjs.org"}, {"GitHub Raw", "https://raw.githubusercontent.com"}, {"GitHub", "https://github.com"},
 			{"Docker Hub", "https://registry-1.docker.io/v2/"}, {"PyPI", "https://pypi.org"}}
 	}
 	return nil

@@ -30,7 +30,7 @@ import (
 // (tray_rates.go). A click opens the panel
 // (ui_panel.go) under the icon; a right click, or a Control-click, the
 // menu, which takes over, switches the node and the mode without opening
-// the window.
+// the window; a double click the window, as many Windows apps do.
 
 // traySpeedEvery is how often the rates beside the icon are read while
 // nothing else shows them.
@@ -60,7 +60,20 @@ func (a *App) setupTray() {
 	} else {
 		// No menu set, so that clicks reach OnClick; the menu is set for
 		// its popup only.
-		tray.OnClick(a.togglePanel)
+		// A double click opens the window, as many Windows apps do. Its
+		// first click has opened the panel already: waiting the double
+		// click time before opening it would make every click that late.
+		var clicks trayClicks
+		tray.OnClick(func() {
+			if !clicks.double(time.Now(), doubleClickTime()) {
+				a.togglePanel()
+				return
+			}
+			if u := a.uiRef(); u != nil {
+				u.panelClose()
+			}
+			a.showWindow()
+		})
 		tray.OnRightClick(func() {
 			if u := a.uiRef(); u != nil {
 				u.panelClose()
@@ -124,7 +137,7 @@ var trayOn = struct {
 }{tip: trayName}
 
 // trayName is the tooltip when it tells no rates.
-const trayName = "bowel"
+const trayName = "Bowel"
 
 func (a *App) refreshTray(s Snapshot) {
 	a.mu.Lock()
@@ -292,7 +305,7 @@ func fmtRateShort(b int64) string {
 }
 
 func (a *App) trayMenu(s Snapshot) *mygo.Menu {
-	head := stateName(s.State)
+	head := stateWord(s.State, s.Issue)
 	if s.Exit != nil && s.Mode != "direct" && s.State != StateOff {
 		where := ""
 		if p := s.Exit.Where.Place; p != nil {
@@ -346,13 +359,13 @@ func (a *App) trayMenu(s Snapshot) *mygo.Menu {
 	}
 	items = append(items,
 		mygo.Separator(),
-		&mygo.MenuItem{Label: i18n.T("打开 bowel", "Open bowel"), Accelerator: "CmdOrCtrl+O", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
+		&mygo.MenuItem{Label: i18n.T("打开 Bowel", "Open Bowel"), Accelerator: "CmdOrCtrl+O", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
 		&mygo.MenuItem{Label: i18n.T("设置…", "Settings…"), Accelerator: "CmdOrCtrl+,", Click: func(*mygo.MenuItem, *mygo.Window) {
 			if u := a.uiRef(); u != nil {
 				u.openSettings()
 			}
 		}},
-		&mygo.MenuItem{Role: mygo.RoleQuit, Label: i18n.T("退出 bowel", "Quit bowel")},
+		&mygo.MenuItem{Role: mygo.RoleQuit, Label: i18n.T("退出 Bowel", "Quit Bowel")},
 	)
 	return mygo.NewMenu(items)
 }

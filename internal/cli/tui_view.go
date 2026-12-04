@@ -2,13 +2,20 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/oboo/moho/internal/i18n"
 )
 
-const reverse = "7"
+const (
+	reverse = "7"
+	// secondary is the gray of quieter text: a fixed 256-color gray, not the
+	// 16-color one a theme can turn near-white. #767676 reads at 4.5:1 on
+	// white and on black.
+	secondary = "38;5;243"
+)
 
 // visWidth is s's width on the screen, its colors not counted.
 func visWidth(s string) int { return dispWidth(stripANSI(s)) }
@@ -93,56 +100,52 @@ func (t *tui) rows(heads []string, rows [][]cell, sel, off, h int) ([]string, in
 	return out, off
 }
 
-// The looks of the screen's parts. One thing is the theme's color: where
-// the user is (the tab in front, the row in front). Keys are quiet chips.
-const (
-	chosenGround = "48;5;237" // the row in front: a dark band, its colors kept
-	chipStyle    = "1;97;48;5;240"
-)
+// The looks of the screen's parts. One thing is the theme's color: the
+// bar at the left of the row in front. That row is in reverse video, so
+// it follows the terminal's own colors; keys are quiet, only bold.
+const chipStyle = bold
+
+// paint is the TUI's paint: secondary text is a gray that reads on light
+// and dark themes alike, and an empty style is no style.
+func (t *tui) paint(code, s string) string {
+	if code == "" {
+		return s
+	}
+	if code == gray {
+		code = secondary
+	}
+	return t.c.paint(code, s)
+}
 
 // rowLine is one line of a table. The row in front has a bar of the
-// theme's color at its left and a band behind it; without colors, a >.
+// theme's color at its left and is in reverse video, so it reads on
+// light and dark themes alike; without colors, a >.
 func (t *tui) rowLine(cells []cell, widths []int, chosen bool) string {
 	band := chosen && t.c.color
-	on := func(color, text string) string {
-		if !band {
-			return t.c.paint(color, text)
-		}
-		switch color {
-		case "":
-			color = "1;97" // plain text stands out
-		case gray:
-			color = "37" // gray would sink into the band
-		}
-		return t.c.paint(color+";"+chosenGround, text)
-	}
 	var b strings.Builder
-	switch {
-	case band:
-		bar := t.accent(false)
-		if bar == "" {
-			bar = "97"
-		}
-		b.WriteString(t.c.paint(bar+";"+chosenGround, "▌"))
-	case chosen:
-		b.WriteString(">")
-	default:
-		b.WriteString(" ")
-	}
 	for i, cl := range cells {
 		text := cl.text
 		if i < len(cells)-1 { // the last column needs no room after it
 			text = pad(text, widths[i]) + "  "
 		}
-		b.WriteString(on(cl.color, text))
-	}
-	line := clip(b.String(), t.w)
-	if band {
-		if d := t.w - visWidth(line); d > 0 {
-			line += t.c.paint(chosenGround, strings.Repeat(" ", d))
+		if band { // one even band: a color in reverse would be a block of it
+			b.WriteString(text)
+		} else {
+			b.WriteString(t.paint(cl.color, text))
 		}
 	}
-	return line
+	switch {
+	case band:
+		bar := t.accent(false)
+		if bar == "" {
+			bar = bold
+		}
+		w := max(t.w-1, 0)
+		return t.paint(bar, "▌") + t.paint(reverse, pad(clip(b.String(), w), w))
+	case chosen:
+		return clip(">"+b.String(), t.w)
+	}
+	return clip(" "+b.String(), t.w)
 }
 
 // accent is the theme color the app uses (the accent setting) as a color
@@ -172,7 +175,7 @@ func (t *tui) brand() string {
 	bg := t.accent(true)
 	if bg == "" {
 		if t.c.color {
-			return t.c.paint(bold, "Bowel")
+			return t.paint(bold, "Bowel")
 		}
 		return "Bowel"
 	}
@@ -182,7 +185,7 @@ func (t *tui) brand() string {
 	if (r*299+g*587+b*114)/1000 < 128 {
 		fg = "97"
 	}
-	return t.c.paint("1;"+fg+";"+bg, " Bowel ")
+	return t.paint("1;"+fg+";"+bg, " Bowel ")
 }
 
 var tabNames = []words{{"概览", "Overview"}, {"连接", "Connections"}, {"日志", "Logs"}, {"规则", "Rules"}, {"Provider", "Providers"}, {"设置", "Settings"}}
@@ -193,28 +196,28 @@ func (t *tui) view() []string {
 		return []string{i18n.T("窗口太小", "The window is too small")}
 	}
 	c := t.c
-	dot, word, color := stateCell(t.st.State)
-	head := " " + t.brand() + "  " + c.paint(color, dot+" "+word) + "  " + modeName(t.st.Mode) +
+	dot, word, color := stateCell(t.st)
+	head := " " + t.brand() + "  " + t.paint(color, dot+" "+word) + "  " + modeName(t.st.Mode) +
 		fmt.Sprintf("  ↓ %s/s  ↑ %s/s  ", fmtBytes(t.st.Traffic.DownBps), fmtBytes(t.st.Traffic.UpBps)) +
-		c.paint(gray, fmt.Sprintf(i18n.T("%d 个连接", "%d connections"), t.st.Active))
+		t.paint(gray, fmt.Sprintf(i18n.T("%d 个连接", "%d connections"), t.st.Active))
 	switch {
 	case t.err != nil:
-		head = " " + t.brand() + "  " + c.paint(red, t.err.Error())
+		head = " " + t.brand() + "  " + t.paint(red, t.err.Error())
 	case t.st.Issue != nil:
-		head += "  " + c.paint(color, t.st.Issue.Text)
+		head += "  " + t.paint(color, t.st.Issue.Text)
 	}
 	tabs := " "
 	for i, n := range tabNames {
 		label := fmt.Sprintf("%d %s", i+1, n)
 		switch {
 		case i != t.tab:
-			label = c.paint(gray, label)
+			label = t.paint(gray, label)
 		case !c.color:
 			label = "[" + label + "]"
 		case t.accent(false) != "":
-			label = c.paint("1;4;"+t.accent(false), label)
+			label = t.paint("1;4;"+t.accent(false), label)
 		default:
-			label = c.paint("1;4", label)
+			label = t.paint("1;4", label)
 		}
 		tabs += label + "   "
 	}
@@ -230,7 +233,7 @@ func (t *tui) view() []string {
 	default:
 		body = t.pageLines(h)
 	}
-	out := []string{clip(head, t.w), "", clip(tabs, t.w), c.paint(gray, strings.Repeat("─", t.w))}
+	out := []string{clip(head, t.w), "", clip(tabs, t.w), t.paint(gray, strings.Repeat("─", t.w))}
 	for i := 0; i < h; i++ {
 		if i < len(body) {
 			out = append(out, clip(body[i], t.w))
@@ -245,19 +248,18 @@ func (t *tui) view() []string {
 // footer is the line above the keys: what is being typed or asked, what
 // is under way, or what just happened.
 func (t *tui) footer() string {
-	c := t.c
 	switch {
 	case t.input != nil:
-		return " " + c.paint(bold, t.input.label+": ") + string(t.input.buf) + "█  " + c.paint(gray, i18n.T("回车确认 · Esc 取消", "Enter to confirm · Esc to cancel"))
+		return " " + t.paint(bold, t.input.label+": ") + string(t.input.buf) + "█  " + t.paint(gray, i18n.T("回车确认 · Esc 取消", "Enter to confirm · Esc to cancel"))
 	case t.confirm != nil:
-		return " " + c.paint(yellow, t.confirm.msg) + "  " + c.paint(bold, "Y") + c.paint(gray, " / n")
+		return " " + t.paint(yellow, t.confirm.msg) + "  " + t.paint(bold, "Y") + t.paint(gray, " / n")
 	case t.busy != "":
-		return " " + c.paint(gray, t.busy)
+		return " " + t.paint(gray, t.busy)
 	case t.msg != "" && time.Since(t.msgAt) < 6*time.Second:
 		if t.msgErr {
-			return " " + c.paint(red, "✗ "+t.msg)
+			return " " + t.paint(red, "✗ "+t.msg)
 		}
-		return " " + c.paint(green, "✓ ") + t.msg
+		return " " + t.paint(green, "✓ ") + t.msg
 	}
 	return ""
 }
@@ -269,7 +271,8 @@ const enterKey = "⏎"
 
 // pickerHints and chooserHints are the keys of the two lists.
 func pickerHints() []hint {
-	return []hint{{"↑↓", i18n.T("选择", "Move")}, {enterKey, i18n.T("使用这个节点", "Use this node")}, {"a", i18n.T("自动", "Auto")}, {"t", i18n.T("测速", "Test")}, {"Esc", i18n.T("返回", "Back")}}
+	return []hint{{"↑↓", i18n.T("选择", "Move")}, {enterKey, i18n.T("使用这个节点", "Use this node")}, {"a", i18n.T("自动", "Auto")}, {"t", i18n.T("测速", "Test")},
+		{"o", i18n.T("备用顺序", "Backup order")}, {"Esc", i18n.T("返回", "Back")}}
 }
 
 func chooserHints() []hint {
@@ -281,7 +284,11 @@ func chooserHints() []hint {
 func (t *tui) pageHints(tab int, all bool) []hint {
 	switch tab {
 	case tabHome:
-		return []hint{{enterKey, i18n.T("切换开关 / 选节点", "Toggle / choose node")}, {"a", i18n.T("加订阅", "Add subscription")}, {"m", i18n.T("模式", "Mode")}}
+		own := []hint{{enterKey, i18n.T("切换开关 / 选节点", "Toggle / choose node")}, {"a", i18n.T("加订阅", "Add subscription")}, {"m", i18n.T("模式", "Mode")}}
+		if !all { // the help has them apart
+			own = append(own, t.groupHints(false)...)
+		}
+		return own
 	case tabConns:
 		own := []hint{{"/", i18n.T("过滤", "Filter")}}
 		if all || t.filter != "" {
@@ -320,17 +327,17 @@ func (t *tui) hints() []hint {
 	return append(t.pageHints(t.tab, false), hint{"?", i18n.T("帮助", "Help")}, hint{"q", i18n.T("退出", "Quit")}) // the tabs show their own numbers
 }
 
-// chips are hints on a line: each key as a chip, what it does beside it.
+// chips are hints on a line: each key in bold, what it does beside it.
 // Without colors the keys stand in brackets.
 func (t *tui) chips(hs []hint) string {
 	var b strings.Builder
 	for _, h := range hs {
 		if t.c.color {
-			b.WriteString(t.c.paint(chipStyle, " "+h.key+" "))
+			b.WriteString(t.paint(chipStyle, h.key))
 		} else {
 			b.WriteString("[" + h.key + "]")
 		}
-		b.WriteString(" " + t.c.paint(gray, h.does) + "   ")
+		b.WriteString(" " + t.paint(gray, h.does) + "   ")
 	}
 	return strings.TrimRight(b.String(), " ")
 }
@@ -348,7 +355,7 @@ func (t *tui) hintBar() string {
 
 func (t *tui) chooserLines(h int) []string {
 	ch := t.choose
-	out := []string{"  " + t.c.paint(bold, ch.title), ""}
+	out := []string{"  " + t.paint(bold, ch.title), ""}
 	widths := []int{1, 0}
 	for _, l := range ch.labels {
 		widths[1] = max(widths[1], dispWidth(l))
@@ -372,31 +379,32 @@ func (t *tui) helpLines() []string {
 	}
 	secs := []section{
 		{i18n.T("通用", "Anywhere"), []hint{{"1-6", i18n.T("切换页面", "Go to a page")}, {"Tab", i18n.T("下一页", "Next page")}, {"↑↓", i18n.T("选择", "Move")}, {"PgUp PgDn", i18n.T("翻页", "A page up or down")}}},
-		{"", []hint{{"g G", i18n.T("到头尾", "First or last")}, {"r", i18n.T("刷新", "Refresh")}, {"q", i18n.T("退出，bowel 继续运行", "Quit; bowel keeps running")}}},
+		{"", []hint{{"g G", i18n.T("到头尾", "First or last")}, {"r", i18n.T("刷新", "Refresh")}, {"q", i18n.T("退出，Bowel 继续运行", "Quit; Bowel keeps running")}}},
 	}
 	for i, n := range tabNames {
 		secs = append(secs, section{n.String(), t.pageHints(i, true)})
 		if i == tabHome {
-			secs = append(secs, section{i18n.T("选节点", "Choosing a node"), pickerHints()[1:]})
+			g := t.groupHints(true) // on two lines, as wide as they are
+			secs = append(secs, section{i18n.T("路由组", "Route groups"), g[:3]}, section{"", g[3:]}, section{i18n.T("选节点", "Choosing a node"), pickerHints()[1:]})
 		}
 	}
 	width := 0
 	for _, sec := range secs {
 		width = max(width, dispWidth(sec.name))
 	}
-	out := []string{"  " + t.c.paint(bold, i18n.T("按键", "Keys")), ""}
+	out := []string{"  " + t.paint(bold, i18n.T("按键", "Keys")), ""}
 	for i, sec := range secs {
 		if i == 2 {
 			out = append(out, "")
 		}
 		out = append(out, "  "+pad(sec.name, width)+"   "+t.chips(sec.keys))
 	}
-	return append(out, "", "  "+t.c.paint(gray, i18n.T("会改变网络的操作会先问 Y/n，回车即确认。按任意键返回。", "What changes the network asks Y/n first; Enter is yes. Any key goes back.")))
+	return append(out, "", "  "+t.paint(gray, i18n.T("会改变网络的操作会先问 Y/n，回车即确认。按任意键返回。", "What changes the network asks Y/n first; Enter is yes. Any key goes back.")))
 }
 
 func (t *tui) pickerLines(h int) []string {
 	p := t.pick
-	title := "  " + t.c.paint(bold, fmt.Sprintf(i18n.T("为「%s」选择节点", "Choose a node for %s"), p.route.Name))
+	title := "  " + t.paint(bold, fmt.Sprintf(i18n.T("为「%s」选择节点", "Choose a node for %s"), p.route.Name))
 	if len(p.nodes) == 0 {
 		return []string{title, "", "  " + i18n.T("还没有节点。先在 Provider 页添加一个 Provider。", "No nodes yet. Add a Provider on the Providers page first.")}
 	}
@@ -410,9 +418,21 @@ func (t *tui) pickerLines(h int) []string {
 		if prov == "" {
 			prov = n.Provider
 		}
-		rows = append(rows, []cell{mark, t2(n.Label), delayCell(n.DelayMs, n.Refused), t2(n.Type), t2(prov), {n.Where, gray}})
+		row := []cell{mark, t2(n.Label), delayCell(n.DelayMs, n.Refused, n.Error), t2(n.Type), t2(prov), {n.Where, gray}}
+		if len(p.order) > 0 { // its place in the backup order
+			place := ""
+			if i := slices.Index(p.order, n.Name); i >= 0 {
+				place = fmt.Sprint(i + 1)
+			}
+			row = slices.Insert(row, 1, t2(place))
+		}
+		rows = append(rows, row)
 	}
-	lines, off := t.rows([]string{" ", i18n.T("节点", "Node"), i18n.T("延迟", "Delay"), i18n.T("类型", "Kind"), "Provider", i18n.T("位置", "Location")}, rows, p.sel, p.off, h-2)
+	heads := []string{" ", i18n.T("节点", "Node"), i18n.T("延迟", "Delay"), i18n.T("类型", "Kind"), "Provider", i18n.T("位置", "Location")}
+	if len(p.order) > 0 {
+		heads = slices.Insert(heads, 1, i18n.T("备用顺序", "Backup"))
+	}
+	lines, off := t.rows(heads, rows, p.sel, p.off, h-2)
 	p.off = off
 	return append([]string{title, ""}, lines...)
 }
@@ -423,7 +443,7 @@ func (t *tui) pageLines(h int) []string {
 	var out []string
 	table := func(heads []string, rows [][]cell, empty string, room int) {
 		if len(rows) == 0 {
-			out = append(out, "  "+c.paint(gray, empty))
+			out = append(out, "  "+t.paint(gray, empty))
 			return
 		}
 		lines, off := t.rows(heads, rows, t.sel[t.tab], t.off[t.tab], room)
@@ -435,9 +455,9 @@ func (t *tui) pageLines(h int) []string {
 		// The top line has the state, the mode and the rates: here, the rest.
 		facts := c.statusFacts(t.st)
 		today := fmt.Sprintf("%s ↓ %s ↑ %s", i18n.T("今日", "today"), fmtBytes(t.st.Traffic.TodayDown), fmtBytes(t.st.Traffic.TodayUp))
-		out = append(out, "  "+c.paint(gray, facts[0][1]+" · "+today))
+		out = append(out, "  "+t.paint(gray, facts[0][1]+" · "+today))
 		if t.st.Providers == 0 {
-			out = append(out, "", "  "+c.paint(yellow, i18n.T("还没有订阅，流量都在直连。按 a 添加订阅地址。", "No subscription yet, so traffic goes direct. Press a to add one.")))
+			out = append(out, "", "  "+t.paint(yellow, i18n.T("还没有订阅，流量都在直连。按 a 添加订阅地址。", "No subscription yet, so traffic goes direct. Press a to add one.")))
 		}
 		out = append(out, "")
 		sws := t.toggles()
@@ -470,7 +490,7 @@ func (t *tui) pageLines(h int) []string {
 		out = append(out, lines...)
 	case tabConns:
 		if t.filter != "" {
-			out = append(out, "  "+c.paint(gray, i18n.T("过滤", "Filter")+": ")+t.filter, "")
+			out = append(out, "  "+t.paint(gray, i18n.T("过滤", "Filter")+": ")+t.filter, "")
 		}
 		var rows [][]cell
 		for _, cn := range t.conns {
@@ -490,9 +510,9 @@ func (t *tui) pageLines(h int) []string {
 		}
 		state := i18n.T("跟随最新", "following")
 		if t.logUp > 0 {
-			state = c.paint(yellow, i18n.T("已暂停滚动，按 G 回到最新", "scrolling paused; G goes to the newest"))
+			state = t.paint(yellow, i18n.T("已暂停滚动，按 G 回到最新", "scrolling paused; G goes to the newest"))
 		}
-		out = append(out, "  "+c.paint(gray, i18n.T("级别", "Level")+": ")+level+c.paint(gray, " · ")+state, "")
+		out = append(out, "  "+t.paint(gray, i18n.T("级别", "Level")+": ")+level+t.paint(gray, " · ")+state, "")
 		logs := t.shownLogs(t.logs)
 		end := len(logs) - t.logUp
 		start := max(end-(h-2), 0)
@@ -506,10 +526,10 @@ func (t *tui) pageLines(h int) []string {
 			case "info":
 				color = green
 			}
-			out = append(out, " "+c.paint(gray, clock(l.Time))+" "+c.paint(color, pad(l.Level, 7))+" "+l.Text)
+			out = append(out, " "+t.paint(gray, clock(l.Time))+" "+t.paint(color, pad(l.Level, 7))+" "+l.Text)
 		}
 		if len(logs) == 0 {
-			out = append(out, "  "+c.paint(gray, i18n.T("还没有日志。", "No log lines yet.")))
+			out = append(out, "  "+t.paint(gray, i18n.T("还没有日志。", "No log lines yet.")))
 		}
 	case tabRules:
 		var rows [][]cell
@@ -523,7 +543,7 @@ func (t *tui) pageLines(h int) []string {
 		table([]string{i18n.T("类型", "Kind"), i18n.T("地址", "Target"), i18n.T("路由", "Route"), i18n.T("匹配", "Matches")},
 			rows, i18n.T("还没有自己的规则。按 a 添加。", "No rules of your own yet. Press a to add one."), room)
 		if t.sets > 0 {
-			out = append(out, "", "  "+c.paint(gray, fmt.Sprintf(i18n.T("另有 %d 个导入的规则集，排在你的规则之后。", "Also %d imported rule sets, after your rules."), t.sets)))
+			out = append(out, "", "  "+t.paint(gray, fmt.Sprintf(i18n.T("另有 %d 个导入的规则集，排在你的规则之后。", "Also %d imported rule sets, after your rules."), t.sets)))
 		}
 	case tabProviders:
 		var rows [][]cell

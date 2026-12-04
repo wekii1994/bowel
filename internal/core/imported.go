@@ -156,7 +156,7 @@ func (im *Imported) check(local func(name string) []string) error {
 				return errors.New(i18n.T("这份配置里有没有名字的节点或路由组", "This config has a node or route group without a name"))
 			}
 			if n == ProbeGroup {
-				return fmt.Errorf(i18n.T("「%s」这个名字是 bowel 自己用的", "The name %s is bowel's own"), n)
+				return fmt.Errorf(i18n.T("「%s」这个名字是 Bowel 自己用的", "The name %s is Bowel's own"), n)
 			}
 			known[n] = true
 		}
@@ -453,6 +453,18 @@ func (im *Imported) ProviderNames() []string {
 	return slices.Sorted(maps.Keys(im.ProxyProviders))
 }
 
+// Downloads are how many of the source's own node providers the core
+// downloads: all but the inline ones, whose nodes are in the source.
+func (im *Imported) Downloads() int {
+	n := 0
+	for _, p := range im.ProxyProviders {
+		if !strings.EqualFold(fmt.Sprint(p["type"]), "inline") {
+			n++
+		}
+	}
+	return n
+}
+
 // RemoteHosts are the hosts the named providers of the source, of nodes or
 // of rules, are downloaded from, each once.
 func (im *Imported) RemoteHosts(names []string) []string {
@@ -640,14 +652,14 @@ func matchesAny(filters []*regexp2.Regexp, name string) bool {
 // importedRules are the source's rules behind the developer networks' own.
 // Outside rule mode the list is reduced as rulesFor does: the way to this
 // machine's own networks stays and the rest goes as the mode says.
-func importedRules(mode string, dev devnet.Overlay, source []string) []string {
+func importedRules(mode string, dev devnet.Overlay, source, stun []string) []string {
 	var own []string
 	for _, r := range dev.Rules {
 		own = append(own, withTarget(r.Text, r.Target))
 	}
 	switch {
 	case dev.Empty() || mode == "rule":
-		return slices.Concat(own, source)
+		return slices.Concat(own, stun, source)
 	case mode == "global":
 		return append(own, "MATCH,GLOBAL")
 	}

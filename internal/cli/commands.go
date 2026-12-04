@@ -35,7 +35,7 @@ func tree() *Command {
 	}
 	return &Command{
 		Name:  "bowel",
-		Short: words{"bowel：mihomo 代理客户端。不带命令时打开应用，带命令时操作运行中的 bowel。", "bowel, a client for the mihomo proxy core. Without a command it opens the app; with one it drives the running bowel."},
+		Short: words{"Bowel：mihomo 代理客户端。不带命令时打开应用，带命令时操作运行中的 Bowel。", "Bowel, a client for the mihomo proxy core. Without a command it opens the app; with one it drives the running Bowel."},
 		Examples: []string{
 			"bowel status",
 			"bowel on",
@@ -47,7 +47,7 @@ func tree() *Command {
 		Sub: []*Command{
 			{Name: "status", Short: words{"查看状态：状态灯、模式、接管、各路由的节点和流量", "Show the state: the light, the mode, the takeover, each route's node and the traffic"},
 				Examples: []string{"bowel status", "bowel status --json | jq .state"}, Run: runStatus},
-			{Name: "health", Short: words{"健康检查：bowel 在应答、内核在运行并且代理端口有应答时退出码为 0，否则为 1", "Health check: exits 0 when bowel answers and the core runs and serves the proxy port, 1 otherwise"},
+			{Name: "health", Short: words{"健康检查：Bowel 在应答、内核在运行并且代理端口有应答时退出码为 0，否则为 1", "Health check: exits 0 when Bowel answers and the core runs and serves the proxy port, 1 otherwise"},
 				Examples: []string{"bowel health"}, Run: runHealth},
 			{Name: "on", Short: words{"开始接管这台电脑的流量（系统代理）", "Start taking over this computer's traffic (the system proxy)"},
 				Examples: []string{"bowel on"}, Run: func(c *Ctx) error { return runTakeover(c, true) }},
@@ -58,7 +58,7 @@ func tree() *Command {
 				Examples: []string{"bowel mode", "bowel mode global", "bowel mode rule"}, Run: runMode},
 			{Name: "routes", Short: words{"列出路由，以及每条路由现在用的节点", "List the routes and the node each uses now"},
 				Examples: []string{"bowel routes", "bowel routes --json"}, Run: runRoutes},
-			{Name: "route", Short: words{"操作一条路由", "Work on one route"}, Sub: []*Command{
+			{Name: "route", Short: words{"操作一条路由，或新建、排序和设置路由组", "Work on one route, or make, order and set up route groups"}, Sub: append([]*Command{
 				{Name: "use", Args: i18n.T("<路由> <节点|auto>", "<route> <node|auto>"), Min: 2, Max: 2,
 					Short:    words{"让一条路由使用某个节点，auto 为自动选最快的", "Make a route use a node; auto picks the fastest"},
 					Examples: []string{"bowel route use ai auto", `bowel route use default "🇯🇵 Tokyo 02"`}, Run: runRouteUse},
@@ -68,7 +68,8 @@ func tree() *Command {
 				{Name: "unlock", Args: i18n.T("<路由>", "<route>"), Min: 1, Max: 1,
 					Short:    words{"解除出口锁定", "Unlock the exit"},
 					Examples: []string{"bowel route unlock ai"}, Run: runRouteLock(false)},
-			}},
+			}, groupCommands()...)}, // groups.go
+			routingCommand(),
 			{Name: "nodes", Short: words{"列出节点和延迟", "List the nodes and their delays"},
 				Flags: []Flag{
 					{Name: "route", Short: "r", Kind: "string", Help: words{"按这条路由的测速目标显示延迟（默认 default）", "Show delays on this route's test target (default: default)"}},
@@ -92,9 +93,10 @@ func tree() *Command {
 			{Name: "rules", Aliases: []string{"rule"}, Default: "list", Short: words{"管理你自己的规则", "Manage your own rules"}, Sub: []*Command{
 				{Name: "list", Aliases: []string{"ls"}, Short: words{"列出你的规则，按生效顺序", "List your rules, in the order they apply"}, Examples: []string{"bowel rules list"}, Run: runRules},
 				{Name: "add", Args: i18n.T("<地址> <路由>", "<target> <route>"), Min: 2, Max: 2,
-					Short:    words{"让某个域名、IP 或应用走指定路由", "Send a domain, an IP or an app to a route"},
-					Flags:    []Flag{{Name: "kind", Kind: "string", Choices: ruleKinds, Help: words{"规则类型，不写时在域名和 IP 之间自动判断；app 是按名字匹配这台电脑上的应用", "The kind of rule; guessed between domain and IP when left out. app matches an app on this computer by its name"}}},
-					Examples: []string{"bowel rules add openai.com ai", "bowel rules add 10.0.0.0/8 direct", "bowel rules add example.com default --kind domain", "bowel rules add Telegram.exe ai --kind app", "bowel rules add Telegram.app ai --kind app"}, Run: runRuleAdd},
+					Short: words{"让某个域名、IP 或应用走指定路由", "Send a domain, an IP or an app to a route"},
+					Flags: []Flag{{Name: "kind", Kind: "string", Choices: ruleKinds, Help: words{"规则类型，不写时在域名和 IP 之间自动判断；app 是按名字匹配这台电脑上的应用", "The kind of rule; guessed between domain and IP when left out. app matches an app on this computer by its name"}},
+						{Name: "resolve", Kind: "bool", Help: words{"只用于 IP 和 GeoIP 规则：连接只带域名时先查 DNS 再按 IP 匹配，不加时这样的连接交给下一条规则（no-resolve）", "IP and GeoIP rules only: look a domain up and match its IP when a connection comes with a name alone; without it such a connection goes on to the next rule (no-resolve)"}}},
+					Examples: []string{"bowel rules add openai.com ai", "bowel rules add 10.0.0.0/8 direct", "bowel rules add geoip:cn direct --resolve", "bowel rules add example.com default --kind domain", "bowel rules add Telegram.exe ai --kind app", "bowel rules add Telegram.app ai --kind app"}, Run: runRuleAdd},
 				{Name: "remove", Aliases: []string{"rm"}, Args: i18n.T("<地址>", "<target>"), Min: 1, Max: 1,
 					Short:    words{"删除一条规则", "Remove a rule"},
 					Flags:    []Flag{{Name: "kind", Kind: "string", Choices: ruleKinds, Help: words{"规则类型，不写时自动判断", "The kind of rule; guessed when left out"}}},
@@ -127,9 +129,9 @@ func tree() *Command {
 			configCommand(),
 			{Name: "tun", Args: "<on|off>", Min: 1, Max: 1, Choices: onOffChoices, Short: words{"打开或关闭 TUN（接管全部流量）", "Turn TUN on or off (it takes all traffic)"},
 				Examples: []string{"bowel tun on", "bowel tun off"}, Run: runTun},
-			{Name: "gateway", Args: "<on|off|check|auto|manual|devices>", Min: 1, Max: 1, Choices: []string{"on", "off", "check", "auto", "manual", "devices"},
-				Short:    words{"网关模式（让局域网其他设备经这台电脑上网）：开关、检测 DHCP、自动或手动接入、列出设备", "Gateway mode (other devices on the LAN go out through this computer): on and off, check for DHCP, automatic or manual, list devices"},
-				Examples: []string{"bowel gateway on", "bowel gateway check", "bowel gateway auto", "bowel gateway devices", "bowel gateway off"}, Run: runGateway},
+			{Name: "gateway", Args: "<on|off|check|auto|manual|devices|device>", Min: 1, Max: 3, Choices: []string{"on", "off", "check", "auto", "manual", "devices", "device"},
+				Short:    words{"网关模式（让局域网其他设备经这台电脑上网）：开关、检测 DHCP、自动或手动接入、列出设备、给一台设备单独设路由", "Gateway mode (other devices on the LAN go out through this computer): on and off, check for DHCP, automatic or manual, list devices, give one device a route of its own"},
+				Examples: []string{"bowel gateway on", "bowel gateway check", "bowel gateway auto", "bowel gateway devices", "bowel gateway device 192.168.1.50 media", "bowel gateway off"}, Run: runGateway},
 			{Name: "dns", Short: words{"DNS 相关操作", "Things to do with DNS"}, Sub: []*Command{
 				{Name: "flush", Short: words{"清空内核的 DNS 缓存和 fake-ip 映射", "Clear the core's DNS cache and fake-ip mappings"}, Examples: []string{"bowel dns flush"}, Run: runDNSFlush},
 			}},
@@ -141,12 +143,12 @@ func tree() *Command {
 					{Name: "once", Kind: "bool", Help: words{"只输出一行就退出，给按间隔运行命令的状态栏用", "Print one line and end, for bars that run the command on an interval"}},
 				},
 				Examples: []string{"bowel bar", "bowel bar --format text --once"}, Run: runBar},
-			{Name: "daemon", Raw: true, Short: words{"无窗口运行 bowel（前台运行，适合 systemd、launchd 和 SSH）", "Run bowel without a window (in the foreground; for systemd, launchd and SSH)"},
+			{Name: "daemon", Raw: true, Short: words{"无窗口运行 Bowel（前台运行，适合 systemd、launchd 和 SSH）", "Run Bowel without a window (in the foreground; for systemd, launchd and SSH)"},
 				Examples: []string{"bowel daemon", "BOWEL_DATA_DIR=/var/lib/bowel bowel daemon"}, Run: local("daemon")},
-			{Name: "stop", Short: words{"退出运行中的 bowel（应用或 daemon）", "Quit the running bowel (the app or the daemon)"}, Examples: []string{"bowel stop"}, Run: runStop},
+			{Name: "stop", Short: words{"退出运行中的 Bowel（应用或 daemon）", "Quit the running Bowel (the app or the daemon)"}, Examples: []string{"bowel stop"}, Run: runStop},
 			{Name: "mcp", Raw: true, Short: words{"给 agent 用的 MCP 服务（stdio）", "The MCP server for agents (stdio)"},
 				Examples: []string{"claude mcp add --scope user bowel -- bowel mcp", "bowel mcp token", "docker exec bowel bowel mcp token -q"}, Run: local("mcp")},
-			{Name: "devtools", Raw: true, Args: "off", Short: words{"撤销 bowel 写进开发者工具的配置", "Undo what bowel wrote into developer tools"},
+			{Name: "devtools", Raw: true, Args: "off", Short: words{"撤销 Bowel 写进开发者工具的配置", "Undo what Bowel wrote into developer tools"},
 				Examples: []string{"bowel devtools off"}, Run: local("devtools")},
 			{Name: "completion", Args: "<bash|zsh|fish|powershell>", Min: 1, Max: 1, Choices: shells, Short: words{"输出 shell 补全脚本", "Print a shell's completion script"},
 				Examples: []string{"bowel completion zsh > ~/.zfunc/_bowel", "bowel completion bash > /etc/bash_completion.d/bowel", "bowel completion fish > ~/.config/fish/completions/bowel.fish"}, Run: runCompletion},
@@ -161,6 +163,18 @@ type entry struct {
 	Wanted bool   `json:"wanted"`
 	Status string `json:"status"`
 	Detail string `json:"detail"`
+}
+
+// failed says that e, wanted and just turned on, did not come on: it is in
+// error, or still waits for an authorization. Still on its way, paused, or
+// changed by another program after it came on, it is no failure of the
+// command.
+func (e entry) failed() bool {
+	switch e.Status {
+	case "on", "checking", "starting", "off", "paused", "hijacked":
+		return false
+	}
+	return e.Wanted
 }
 
 type takeover struct {
@@ -218,6 +232,7 @@ type node struct {
 	Type     string `json:"type"`
 	DelayMs  *int   `json:"delayMs"`
 	Refused  bool   `json:"refusedBySite"` // the failed test was the site's refusal
+	Error    string `json:"error"`         // why another failed test failed: dns, tcp
 	Where    string `json:"where"`
 }
 
@@ -225,6 +240,7 @@ type status struct {
 	State string `json:"state"`
 	Issue *struct {
 		Text   string `json:"text"`
+		Short  string `json:"short"`
 		Detail string `json:"detail"`
 	} `json:"issue"`
 	Core struct {
@@ -279,7 +295,7 @@ func (c *Ctx) nodeText(r route) cell {
 // statusFacts are the lines under the light: the version, the mode, the
 // takeover and the traffic, each as its name and what it is now.
 func (c *Ctx) statusFacts(st status) [][]string {
-	ver := "bowel"
+	ver := "Bowel"
 	if st.Version != "" {
 		ver += " " + st.Version
 	}
@@ -336,7 +352,7 @@ func runStatus(c *Ctx) error {
 		c.printJSON(raw, false)
 		return nil
 	}
-	dot, word, color := stateCell(st.State)
+	dot, word, color := stateCell(st)
 	head := c.paint(color, dot+" "+word)
 	if st.Issue != nil {
 		head += "  " + st.Issue.Text
@@ -413,6 +429,47 @@ func (c *Ctx) takeoverNotes(tk takeover) {
 	}
 }
 
+// failedOn reports a turning on that did not take: why, beside the answer,
+// or with --json the answer with "ok": false; and msg as the command's
+// failure, so that it exits 1.
+func (c *Ctx) failedOn(raw json.RawMessage, tk takeover, msg string) error {
+	if c.json {
+		c.report(raw, false)
+	} else {
+		c.takeoverNotes(tk)
+	}
+	return errors.New(msg)
+}
+
+// takeoverNow is the takeover as it is, for an on that had nothing to
+// change: on already says nothing of whether what it turned on came on.
+// Not known, it is taken as on.
+func (c *Ctx) takeoverNow() takeover {
+	var st status
+	if _, err := c.get("get_status", nil, &st); err != nil {
+		return takeover{}
+	}
+	return st.Takeover
+}
+
+// takeoverFailure is why on did not take, or "": the system proxy, then
+// TUN; both failing, the notes name both.
+func takeoverFailure(tk takeover) string {
+	switch {
+	case tk.System.failed():
+		return i18n.T("没能接管系统代理", "Couldn't take over the system proxy")
+	case tk.Tun.failed():
+		return tunFailure()
+	}
+	return ""
+}
+
+func tunFailure() string { return i18n.T("没能打开 TUN", "Couldn't turn TUN on") }
+
+func gatewayFailure() string {
+	return i18n.T("没能打开网关模式", "Couldn't turn gateway mode on")
+}
+
 func runTakeover(c *Ctx, on bool) error {
 	var out struct {
 		Takeover takeover `json:"takeover"`
@@ -423,6 +480,9 @@ func runTakeover(c *Ctx, on bool) error {
 	}
 	if raw[0] != '{' { // nothing to change
 		if on {
+			if tk := c.takeoverNow(); takeoverFailure(tk) != "" {
+				return c.failedOn(raw, tk, takeoverFailure(tk))
+			}
 			c.done(raw, i18n.T("已经在接管了", "Already taking over"))
 		} else {
 			c.done(raw, i18n.T("本来就没有接管", "Not taking over already"))
@@ -430,6 +490,9 @@ func runTakeover(c *Ctx, on bool) error {
 		return nil
 	}
 	if on {
+		if msg := takeoverFailure(out.Takeover); msg != "" {
+			return c.failedOn(raw, out.Takeover, msg)
+		}
 		c.done(raw, fmt.Sprintf(i18n.T("已开始接管，代理端口 %d", "Taking over; the proxy port is %d"), out.Takeover.Port))
 		if !c.json {
 			c.takeoverNotes(out.Takeover)
@@ -514,7 +577,7 @@ func runRoutes(c *Ctx) error {
 		}
 		c.table([]string{i18n.T("路由组", "Group"), i18n.T("类型", "Kind"), i18n.T("当前", "Now"), ""}, rows)
 		if len(im.Unused) > 0 {
-			fmt.Fprintln(c.out, c.paint(gray, fmt.Sprintf(i18n.T("这份配置里的 %s 不会生效：DNS、TUN 和本机端口用的是 bowel 自己的设置。", "Not used from this config: %s. DNS, TUN and local ports follow bowel's own settings."), strings.Join(im.Unused, i18n.T("、", ", ")))))
+			fmt.Fprintln(c.out, c.paint(gray, fmt.Sprintf(i18n.T("这份配置里的 %s 不会生效：DNS、TUN 和本机端口用的是 Bowel 自己的设置。", "Not used from this config: %s. DNS, TUN and local ports follow Bowel's own settings."), strings.Join(im.Unused, i18n.T("、", ", ")))))
 		}
 	}
 	return nil
@@ -555,6 +618,9 @@ func runNodes(c *Ctx) error {
 		Nodes     []node            `json:"nodes"`
 		Providers map[string]string `json:"providers"`
 		Error     string            `json:"error"`
+		// Unresolved are the providers whose failed nodes' names mostly
+		// did not resolve.
+		Unresolved []string `json:"namesUnresolved"`
 	}
 	stop := func() {}
 	if c.has("test") {
@@ -586,10 +652,20 @@ func runNodes(c *Ctx) error {
 		if prov == "" {
 			prov = n.Provider
 		}
-		rows = append(rows, []cell{mark, t(n.Label), delayCell(n.DelayMs, n.Refused), t(n.Type), t(prov), {n.Where, gray}})
+		rows = append(rows, []cell{mark, t(n.Label), delayCell(n.DelayMs, n.Refused, n.Error), t(n.Type), t(prov), {n.Where, gray}})
 	}
 	c.table([]string{" ", i18n.T("节点", "Node"), i18n.T("延迟", "Delay"), i18n.T("类型", "Kind"), "Provider", i18n.T("位置", "Location")}, rows)
+	for _, id := range out.Unresolved {
+		c.warn(namesHint(cmpOr(out.Providers[id], id)))
+	}
 	return nil
+}
+
+// namesHint says that most of a provider's failed nodes have names that
+// did not resolve, and where to give them its DNS.
+func namesHint(provider string) string {
+	return fmt.Sprintf(i18n.T("%s 的节点域名大多没有解析出来，可能要用它自己的 DNS：在 设置 › DNS › 节点域名策略 里为这些域名指定它的服务器",
+		"Most of %s's node names did not resolve, so they may need its own DNS: give them its server in Settings › DNS › Policy for node names"), provider)
 }
 
 type providerView struct {
@@ -608,6 +684,8 @@ type providerView struct {
 		Total    int64 `json:"total"`
 		Expire   int64 `json:"expire"`
 	} `json:"usage"`
+	// NamesUnresolved: most of its failed nodes' names did not resolve.
+	NamesUnresolved bool `json:"namesUnresolved"`
 }
 
 func (c *Ctx) providerTable(ps []providerView) {
@@ -623,6 +701,8 @@ func (c *Ctx) providerTable(ps []providerView) {
 			state = cell{p.Error, red}
 		case !p.Enabled:
 			state = cell{i18n.T("停用", "off"), gray}
+		case p.NamesUnresolved:
+			state = cell{i18n.T("节点域名未解析", "node names not resolved"), yellow}
 		}
 		usage, expire := "", ""
 		if u := p.Usage; u != nil {
@@ -637,6 +717,11 @@ func (c *Ctx) providerTable(ps []providerView) {
 	}
 	c.table([]string{"ID", i18n.T("名称", "Name"), i18n.T("类型", "Kind"), i18n.T("节点", "Nodes"), i18n.T("流量", "Traffic"),
 		i18n.T("到期", "Expires"), i18n.T("更新于", "Updated"), i18n.T("状态", "State")}, rows)
+	for _, p := range ps {
+		if p.Enabled && p.Error == "" && p.NamesUnresolved {
+			c.warn(namesHint(p.Name))
+		}
+	}
 }
 
 func runProviders(c *Ctx) error {
@@ -794,6 +879,9 @@ func runRuleAdd(c *Ctx) error {
 	if k := c.flag("kind"); k != "" {
 		args["kind"] = k
 	}
+	if c.has("resolve") {
+		args["resolve"] = true
+	}
 	var out struct {
 		Rule   rule `json:"rule"`
 		Closed int  `json:"closedConnections"`
@@ -847,17 +935,19 @@ func runRuleTest(c *Ctx) error {
 		c.printJSON(raw, false)
 		return nil
 	}
+	// An address with no host, like "udp :3478" (any address on a port),
+	// comes back without one: say what was asked instead.
+	host := out.Host
+	if host == "" {
+		host = c.args[0]
+	}
 	if !out.Sure {
-		host := out.Host
-		if host == "" {
-			host = c.args[0]
-		}
 		fmt.Fprintln(c.out, host+" → "+c.paint(yellow, i18n.T("不确定", "not sure")))
 		fmt.Fprintln(c.out, "  "+c.paint(gray, i18n.T("没有明确匹配的规则：由 GeoSite/GeoIP 数据决定，否则走默认路由。用 `bowel conns --filter <域名>` 看实际走向。",
 			"No rule matches for sure: GeoSite/GeoIP data decides, else the default route. See what happens with `bowel conns --filter <host>`.")))
 		return nil
 	}
-	fmt.Fprintln(c.out, out.Host+" → "+c.paint(bold, out.Route))
+	fmt.Fprintln(c.out, host+" → "+c.paint(bold, out.Route))
 	whose := i18n.T("内置规则", "built-in rule")
 	if out.UserRule {
 		whose = i18n.T("你的规则", "your rule")
@@ -1170,8 +1260,9 @@ var ownCommand = map[string]string{
 
 // sendSetting changes one setting to val as it was typed: as JSON when it
 // reads as JSON of the kind the setting has now (old), else as the string
-// it is: debug, not "debug".
-func (c *Ctx) sendSetting(key, val string, old json.RawMessage) (json.RawMessage, error) {
+// it is: debug, not "debug". confirmed says the person at the terminal
+// confirmed it (confirmPolicy).
+func (c *Ctx) sendSetting(key, val string, old json.RawMessage, confirmed bool) (json.RawMessage, error) {
 	quoted, _ := json.Marshal(val)
 	tries := []json.RawMessage{json.RawMessage(val), quoted}
 	if !json.Valid([]byte(val)) {
@@ -1182,7 +1273,11 @@ func (c *Ctx) sendSetting(key, val string, old json.RawMessage) (json.RawMessage
 	var raw json.RawMessage
 	var err error
 	for _, v := range tries {
-		raw, err = c.call("update_settings", map[string]any{"changes": map[string]json.RawMessage{key: v}})
+		args := map[string]any{"changes": map[string]json.RawMessage{key: v}}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		raw, err = c.call("update_settings", args)
 		if err == nil || !strings.HasPrefix(err.Error(), "bad value") {
 			break
 		}
@@ -1203,7 +1298,16 @@ func runSettingsSet(c *Ctx) error {
 	if !ok {
 		return noSetting(key, cur)
 	}
-	raw, err := c.sendSetting(key, val, old)
+	// Letting agents do more is the person's to confirm at the terminal.
+	// An agent's command, known by its environment, is refused anyway.
+	confirmed := false
+	if to := plain(json.RawMessage(val)); key == "mcpPolicy" && looser(plain(old), to) && Agent(c.env.Getenv) == "" {
+		if err := c.confirmPolicy(plain(old), to); err != nil {
+			return err
+		}
+		confirmed = true
+	}
+	raw, err := c.sendSetting(key, val, old, confirmed)
 	if err != nil {
 		if ch := cur.Choices[key]; len(ch) > 0 {
 			return fmt.Errorf("%w (%s: %s)", err, i18n.T("可选值", "Choices"), strings.Join(ch, ", "))
@@ -1231,7 +1335,12 @@ func runTun(c *Ctx) error {
 	if err != nil {
 		return err
 	}
+	if raw[0] != '{' && on {
+		out.Takeover = c.takeoverNow()
+	}
 	switch {
+	case on && out.Takeover.Tun.failed():
+		return c.failedOn(raw, out.Takeover, tunFailure())
 	case raw[0] != '{':
 		c.done(raw, fmt.Sprintf(i18n.T("TUN 已经是%s", "TUN is %s already"), onOff(on)))
 	case on:
@@ -1246,6 +1355,12 @@ func runTun(c *Ctx) error {
 }
 
 func runGateway(c *Ctx) error {
+	if c.args[0] == "device" {
+		return runGatewayDevice(c) // devices.go
+	}
+	if len(c.args) > 1 {
+		return usagef(c.path, i18n.T("多余的参数：%s", "Too many arguments: %s"), strings.Join(c.args[1:], " "))
+	}
 	switch c.args[0] {
 	case "check":
 		return runGatewayCheck(c)
@@ -1263,7 +1378,12 @@ func runGateway(c *Ctx) error {
 	if err != nil {
 		return err
 	}
+	if !out.Changed && on {
+		out.Takeover = c.takeoverNow()
+	}
 	switch {
+	case on && out.Takeover.Gateway.failed():
+		return c.failedOn(raw, out.Takeover, gatewayFailure())
 	case !out.Changed:
 		c.done(raw, fmt.Sprintf(i18n.T("网关模式已经是%s", "Gateway mode is %s already"), onOff(on)))
 	case on:
@@ -1291,7 +1411,7 @@ func runStop(c *Ctx) error {
 	if err != nil {
 		return err
 	}
-	c.done(raw, i18n.T("bowel 正在退出", "bowel is quitting"))
+	c.done(raw, i18n.T("Bowel 正在退出", "Bowel is quitting"))
 	return nil
 }
 
@@ -1333,7 +1453,7 @@ func runGatewayCheck(c *Ctx) error {
 	case len(out.Servers) > 0:
 		fmt.Fprintf(c.out, i18n.T("当前网络的 DHCP 服务器是 %s。关闭它的 DHCP 服务后，可以用 `bowel gateway auto` 把这台电脑设为内网代理网关。\n", "The DHCP server of this network is %s. Once its DHCP service is off, `bowel gateway auto` makes this computer the LAN's gateway for every device.\n"), strings.Join(out.Servers, ", "))
 	case out.Gateway.Auto.Status == "on":
-		fmt.Fprintln(c.out, i18n.T("只有 bowel 在分配地址。", "Only bowel hands out addresses."))
+		fmt.Fprintln(c.out, i18n.T("只有 Bowel 在分配地址。", "Only Bowel hands out addresses."))
 	default:
 		fmt.Fprintln(c.out, i18n.T("局域网里没有 DHCP 服务器在应答。可以执行 `bowel gateway auto`：开启后所有内网流量都将通过这台电脑代理。", "No DHCP server answers on the LAN. `bowel gateway auto` is possible: all of the LAN's traffic will then go through this computer."))
 	}
@@ -1369,15 +1489,11 @@ func runGatewayAuto(c *Ctx, on bool) error {
 func runGatewayDevices(c *Ctx) error {
 	var out struct {
 		Devices []struct {
-			IP     string    `json:"ip"`
-			MAC    string    `json:"mac"`
-			Name   string    `json:"name"`
-			Via    string    `json:"via"`
-			Online bool      `json:"online"`
-			Conns  int       `json:"conns"`
-			Down   int64     `json:"down"`
-			Up     int64     `json:"up"`
-			Seen   time.Time `json:"seen"`
+			gatewayDevice
+			Conns int       `json:"conns"`
+			Down  int64     `json:"down"`
+			Up    int64     `json:"up"`
+			Seen  time.Time `json:"seen"`
 		} `json:"devices"`
 		Gateway gatewayView `json:"gateway"`
 	}
@@ -1416,8 +1532,8 @@ func runGatewayDevices(c *Ctx) error {
 		if !d.Seen.IsZero() {
 			seen = d.Seen.Local().Format("01-02 15:04")
 		}
-		rows = append(rows, []cell{st, t(name), t(d.IP), t(d.MAC), t(via), t(fmt.Sprint(d.Conns)), t("↓" + fmtBytes(d.Down) + " ↑" + fmtBytes(d.Up)), t(seen)})
+		rows = append(rows, []cell{st, t(name), t(d.IP), t(d.MAC), t(via), deviceRoute(d.gatewayDevice), t(fmt.Sprint(d.Conns)), t("↓" + fmtBytes(d.Down) + " ↑" + fmtBytes(d.Up)), t(seen)})
 	}
-	c.table([]string{i18n.T("状态", "State"), i18n.T("设备", "Device"), i18n.T("地址", "Address"), "MAC", i18n.T("接入", "Via"), i18n.T("连接", "Conns"), i18n.T("流量", "Traffic"), i18n.T("最近", "Last seen")}, rows)
+	c.table([]string{i18n.T("状态", "State"), i18n.T("设备", "Device"), i18n.T("地址", "Address"), "MAC", i18n.T("接入", "Via"), i18n.T("路由", "Route"), i18n.T("连接", "Conns"), i18n.T("流量", "Traffic"), i18n.T("最近", "Last seen")}, rows)
 	return nil
 }

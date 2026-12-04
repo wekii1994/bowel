@@ -113,7 +113,7 @@ func errNoRouter() error {
 }
 
 func errOtherLAN() error {
-	return errors.New(i18n.T("这不是开启时的那个局域网，bowel 在这里不分配地址。要在这里用，先关闭再重新开启", "This isn't the LAN it was turned on for, so bowel hands out no addresses here. To use it here, turn it off and on again"))
+	return errors.New(i18n.T("这不是开启时的那个局域网，Bowel 在这里不分配地址。要在这里用，先关闭再重新开启", "This isn't the LAN it was turned on for, so Bowel hands out no addresses here. To use it here, turn it off and on again"))
 }
 
 // lanID names a LAN so that another one is told from it: its network, its
@@ -250,6 +250,29 @@ func dhcpWhy(err error) string {
 	return s
 }
 
+// gatewayServes measures what a device that uses this computer as its router
+// and DNS needs: IP forwarding on, and the resolver answering on the LAN
+// address. Automatic hands out no address until both are in place, since a
+// lease without them is a device with no way out.
+func (a *App) gatewayServes() error {
+	sys := a.gw.System()
+	if fwd, err := sys.Forwarding(); err != nil {
+		return err
+	} else if !fwd {
+		return errors.New(i18n.T("IP 转发没有打开，网关还没有生效：先让网关运行起来，再开启自动分配",
+			"IP forwarding is off, so the gateway isn't in effect: get the gateway running before handing out addresses"))
+	}
+	ip := sys.Network().IP
+	if ip == "" {
+		return errors.New(i18n.T("这台电脑没有连上局域网", "This computer isn't on a LAN"))
+	}
+	if !sys.AnswersDNS(net.JoinHostPort(ip, "53")) {
+		return errors.New(i18n.T("53 端口还没有应答 DNS，网关还没有生效：先让网关运行起来，再开启自动分配",
+			"Nothing answers DNS on port 53 yet, so the gateway isn't in effect: get it running before handing out addresses"))
+	}
+	return nil
+}
+
 // setGatewayAuto turns the automatic step on or off. On needs the gateway
 // in effect and no other server on the LAN: it checks first and says who
 // still hands out addresses.
@@ -284,6 +307,12 @@ func (a *App) setGatewayAuto(on bool) error {
 			if n.Router == "" {
 				return errNoRouter()
 			}
+		}
+		// A device that takes a lease uses this computer as its router and
+		// DNS: handing one out before both work takes the whole LAN off the
+		// network. Measure them before a single address goes out.
+		if err := a.gatewayServes(); err != nil {
+			return err
 		}
 		check = a.probeDHCP()
 		if check.err != nil {
@@ -391,6 +420,16 @@ func (a *App) syncDHCP() {
 	s = a.settings.Get()
 	gatewayOn := a.gatewayOn(s) && !a.isQuitting()
 	want = s.GatewayAuto && gatewayOn
+	// Another server handing out addresses would have devices flip between
+	// the two: stop rather than keep serving beside it. checkDHCP records
+	// au.others; clearing it (the next quiet check does) lets us start again.
+	if au.srv != nil && len(au.others) > 0 {
+		au.cancel()
+		au.srv, au.cancel, au.key, au.lan = nil, nil, "", ""
+		au.clear, au.clearLAN = "", ""
+		au.err = fmt.Errorf(i18n.T("%s 也在分配地址，设备会在两边之间来回，Bowel 已停止分配", "%s hands out addresses too, so devices would go between the two: Bowel stopped handing them out"), joinAddrs(au.others))
+		return
+	}
 	if au.srv != nil && (!want || key != au.key || n.DHCP || n.Router == "" || !sameLAN(au.lan, id) || !sameLAN(s.GatewayAutoLAN, id)) {
 		au.cancel()
 		au.srv, au.cancel, au.key, au.lan = nil, nil, "", ""
@@ -441,9 +480,12 @@ func (a *App) syncDHCP() {
 		cfg.Own = ifc.HardwareAddr
 	}
 	if r, err := netip.ParseAddr(n.Router); err == nil {
-		cfg.Avoid = []netip.Addr{r}
+		cfg.Avoid, cfg.Router = []netip.Addr{r}, r
 	}
 	srv, err := dhcp.New(cfg)
+	if err == nil {
+		srv.Reserve(reservations(s)) // app_gateway_devices.go
+	}
 	var conn net.PacketConn
 	if err == nil {
 		conn, err = osDHCP.listen(srv)
@@ -494,7 +536,7 @@ func (a *App) clearToServe(key string) {
 	case check.key != key || !sameLAN(a.settings.Get().GatewayAutoLAN, check.lan):
 		au.err = errOtherLAN()
 	case len(check.others) > 0:
-		au.err = fmt.Errorf(i18n.T("%s 在分配地址，bowel 没有开始分配。关闭它的 DHCP 后会自动继续", "%s hands out addresses, so bowel didn't start to. It goes on by itself once that DHCP is off"), joinAddrs(check.others))
+		au.err = fmt.Errorf(i18n.T("%s 在分配地址，Bowel 没有开始分配。关闭它的 DHCP 后会自动继续", "%s hands out addresses, so Bowel didn't start to. It goes on by itself once that DHCP is off"), joinAddrs(check.others))
 	default:
 		au.clear, au.clearLAN, au.clearAt = check.key, check.lan, time.Now()
 	}
@@ -582,7 +624,9 @@ func (a *App) updateDevices() {
 		}
 		sources = append(sources, ip)
 	}
-	a.devs.update(time.Now(), sources, a.leases(), a.neighbours())
+	now, leases, neigh := time.Now(), a.leases(), a.neighbours()
+	a.devs.update(now, sources, leases, neigh)
+	a.followDevices(now, leases, neigh) // app_gateway_devices.go
 }
 
 func containsAddr(list []netip.Addr, a netip.Addr) bool {
@@ -619,7 +663,11 @@ func (a *App) tendAuto() {
 	due := a.auto.srv != nil && !a.auto.checking && time.Since(a.auto.checked) > dhcpRecheck
 	a.auto.mu.Unlock()
 	if due {
-		go func() { _, _ = a.checkDHCP() }()
+		go func() {
+			_, _ = a.checkDHCP()
+			a.syncDHCP() // stop serving if another server answered meanwhile
+			a.emit()
+		}()
 	}
 }
 

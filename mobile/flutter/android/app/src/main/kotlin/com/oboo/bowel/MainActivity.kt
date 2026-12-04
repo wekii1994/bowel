@@ -1,13 +1,17 @@
 package com.oboo.bowel
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -31,16 +35,56 @@ class MainActivity : FlutterActivity() {
     private var pendingVpn: MethodChannel.Result? = null
     private var pendingScan: MethodChannel.Result? = null
     private var pendingPick: MethodChannel.Result? = null
+    private var pendingSave: MethodChannel.Result? = null
+    private var pendingSavePath: String? = null
     private var coreChannel: MethodChannel? = null
+    // A bowel:// link the app was opened with, until Flutter takes it.
+    private var pendingLink: String? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         MethodChannel(messenger, "bowel/shell").setMethodCallHandler(::onShell)
+        MethodChannel(messenger, "bowel/keepalive").setMethodCallHandler { call, result -> KeepAlive.handle(this, call, result) }
         coreChannel = MethodChannel(messenger, "bowel/core").also {
             it.setMethodCallHandler(::onCore)
             Core.channel = it
         }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Pages draw under the navigation bar, and with three-button
+        // navigation Android lays its own translucent scrim over that strip,
+        // a grey band below a dark tab bar. Flutter's bar carries the colour
+        // down instead, and the inset keeps its tabs above the buttons.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
+        hideFromRecents(Core.prefs(this).getString(PREF_HIDE_FROM_RECENTS, null) == "1")
+        if (savedInstanceState == null) keepLink(intent)
+    }
+
+    // Already open (singleTop), a link comes here; Flutter takes it when the
+    // app comes back to the front.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        keepLink(intent)
+    }
+
+    private fun keepLink(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (intent.action == Intent.ACTION_VIEW && data.scheme.equals("bowel", ignoreCase = true)) {
+            pendingLink = data.toString()
+        }
+    }
+
+    // Some phones (MIUI, ColorOS and the like) force-stop an app, VPN and
+    // all, when its card is cleared from Recents. Hiding the card keeps
+    // "clear all" from reaching it; stock Android only closes the page there
+    // and leaves the VPN. The flag belongs to the task, so every new task
+    // takes it again from the preference.
+    private fun hideFromRecents(on: Boolean) {
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        am.appTasks.forEach { it.setExcludeFromRecents(on) }
     }
 
     override fun onDestroy() {
@@ -60,18 +104,29 @@ class MainActivity : FlutterActivity() {
         when (call.method) {
             "getPrefs" -> result.success(prefs.all.mapValues { it.value.toString() })
             "setPref" -> {
-                prefs.edit().putString(call.argument<String>("key"), call.argument<String>("value")).apply()
+                val key = call.argument<String>("key")
+                val value = call.argument<String>("value")
+                prefs.edit().putString(key, value).apply()
+                if (key == PREF_HIDE_FROM_RECENTS) hideFromRecents(value == "1")
                 result.success(null)
             }
             "scanQR" -> scanQR(result)
             // YAML has no MIME type Android applies reliably, so any file can be chosen.
             "pickFile" -> pick(result, documentPicker("*/*"))
+            // Where an exported configuration goes: the file is written by the
+            // bridge into this app's own folder, then copied to what is chosen.
+            "saveFile" -> saveFile(call.argument<String>("path").orEmpty(), call.argument<String>("name").orEmpty(), result)
             "pickImage" -> pick(result, imagePicker())
             "openVPNSettings" -> openVpnSettings(result)
-            "openURL" -> openUrl(call.argument<String>("url").orEmpty(), result)
+            "openURL" -> openUrl(call.argument<String>("url").orEmpty(), call.argument<Boolean>("http") == true, result)
             "listApps" -> offMain(result) { launcherApps() }
             "canSeeApp" -> offMain(result) { canSee(call.argument<String>("id").orEmpty()) }
             "appVersion" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName.orEmpty())
+            "device" -> result.success(device())
+            "takeLink" -> {
+                result.success(pendingLink)
+                pendingLink = null
+            }
             else -> result.notImplemented()
         }
     }
@@ -118,6 +173,28 @@ class MainActivity : FlutterActivity() {
             .show()
     }
 
+    // What this device can do, for which ways to add the app offers: a TV
+    // has no clipboard to speak of, often no camera, and often nothing that
+    // answers the pickers. The layout still follows the window's size.
+    private fun device(): Map<String, Boolean> {
+        val ui = getSystemService(UI_MODE_SERVICE) as UiModeManager
+        return mapOf(
+            "tv" to (ui.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)),
+            "camera" to packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY),
+            "files" to canPick(documentPicker("*/*")),
+            "images" to canPick(imagePicker()),
+        )
+    }
+
+    // Whether an app that can really pick answers: seen through the
+    // manifest's <queries>, as Android 11 hides other apps, and not Android
+    // TV's stub, which answers and closes at once (Pickers).
+    private fun canPick(picker: Intent): Boolean {
+        @Suppress("DEPRECATION") // the flags overload is 33+
+        val found = packageManager.queryIntentActivities(picker, PackageManager.MATCH_DEFAULT_ONLY)
+        return Pickers.real(found.map { it.activityInfo.packageName })
+    }
+
     private fun documentPicker(type: String) =
         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type)
 
@@ -133,12 +210,53 @@ class MainActivity : FlutterActivity() {
             result.success(null)
             return
         }
+        // Said rather than opened: the stub would come straight back with nothing.
+        if (!canPick(picker)) {
+            result.error("nopicker", null, null)
+            return
+        }
         try {
             startActivityForResult(picker, REQUEST_PICK)
             pendingPick = result
         } catch (e: ActivityNotFoundException) {
-            result.error("pick", e.message, null)
+            result.error("nopicker", e.message, null)
         }
+    }
+
+    // saveFile asks where an exported configuration goes, then copies the
+    // bridge's file there. null when the user chose nowhere.
+    private fun saveFile(path: String, name: String, result: MethodChannel.Result) {
+        if (pendingSave != null) {
+            result.success(null)
+            return
+        }
+        if (path.isEmpty() || !File(path).exists()) {
+            result.error("missing", path, null)
+            return
+        }
+        // A type with no extension of its own: for application/octet-stream
+        // some phones' pickers (ColorOS) swap .bowel for .bin, the
+        // extension Android has for it. Import picks any type.
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/x-bowel")
+            .putExtra(Intent.EXTRA_TITLE, name.ifEmpty { "bowel.bowel" })
+        try {
+            startActivityForResult(intent, REQUEST_SAVE)
+            pendingSave = result
+            pendingSavePath = path
+        } catch (e: ActivityNotFoundException) {
+            result.error("nopicker", e.message, null)
+        }
+    }
+
+    private fun copyToUri(file: File, uri: Uri): String {
+        val out = contentResolver.openOutputStream(uri) ?: throw FileNotFoundException(uri.toString())
+        file.inputStream().use { from -> out.use { from.copyTo(it) } }
+        // The app's own copy is only a hand-off: an unencrypted backup should
+        // not stay in the app's folder once the user has where it belongs.
+        file.delete()
+        return displayName(uri)
     }
 
     // Only the latest pick is kept, so a subscription file does not linger here.
@@ -168,10 +286,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    // A page in the browser, such as Tailscale's login: https only.
-    private fun openUrl(url: String, result: MethodChannel.Result) {
+    // A page in the browser, such as Tailscale's login: https only, or with
+    // http also http, as a self-hosted control server (Headscale) may serve
+    // its login page without TLS.
+    private fun openUrl(url: String, http: Boolean, result: MethodChannel.Result) {
         val uri = Uri.parse(url)
-        if (uri.scheme != "https") {
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "https" && !(http && scheme == "http")) {
             result.error("url", "not an https link", null)
             return
         }
@@ -183,9 +304,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // The apps on the phone's launcher and on the TV's: many TV apps (YouTube,
+    // Netflix) have only a leanback launcher entry.
     private fun launcherApps(): List<Map<String, String>> {
-        val launchable = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(launchable, 0)
+        return listOf(Intent.CATEGORY_LAUNCHER, Intent.CATEGORY_LEANBACK_LAUNCHER)
+            .flatMap { packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(it), 0) }
             .map { it.activityInfo.applicationInfo }
             .filter { it.packageName != packageName }
             .distinctBy { it.packageName }
@@ -194,7 +317,8 @@ class MainActivity : FlutterActivity() {
     }
 
     // Whether this app can see package id. From Android 11 it sees only
-    // what the manifest's <queries> name (the apps with a launcher icon) and
+    // what the manifest's <queries> name (the apps with a launcher icon, on a
+    // phone's launcher or a TV's) and
     // what Android shows to every app, and ConnectionOwners names a
     // connection's app by the same rule: a rule for one it can't see never
     // matches.
@@ -207,7 +331,10 @@ class MainActivity : FlutterActivity() {
 
     private fun onCore(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "start" -> offMain(result) { Core.start(applicationContext); null }
+            "start" -> offMain(result) {
+                Core.start(applicationContext)
+                null
+            }
             "call" -> {
                 val method = call.argument<String>("method") ?: ""
                 val payload = call.argument<String>("payload") ?: ""
@@ -232,14 +359,14 @@ class MainActivity : FlutterActivity() {
     private fun setVpn(on: Boolean, result: MethodChannel.Result) {
         if (!on) {
             startService(Intent(this, BowelVpnService::class.java).setAction(BowelVpnService.ACTION_STOP))
-            result.success(null)
+            result.success(true)
             return
         }
         askForNotifications()
         val consent = VpnService.prepare(this)
         if (consent == null) {
             startVpn()
-            result.success(null)
+            result.success(true)
             return
         }
         pendingVpn = result
@@ -268,6 +395,21 @@ class MainActivity : FlutterActivity() {
             if (resultCode == RESULT_OK && uri != null) offMain(result) { copyToCache(uri) } else result.success(null)
             return
         }
+        if (requestCode == REQUEST_SAVE) {
+            val result = pendingSave ?: return
+            val source = pendingSavePath
+            pendingSave = null
+            pendingSavePath = null
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null || source == null) {
+                // Saved nowhere: the hand-off copy, unencrypted, goes all the same.
+                source?.let { File(it).delete() }
+                result.success(null)
+            } else {
+                offMain(result) { copyToUri(File(source), uri) }
+            }
+            return
+        }
         if (requestCode == REQUEST_SCAN) {
             val code = IntentIntegrator.parseActivityResult(resultCode, data).contents
             pendingScan?.success(code)
@@ -282,7 +424,9 @@ class MainActivity : FlutterActivity() {
         } else {
             Core.setStatus("off")
         }
-        result?.success(null)
+        // Answer whether it went ahead: false lets the UI clear its pending
+        // "connecting" state after a declined consent.
+        result?.success(resultCode == RESULT_OK)
     }
 
     private companion object {
@@ -291,5 +435,7 @@ class MainActivity : FlutterActivity() {
         const val REQUEST_SCAN = 3
         const val REQUEST_CAMERA = 4
         const val REQUEST_PICK = 5
+        const val REQUEST_SAVE = 6
+        const val PREF_HIDE_FROM_RECENTS = "hideFromRecents"
     }
 }

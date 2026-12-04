@@ -1,23 +1,58 @@
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:flutter/widgets.dart';
 
 import '../app/i18n.dart';
 import '../app/state.dart';
 import '../ui/atoms.dart';
+import '../ui/focus.dart';
 import '../ui/skin.dart';
 import 'frame.dart';
 
 /// The scrim and panel of the sheet that's up. It's drawn inside the page
 /// area, because iOS's tab bar is a native view over all of Flutter.
-class SheetHost extends StatelessWidget {
+///
+/// A sheet is a level of its own for the D-pad: what's under it can't take
+/// focus, and when it goes, focus goes back to what opened it, even through
+/// a sheet that opened another.
+class SheetHost extends StatefulWidget {
   const SheetHost({super.key, required this.app});
   final AppState app;
 
   @override
+  State<SheetHost> createState() => _SheetHostState();
+}
+
+class _SheetHostState extends State<SheetHost> {
+  bool _up = false;
+  FocusNode? _opener;
+
+  void _track(bool up) {
+    if (up == _up) return;
+    _up = up;
+    if (up) {
+      final now = FocusManager.instance.primaryFocus;
+      _opener = now is FocusScopeNode ? null : now;
+      return;
+    }
+    final back = _opener;
+    _opener = null;
+    if (back == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (keyDriven && back.context != null && back.canRequestFocus) focusTo(back);
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final app = widget.app;
     final build = app.sheet;
+    _track(build != null);
+    final now = build == null ? const ValueKey<Object>('none') : ValueKey<Object>(app.sheetId);
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 200),
-      child: build == null ? const SizedBox.shrink(key: ValueKey('none')) : _Panel(key: ValueKey(app.sheetId), app: app, child: Builder(builder: build)),
+      // a sheet on its way out is past pressing
+      transitionBuilder: (child, a) => FadeTransition(opacity: a, child: ExcludeFocus(excluding: child.key != now, child: child)),
+      child: build == null ? SizedBox.shrink(key: now) : _Panel(key: now, app: app, child: Builder(builder: build)),
     );
   }
 }
@@ -32,8 +67,10 @@ class _Panel extends StatelessWidget {
     final l = Skin.of(context);
     final f = Frame.of(context);
     final kb = MediaQuery.viewInsetsOf(context).bottom;
-    final bottom = f.nativeBar ? (kb > f.barInset ? kb + 6 : f.barReserve) : (kb > 0 ? kb + 6 : 8.0);
+    final safe = f.overscan;
+    final bottom = (f.nativeBar ? (kb > f.barInset ? kb + 6 : f.barReserve) : (kb > 0 ? kb + 6 : 8.0)) + (kb > 0 ? 0 : safe.bottom);
     return Stack(fit: StackFit.expand, children: [
+      // the scrim is for a finger; a remote's Back closes the sheet
       GestureDetector(onTap: app.closeSheet, child: const ColoredBox(color: Color(0x66000000))),
       Align(
         alignment: Alignment.bottomCenter,
@@ -43,13 +80,14 @@ class _Panel extends StatelessWidget {
           curve: easeCard,
           builder: (context, dy, child) => Transform.translate(offset: Offset(0, dy), child: child),
           child: Padding(
-            padding: EdgeInsets.fromLTRB(8, 40, 8, bottom),
+            padding: EdgeInsets.fromLTRB(8 + safe.left, 40 + safe.top, 8 + safe.right, bottom),
             child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: f.form == WindowForm.phone ? double.infinity : 520, maxHeight: (MediaQuery.sizeOf(context).height - f.top - bottom - 60) * .86),
+              constraints: BoxConstraints(maxWidth: f.form == WindowForm.phone ? double.infinity : 520, maxHeight: (MediaQuery.sizeOf(context).height - f.top - safe.top - bottom - 60) * .86),
               child: Container(
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
                 decoration: BoxDecoration(color: l.card, borderRadius: l.br(18), border: Border.all(color: l.hair)),
-                child: child,
+                // focus starts on the option in use, where a sheet marks one
+                child: FocusLevel(initial: 'picked', child: child),
               ),
             ),
           ),
@@ -68,13 +106,14 @@ class PickOption<T> {
   final Widget? leading;
 }
 
-/// A list to pick one from. Long lists get a search.
-void pickSheet<T>(AppState app, String title, List<PickOption<T>> options, void Function(T) onPick, {T? value, bool search = false}) {
-  app.showSheet((_) => _PickList<T>(app: app, title: title, options: options, onPick: onPick, value: value, search: search));
+/// A list to pick one from. Long lists get a search. keepOpen leaves the sheet
+/// up after a pick, for a list that ticks several; checked marks them.
+void pickSheet<T>(AppState app, String title, List<PickOption<T>> options, void Function(T) onPick, {T? value, bool search = false, bool keepOpen = false, bool Function(T)? checked, bool Function(T)? struck, Widget Function(VoidCallback)? header}) {
+  app.showSheet((_) => _PickList<T>(app: app, title: title, options: options, onPick: onPick, value: value, search: search, keepOpen: keepOpen, checked: checked, struck: struck, header: header));
 }
 
 class _PickList<T> extends StatefulWidget {
-  const _PickList({super.key, required this.app, required this.title, required this.options, required this.onPick, this.value, this.search = false});
+  const _PickList({super.key, required this.app, required this.title, required this.options, required this.onPick, this.value, this.search = false, this.keepOpen = false, this.checked, this.struck, this.header});
 
   final AppState app;
   final String title;
@@ -82,6 +121,11 @@ class _PickList<T> extends StatefulWidget {
   final void Function(T) onPick;
   final T? value;
   final bool search;
+  final bool keepOpen;
+  // checked marks several at once (a keepOpen list that ticks); null marks the
+  // one value, as a single-choice list does.
+  final bool Function(T)? checked, struck;
+  final Widget Function(VoidCallback)? header;
 
   @override
   State<_PickList<T>> createState() => _PickListState<T>();
@@ -97,14 +141,24 @@ class _PickListState<T> extends State<_PickList<T>> {
     final shown = [for (final o in widget.options) if (q.isEmpty || '${o.title} ${o.sub ?? ''}'.toLowerCase().contains(q)) o];
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(widget.title, style: l.text(15, weight: 700, lh: 21)),
+      if (widget.header case final header?) header(() => setState(() {})),
       const SizedBox(height: 6),
+      // The list reaches 12 into the sheet's padding on each side, and its
+      // rows keep 12 in from that: where they always were, with room past
+      // their edges for a remote's focus to lift them into.
       Flexible(
-        child: ListView(shrinkWrap: true, padding: EdgeInsets.zero, keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag, children: [
+        child: ClipRect(clipper: const SideRoomClip(), child: LayoutBuilder(builder: (context, c) => OverflowBox(
+          fit: OverflowBoxFit.deferToChild,
+          minWidth: c.maxWidth + 24,
+          maxWidth: c.maxWidth + 24,
+          child: ListView(shrinkWrap: true, padding: const EdgeInsets.symmetric(horizontal: 12), clipBehavior: Clip.none, keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag, children: [
           for (final o in shown)
-            Tap(
+            FocusMark((widget.checked?.call(o.value) ?? (o.value == widget.value)) || widget.struck?.call(o.value) == true ? 'picked' : '', child: Tap(
+              bleed: 12,
               onTap: () {
-                widget.app.closeSheet();
+                if (!widget.keepOpen) widget.app.closeSheet();
                 widget.onPick(o.value);
+                if (widget.keepOpen) setState(() {}); // a tick shows at once
               },
               child: Container(
                 constraints: const BoxConstraints(minHeight: 48),
@@ -114,15 +168,16 @@ class _PickListState<T> extends State<_PickList<T>> {
                   if (o.leading != null) ...[o.leading!, const SizedBox(width: 10)],
                   Expanded(
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(o.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: l.text(15, color: o.danger ? l.signalT : l.ink, lh: 21)),
+                      Text(o.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: l.text(15, color: o.danger ? l.signalT : l.ink, lh: 21).copyWith(decoration: widget.struck?.call(o.value) == true ? TextDecoration.lineThrough : null)),
                       if (o.sub != null) Text(o.sub!, maxLines: 2, overflow: TextOverflow.ellipsis, style: l.text(12.5, color: l.mute, lh: 17)),
                     ]),
                   ),
-                  if (o.value == widget.value) Ic('check', size: 18, color: l.ink),
+                  if (widget.checked?.call(o.value) ?? (o.value == widget.value)) Ic('check', size: 18, color: l.ink),
                 ]),
               ),
-            ),
-        ]),
+            )),
+          ]),
+        ))),
       ),
       if (widget.search) ...[const SizedBox(height: 8), SearchField(hint: tr('搜索', 'Search'), onChanged: (v) => setState(() => _q = v))],
     ]);

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,8 +25,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oboo/moho/internal/i18n"
+	"github.com/oboo/moho/internal/robustio"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type Kind string
@@ -34,6 +38,7 @@ const (
 	Subscription Kind = "subscription" // a URL Moho downloads and updates
 	Link         Kind = "link"         // one or more node links pasted in
 	File         Kind = "file"         // a local file or pasted YAML
+	Composite    Kind = "composite"    // one node reached through another (composite.go)
 )
 
 // Usage is what a subscription's subscription-userinfo header tells.
@@ -65,6 +70,8 @@ type Provider struct {
 	// Site is the provider's own website as its subscription's
 	// profile-web-page-url header gives it, "" when it gives none.
 	Site string `json:"site,omitempty"`
+	// Chain, for a composite node, is what it is made of.
+	Chain *Chain `json:"chain,omitempty"`
 }
 
 // Store keeps providers in a directory: index.json and one file each.
@@ -139,8 +146,9 @@ func (s *Store) update(id string, fn func(*Provider)) (Provider, error) {
 var linkScheme = regexp.MustCompile(`(?i)^(vmess|vless|trojan|ss|ssr|hysteria|hysteria2|hy2|tuic|wireguard|wg|anytls|socks5?|https?|mieru|snell)://`)
 
 // Detect tells what pasted text is: a subscription URL, node links or YAML.
+// A client's install link counts as the subscription URL inside it.
 func Detect(input string) (Kind, error) {
-	t := strings.TrimSpace(input)
+	t := Unwrap(strings.TrimSpace(input))
 	if t == "" {
 		return "", errors.New(i18n.T("内容为空", "The content is empty"))
 	}
@@ -151,7 +159,7 @@ func Detect(input string) (Kind, error) {
 	if linkScheme.MatchString(first) {
 		return Link, nil
 	}
-	if strings.Contains(t, "proxies:") {
+	if strings.Contains(t, "proxies:") || strings.Contains(t, "proxy-providers:") {
 		return File, nil
 	}
 	return "", errors.New(i18n.T("无法识别：请粘贴订阅链接、节点链接或 Clash 配置", "Not recognized: paste a subscription link, node links or a Clash config"))
@@ -159,11 +167,11 @@ func Detect(input string) (Kind, error) {
 
 // Add creates a provider from pasted text. Subscriptions are downloaded.
 func (s *Store) Add(ctx context.Context, client *http.Client, input string) (Provider, error) {
-	kind, err := Detect(input)
+	t := Unwrap(strings.TrimSpace(input))
+	kind, err := Detect(t)
 	if err != nil {
 		return Provider{}, err
 	}
-	t := strings.TrimSpace(input)
 	p := Provider{Kind: kind, Enabled: true}
 	var data []byte
 	switch kind {
@@ -290,7 +298,7 @@ func (s *Store) Reload(id, path string) (Provider, error) {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return p, err
 	}
-	if err := os.Rename(tmp, s.Path(id)); err != nil {
+	if err := robustio.Rename(tmp, s.Path(id)); err != nil {
 		return p, err
 	}
 	return s.update(id, func(p *Provider) { p.Source, p.UpdatedAt, p.Error = path, time.Now(), "" })
@@ -376,7 +384,7 @@ func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.items = slices.DeleteFunc(s.items, func(p Provider) bool { return p.ID == id })
-	_ = os.Remove(s.Path(id))
+	_ = robustio.Remove(s.Path(id))
 	return s.saveLocked()
 }
 
@@ -412,14 +420,14 @@ func (s *Store) Replace(items []Provider, files map[string][]byte) error {
 		if err := os.WriteFile(tmp, files[p.ID], 0o600); err != nil {
 			return err
 		}
-		if err := os.Rename(tmp, s.Path(p.ID)); err != nil {
+		if err := robustio.Rename(tmp, s.Path(p.ID)); err != nil {
 			return err
 		}
 	}
 	entries, _ := os.ReadDir(s.dir)
 	for _, e := range entries {
 		if id, ok := strings.CutSuffix(e.Name(), ".txt"); ok && !seen[id] {
-			_ = os.Remove(filepath.Join(s.dir, e.Name()))
+			_ = robustio.Remove(filepath.Join(s.dir, e.Name()))
 		}
 	}
 	s.items = slices.Clone(items)
@@ -476,7 +484,7 @@ func looksLikeNodes(data []byte) error {
 	if err := noNodes(data); err != nil {
 		return err
 	}
-	if strings.Contains(t, "proxies:") || linkScheme.MatchString(t) {
+	if strings.Contains(t, "proxies:") || strings.Contains(t, "proxy-providers:") || linkScheme.MatchString(t) {
 		return nil
 	}
 	if dec, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(t), "")); err == nil && strings.Contains(string(dec), "://") {
@@ -562,24 +570,66 @@ func parseUsage(h string) *Usage {
 	return u
 }
 
+// filenameOf names a subscription after its Content-Disposition. Panels
+// send the name in many ways, and a name shown as it came is often
+// garbled (#384): filename* (RFC 5987) comes first, whichever order the
+// parameters are in, and a plain filename is percent-decoded, decoded
+// from an RFC 2047 word, or read as GB18030 when it is not UTF-8.
 func filenameOf(cd string) string {
+	if _, params, err := mime.ParseMediaType(cd); err == nil {
+		// ParseMediaType already prefers filename* to filename.
+		if s := cleanFilename(params["filename"]); s != "" {
+			return s
+		}
+	}
+	// A header ParseMediaType refuses, as one with raw UTF-8 or spaces in
+	// an unquoted filename: read it by hand, filename* first.
+	var star, plain string
 	for _, part := range strings.Split(cd, ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			continue
 		}
-		switch strings.ToLower(k) {
+		v = strings.TrimSpace(v)
+		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "filename*":
-			if _, enc, ok := strings.Cut(v, "''"); ok {
-				if s, err := url.QueryUnescape(enc); err == nil {
-					return s
+			if _, enc, ok := strings.Cut(strings.Trim(v, `"`), "''"); ok {
+				if s, err := url.PathUnescape(enc); err == nil {
+					star = s
 				}
 			}
 		case "filename":
-			return strings.Trim(v, `"`)
+			plain = strings.Trim(v, `"`)
 		}
 	}
-	return ""
+	if s := cleanFilename(star); s != "" {
+		return s
+	}
+	return cleanFilename(plain)
+}
+
+// cleanFilename decodes what a plain filename may still carry, and gives
+// "" for a name that is no text, so that the host names the subscription.
+func cleanFilename(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "=?") {
+		if d, err := new(mime.WordDecoder).DecodeHeader(s); err == nil {
+			s = d
+		}
+	}
+	if strings.Contains(s, "%") {
+		if d, err := url.PathUnescape(s); err == nil {
+			s = d
+		}
+	}
+	if !utf8.ValidString(s) {
+		d, err := simplifiedchinese.GB18030.NewDecoder().String(s)
+		if err != nil || !utf8.ValidString(d) || strings.ContainsRune(d, utf8.RuneError) {
+			return ""
+		}
+		s = d
+	}
+	return strings.TrimSpace(s)
 }
 
 // linkName names a provider of links after the first link's #fragment.
@@ -652,7 +702,8 @@ func FromQR(texts []string) (string, error) {
 }
 
 // Unwrap gives the subscription URL inside a client's install link, or
-// the text as it is.
+// the text as it is. Detect and Add unwrap what is pasted, so an install
+// link adds wherever a subscription URL does.
 func Unwrap(t string) string {
 	u, err := url.Parse(t)
 	if err != nil {

@@ -105,6 +105,7 @@ type picker struct {
 	nodes     []node
 	providers map[string]string
 	sel, off  int
+	order     []string // the route's backup order, first preferred (tui_groups.go)
 }
 
 // chooser is a short list to take one of: a setting's values, the modes.
@@ -236,9 +237,13 @@ func (t *tui) read(tool string, args, v any) bool {
 // poll reads what the page in front shows; everything, when all is set.
 func (t *tui) poll(all bool) {
 	t.ticks++
-	if !t.read("get_status", nil, &t.st) {
+	// Into a new one: decoding over the last would keep what a route that
+	// has moved into another's row leaves out (omitted as empty).
+	var st status
+	if !t.read("get_status", nil, &st) {
 		return
 	}
+	t.st = st
 	slow := all || t.ticks%5 == 0
 	if p := t.pick; p != nil && (slow || t.ticks%2 == 0) {
 		t.loadNodes(false)
@@ -349,7 +354,7 @@ func (t *tui) toggles() []toggle {
 	return []toggle{
 		{i18n.T("接管", "Takeover"), tk.On, plain(tk.On), i18n.T("总开关：关闭后系统代理恢复原样", "The main switch"),
 			"set_takeover", func(on bool) map[string]any { return map[string]any{"enabled": on} }},
-		{i18n.T("系统代理", "System proxy"), tk.On && tk.System.Wanted, state(tk.System), i18n.T("遵循系统代理的应用走 bowel", "For apps that follow the system proxy"),
+		{i18n.T("系统代理", "System proxy"), tk.On && tk.System.Wanted, state(tk.System), i18n.T("遵循系统代理的应用走 Bowel", "For apps that follow the system proxy"),
 			"set_takeover", func(on bool) map[string]any { return map[string]any{"systemProxy": on} }},
 		{"TUN", tk.On && tk.Tun.Wanted, state(tk.Tun), i18n.T("接管全部流量，包括不理会系统代理的应用；首次需要管理员授权", "All traffic; asks for an administrator once"),
 			"set_takeover", func(on bool) map[string]any { return map[string]any{"tun": on} }},
@@ -392,14 +397,30 @@ func (t *tui) editSetting() {
 	}
 	key := t.setKeys[t.sel[tabSettings]]
 	old := t.set.Settings[key]
-	send := func(val string) {
+	sendAs := func(val string, confirmed bool) {
 		t.act(i18n.T("正在应用…", "Applying…"), key+" → "+val, func() error {
-			_, err := t.c.sendSetting(key, val, old)
+			_, err := t.c.sendSetting(key, val, old, confirmed)
 			if err == nil && key == "language" { // this screen speaks it too
 				i18n.Set(val)
 			}
 			return err
 		})
+	}
+	send := func(val string) {
+		from := plain(old)
+		if key != "mcpPolicy" || !looser(from, val) {
+			sendAs(val, false)
+			return
+		}
+		// Letting agents do more: the policy's name typed, as the command
+		// line asks (confirmPolicy).
+		t.input = &prompt{label: fmt.Sprintf(i18n.T("%s。输入 %s 确认", "%s. Type %s to confirm"), policyMeans(val), val), submit: func(s string) {
+			if strings.EqualFold(strings.TrimSpace(s), val) {
+				sendAs(val, true)
+			} else {
+				t.say(fmt.Sprintf(i18n.T("已取消：mcpPolicy 仍是 %s", "Cancelled: mcpPolicy stays %s"), from), true)
+			}
+		}}
 	}
 	// One of a few values: a list to take one from.
 	if ch := t.set.Choices[key]; len(ch) > 0 {
@@ -705,6 +726,7 @@ func (t *tui) openPicker() {
 			t.pick.sel = i
 		}
 	}
+	t.loadOrder()
 }
 
 func (t *tui) handlePicker(k key) {
@@ -723,6 +745,8 @@ func (t *tui) handlePicker(k key) {
 		use("auto", i18n.T("自动", "Auto"))
 	case k.name == "rune" && k.r == 't':
 		t.act(i18n.T("正在测速…", "Testing…"), i18n.T("测速完成", "Tested"), func() error { return t.loadNodes(true) })
+	case k.name == "rune" && k.r == 'o' && p.sel < len(p.nodes):
+		t.toggleOrder(p.nodes[p.sel])
 	}
 }
 
@@ -745,6 +769,8 @@ func (t *tui) handlePage(r rune) {
 			t.flip(t.toggles()[0])
 		case 'a':
 			t.addProvider()
+		default:
+			t.groupKey(r)
 		}
 	case tabConns:
 		if r == '/' {

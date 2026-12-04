@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -199,6 +201,32 @@ func TestCancel(t *testing.T) {
 	}
 }
 
+// TestCancelAtOnce: a call cancelled by the very next message ends, even
+// when its own goroutine has not run yet as the cancellation is read.
+func TestCancelAtOnce(t *testing.T) {
+	const n = 50
+	var ended atomic.Int32
+	c := start(t, &Server{Name: "t", Tools: []Tool{{Name: "wait", Run: func(ctx context.Context, _ *Session, _ json.RawMessage) (any, error) {
+		<-ctx.Done()
+		ended.Add(1)
+		return nil, ctx.Err()
+	}}}})
+	for i := range n {
+		id := fmt.Sprintf("w%d", i)
+		c.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": "wait"}})
+		c.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": id}})
+	}
+	// Answered after every cancellation was read; none of the calls is.
+	if r := c.call("ping", nil); r["error"] != nil {
+		t.Fatalf("ping: %v", r)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ended.Load() < n && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	}
+	if got := ended.Load(); got != n {
+		t.Errorf("%d of %d cancelled calls ended", got, n)
+	}
+}
+
 func TestSocketAndBridge(t *testing.T) {
 	dir, err := os.MkdirTemp("", "mcp") // short: unix socket paths are limited
 	if err != nil {
@@ -208,7 +236,7 @@ func TestSocketAndBridge(t *testing.T) {
 	path := filepath.Join(dir, "s.sock")
 
 	// Nothing listens, and nothing can be started.
-	if err := Bridge(path, strings.NewReader(""), io.Discard, func() error { return errors.New("nope") }); err == nil {
+	if err := Bridge([]string{path}, strings.NewReader(""), io.Discard, func() error { return errors.New("nope") }); err == nil {
 		t.Error("a bridge with no app should fail")
 	}
 
@@ -234,7 +262,7 @@ func TestSocketAndBridge(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"text"}}` + "\n")
 	var out strings.Builder
 	errc := make(chan error, 1)
-	go func() { errc <- Bridge(path, in, &out, nil) }()
+	go func() { errc <- Bridge([]string{path}, in, &out, nil) }()
 	select {
 	case err := <-errc:
 		if err != nil {
@@ -247,6 +275,20 @@ func TestSocketAndBridge(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(out.String(), `"plain"`) {
 		t.Errorf("through the bridge: %q", out.String())
 	}
+	// Where the app serves, then where an older one did: the first that
+	// answers.
+	out.Reset()
+	ping := strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"ping"}` + "\n")
+	if err := Bridge([]string{filepath.Join(dir, "none.sock"), path}, ping, &out, nil); err != nil || !strings.Contains(out.String(), `"id":3`) {
+		t.Errorf("through the second path: %v %q", err, out.String())
+	}
+
+	// A socket in a folder not made yet: Listen makes it.
+	l2, err := Listen(filepath.Join(dir, "new", "t.sock"))
+	if err != nil {
+		t.Fatalf("in a new folder: %v", err)
+	}
+	l2.Close()
 
 	cancel()
 	time.Sleep(100 * time.Millisecond)

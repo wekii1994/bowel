@@ -90,8 +90,8 @@ func (u *UI) panelView(c *ui.Context) {
 		u.panelMode(c, p)
 		panelRule(c, p)
 		u.panelCopyProxy(c, p)
-		panelCmd(c, p, "open", i18n.T("打开 bowel", "Open bowel"), shortcutLabel("O")).OnClick(func() { u.panelShow(nil) })
-		panelCmd(c, p, "quit", i18n.T("退出 bowel", "Quit bowel"), shortcutLabel("Q")).OnClick(u.askQuit)
+		panelCmd(c, p, "open", i18n.T("打开 Bowel", "Open Bowel"), shortcutLabel("O")).OnClick(func() { u.panelShow(nil) })
+		panelCmd(c, p, "quit", i18n.T("退出 Bowel", "Quit Bowel"), shortcutLabel("Q")).OnClick(u.askQuit)
 	})
 }
 
@@ -101,7 +101,7 @@ func (u *UI) panelHead(c *ui.Context, p *pal) {
 	s := u.snap
 	ui.Row(c).Padding(14, 16, 12, 16).Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.Box(c).Size(8, 8).Radius(p.r(4)).Background(u.stateColor(p))
-		word := stateName(s.State)
+		word := stateWord(s.State, s.Issue)
 		if !s.Takeover.On {
 			word = stateName(StateOff)
 		}
@@ -157,6 +157,10 @@ func (u *UI) panelIssueAction(action string) {
 		if u.app != nil {
 			u.do(u.app.takeDNSNow)
 		}
+	case authorizeNet:
+		if u.app != nil {
+			u.do(u.app.authorizeNetsetup)
+		}
 	case "tun-update":
 		if u.app != nil {
 			u.do(u.app.updateTun)
@@ -211,13 +215,13 @@ func (u *UI) panelNodes(c *ui.Context, p *pal) {
 		note := ""
 		switch {
 		case !s.Takeover.On && !seen:
-			note = i18n.T("流量不经过 bowel", "Traffic isn’t going through bowel")
+			note = i18n.T("流量不经过 Bowel", "Traffic isn’t going through Bowel")
 		case s.Mode == "direct":
 			note = i18n.T("直连模式：不经过任何节点", "Direct mode: no node is used")
 		case r.ID == "default" && r.Direct && s.Imported == nil:
-			note = i18n.T("没命中规则的流量直接连接 · 在 bowel 里可以改", "Traffic no rule matches goes direct · Change it in bowel")
+			note = i18n.T("没命中规则的流量直接连接 · 在 Bowel 里可以改", "Traffic no rule matches goes direct · Change it in Bowel")
 		case len(s.Nodes) == 0:
-			note = i18n.T("还没有节点 · 在 bowel 里添加提供商", "No nodes yet · Add a provider in bowel")
+			note = i18n.T("还没有节点 · 在 Bowel 里添加提供商", "No nodes yet · Add a provider in Bowel")
 		case r.Reject:
 			note = noNodeWord(r)
 		case r.ID == "" || r.Direct:
@@ -228,7 +232,7 @@ func (u *UI) panelNodes(c *ui.Context, p *pal) {
 			return
 		}
 		if seen {
-			ui.Text(c, i18n.T("只有代理指向 bowel 端口的应用经过 bowel", "Only apps pointed at bowel’s port go through it")).FontSize(11.5).TextColor(p.mute).Margin(2, 10, 4, 10)
+			ui.Text(c, i18n.T("只有代理指向 Bowel 端口的应用经过 Bowel", "Only apps pointed at Bowel’s port go through it")).FontSize(11.5).TextColor(p.mute).Margin(2, 10, 4, 10)
 		}
 		u.panelNodeList(c, p, r)
 	})

@@ -259,7 +259,8 @@ func TestRoutesEditRule(t *testing.T) {
 		t.Fatalf("after Escape: %+v", got)
 	}
 
-	// The groups to pick from are in the sidebar's order: 其他流量 last.
+	// The groups to pick from are in the sidebar's order, without 其他流量:
+	// a rule there would change nothing.
 	edit("x.example.com")
 	sel, ok := tt.AccessByRole(ui.RolePopUpButton, "路由组")
 	if !ok {
@@ -274,12 +275,12 @@ func TestRoutesEditRule(t *testing.T) {
 		}
 	}
 	slices.SortFunc(opts, func(a, b ui.AccessInfo) int { return cmp.Compare(a.Bounds.Y, b.Bounds.Y) })
-	if len(opts) < 2 || opts[len(opts)-1].Name != "其他流量" {
-		var names []string
-		for _, o := range opts {
-			names = append(names, o.Name)
-		}
-		t.Errorf("route options %q, want 其他流量 last", names)
+	var names []string
+	for _, o := range opts {
+		names = append(names, o.Name)
+	}
+	if want := []string{"拦截", "AI 服务", "流媒体", "开发", "直连"}; !slices.Equal(names, want) {
+		t.Errorf("route options %q, want %q", names, want)
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
@@ -840,7 +841,7 @@ func TestDragToReorder(t *testing.T) {
 	second := plan.AddRuleSet(nil, "ai", "窄的规则集", "https://x.example/b.yaml")
 	tt := ui.NewTesterWith(u.view, 1060, 860, ui.TesterOptions{})
 	tt.Advance(time.Second)
-	if !hasTextPart(tt, "规则集从上到下匹配") {
+	if !hasTextPart(tt, "从上到下匹配：第一个有规则能认出这个连接的路由组决定它走哪里") {
 		t.Errorf("no word on what the order means: %q", tt.Texts())
 	}
 	order := func() []string {
@@ -851,17 +852,21 @@ func TestDragToReorder(t *testing.T) {
 		return out
 	}
 	dragOnto(t, tt, "OpenAI", "AI 服务")
-	if got, want := order(), []string{routes.Default, g, "ai", "media", "dev", "direct", routes.Reject}; !slices.Equal(got, want) {
+	if got, want := order(), []string{routes.Default, routes.Reject, g, "ai", "media", "dev", "direct"}; !slices.Equal(got, want) {
 		t.Errorf("after dragging up: %v, want %v", got, want)
 	}
 	shot(t, tt, "routes-reordered")
 	dragOnto(t, tt, "OpenAI", "开发")
-	if got, want := order(), []string{routes.Default, "ai", "media", "dev", g, "direct", routes.Reject}; !slices.Equal(got, want) {
+	if got, want := order(), []string{routes.Default, routes.Reject, "ai", "media", "dev", g, "direct"}; !slices.Equal(got, want) {
 		t.Errorf("after dragging down: %v, want %v", got, want)
+	}
+	dragOnto(t, tt, "拦截", "开发")
+	if got, want := order(), []string{routes.Default, "ai", "media", "dev", routes.Reject, g, "direct"}; !slices.Equal(got, want) {
+		t.Errorf("after dragging 拦截 down: %v, want %v", got, want)
 	}
 	dragOnto(t, tt, "拦截", "AI 服务")
 	if got, want := order(), []string{routes.Default, routes.Reject, "ai", "media", "dev", g, "direct"}; !slices.Equal(got, want) {
-		t.Errorf("after dragging 拦截 to the top: %v, want %v", got, want)
+		t.Errorf("after dragging 拦截 back to the top: %v, want %v", got, want)
 	}
 	dragOnto(t, tt, "OpenAI", "直连")
 	if got, want := order(), []string{routes.Default, routes.Reject, "ai", "media", "dev", "direct", g}; !slices.Equal(got, want) {
@@ -929,17 +934,17 @@ func TestHomeRoutesDrag(t *testing.T) {
 		return ra.Y < rb.Y
 	}
 	order := func() []string { return u.shownSettings().Routing.GroupOrder() }
-	dragOnto(t, tt, "拦截", "AI 服务")
+	dragOnto(t, tt, "拦截", "流媒体")
 	tt.Advance(time.Second) // the names glide to their rows
-	if got, want := order(), []string{routes.Default, routes.Reject, "ai", "media", "dev", "direct"}; !slices.Equal(got, want) {
-		t.Errorf("after dragging 拦截 onto AI 服务: %v, want %v", got, want)
+	if got, want := order(), []string{routes.Default, "ai", "media", routes.Reject, "dev", "direct"}; !slices.Equal(got, want) {
+		t.Errorf("after dragging 拦截 onto 流媒体: %v, want %v", got, want)
 	}
-	if !above("拦截", "AI 服务") {
-		t.Error("拦截 isn't shown above AI 服务")
+	if !above("AI 服务", "拦截") {
+		t.Error("拦截 isn't shown below AI 服务")
 	}
 	dragOnto(t, tt, "直连", "流媒体")
 	tt.Advance(time.Second)
-	if got, want := order(), []string{routes.Default, routes.Reject, "ai", "direct", "media", "dev"}; !slices.Equal(got, want) {
+	if got, want := order(), []string{routes.Default, "ai", "direct", "media", routes.Reject, "dev"}; !slices.Equal(got, want) {
 		t.Errorf("after dragging 直连 onto 流媒体: %v, want %v", got, want)
 	}
 	shot(t, tt, "home-routes-dragged")
@@ -947,7 +952,7 @@ func TestHomeRoutesDrag(t *testing.T) {
 		t.Errorf("a drag opened group %q", u.home.sub)
 	}
 	dragOnto(t, tt, "AI 服务", "其他流量")
-	if got, want := order(), []string{routes.Default, routes.Reject, "ai", "direct", "media", "dev"}; !slices.Equal(got, want) {
+	if got, want := order(), []string{routes.Default, "ai", "direct", "media", routes.Reject, "dev"}; !slices.Equal(got, want) {
 		t.Errorf("after a drop on 其他流量: %v", got)
 	}
 	r, _ := tt.Find("AI 服务")
@@ -1058,6 +1063,10 @@ func TestPickNodes(t *testing.T) {
 	if !hasTextPart(tt, "勾选的节点就是范围") {
 		t.Errorf("picking: %q", tt.Texts())
 	}
+	// On macOS PingFang pushes the second node past 760px; scroll the
+	// list to tick both, then scroll back up to click 完成.
+	tt.Wheel(600, 500, 0, 200)
+	tt.Advance(100 * time.Millisecond)
 	a, b := u.snap.Nodes[0], u.snap.Nodes[1]
 	for _, n := range []NodeView{a, b} {
 		if err := tt.Click(n.Display); err != nil {
@@ -1073,6 +1082,8 @@ func TestPickNodes(t *testing.T) {
 	if !hasTextPart(tt, "已选 2") {
 		t.Errorf("chip: %q", tt.Texts())
 	}
+	tt.Wheel(600, 500, 0, -200)
+	tt.Advance(100 * time.Millisecond)
 	if err := tt.Click("完成"); err != nil {
 		t.Fatal(err)
 	}
@@ -1151,6 +1162,56 @@ func TestPickTestsWhatShows(t *testing.T) {
 	}
 }
 
+func TestPickNodesExcept(t *testing.T) {
+	u := routesFixture()
+	u.selectGroup("ai")
+	u.routes.pol = true
+	tt := ui.NewTester(u.view, 1060, 900)
+	tt.Advance(time.Second)
+	click := func(text string) {
+		t.Helper()
+		if err := tt.Click(text); err != nil {
+			t.Fatalf("%v: %q", err, tt.Texts())
+		}
+		tt.Advance(100 * time.Millisecond)
+	}
+	click("挑选…")
+	click("排除所选")
+	a, b := u.snap.Nodes[0], u.snap.Nodes[1]
+	click(a.Display)
+	if q := u.policy("ai"); !q.ExceptNodes || !slices.Equal(q.Nodes, []string{a.Name}) {
+		t.Fatalf("node exclusion: %+v", q)
+	}
+	shot(t, tt, "routes-auto-excluding")
+	if _, ok := tt.Find("已排除 1"); !ok {
+		t.Fatalf("the count should say the picks are left out: %q", tt.Texts())
+	}
+	click("完成")
+	if texts := tt.Texts(); slices.Contains(texts, a.Display) || !slices.Contains(texts, b.Display) {
+		t.Fatalf("nodes outside exclusion should be listed: %q", texts)
+	}
+	u.changePolicy("ai", func(q *routes.Policy) { q.Nodes = append(q.Nodes, "gone‹x") })
+	tt.Frame()
+	if !hasTextPart(tt, "有 1 个排除项已不在订阅里") {
+		t.Fatalf("missing exclusion: %q", tt.Texts())
+	}
+	ex, ok := tt.Find("排除所选")
+	if !ok {
+		t.Fatalf("node exclusion mode is missing: %q", tt.Texts())
+	}
+	for _, a := range tt.AccessAll() {
+		b := a.Bounds
+		if a.Role == ui.RoleButton && a.Name == "全部" && b.Y <= ex.Y+ex.H/2 && ex.Y+ex.H/2 <= b.Y+b.H {
+			tt.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+			tt.Frame()
+			break
+		}
+	}
+	if q := u.policy("ai"); q.ExceptNodes || len(q.Nodes) > 0 {
+		t.Fatalf("all nodes should reset picks and exclusion: %+v", q)
+	}
+}
+
 // TestScopeExceptProviders (#272): picked sources can be the ones left out.
 // 排除所选 shows once one is picked, crosses the picked ones out and counts
 // the others' nodes; 全部 starts over at 只用.
@@ -1195,5 +1256,196 @@ func TestScopeExceptProviders(t *testing.T) {
 	tt.Frame()
 	if q := u.policy("ai"); q.ExceptProviders || len(q.Providers) > 0 {
 		t.Errorf("after 全部: %+v", q)
+	}
+}
+
+// TestRoutesSayWhatNeverMatches: the list is the order, so a rule a group
+// above takes all of never matches; the page says so over the list, under
+// the rule and right as one is added, and stops once the group is dragged
+// above. 其他流量 takes no rules, its rules changing nothing.
+func TestRoutesSayWhatNeverMatches(t *testing.T) {
+	u := routesFixture()
+	u.snap.Settings.Rules = []routes.UserRule{{Kind: routes.KindSuffix, Value: "api.openai.com", Route: "dev"}}
+	u.selectGroup("dev")
+	u.routes.svc = routes.MineID("dev")
+	tt := ui.NewTester(u.view, 1060, 1500)
+	tt.Advance(time.Second)
+	if !hasTextPart(tt, "你加的 1 条规则不会生效") {
+		t.Fatalf("no word over the list: %q", tt.Texts())
+	}
+	if !hasTextPart(tt, "不会生效：上面「AI 服务 / OpenAI」的 *.openai.com 先匹配") {
+		t.Errorf("no word under the rule: %q", tt.Texts())
+	}
+	shot(t, tt, "routes-never-matches")
+
+	typeInto(t, tt, "新规则", "files.openai.com")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !hasTextPart(tt, "上面「AI 服务 / OpenAI」的 *.openai.com 先匹配。要它生效，把这个路由组拖到上面去。") || !hasTextPart(tt, "你加的 2 条规则不会生效") {
+		t.Errorf("no word on the rule just added: %q", tt.Texts())
+	}
+
+	dragOnto(t, tt, "开发", "AI 服务")
+	tt.Advance(time.Second)
+	if hasTextPart(tt, "不会生效") {
+		t.Errorf("with 开发 above AI 服务: %q", tt.Texts())
+	}
+
+	// 国内网站 shows the hosts it leaves to 其他流量.
+	for _, name := range []string{"直连", "国内网站"} {
+		if err := tt.Click(name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+	}
+	if !hasTextPart(tt, "例外：*.googleapis.cn、*.xn--ngstr-lra8j.com 不走这里，交给「其他流量」") {
+		t.Errorf("no word on 国内网站's exception: %q", tt.Texts())
+	}
+	shot(t, tt, "routes-mainland-exception")
+
+	if err := tt.Click("其他流量"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if !hasTextPart(tt, "不能在这里加规则或服务") || hasTextPart(tt, "＋ 新建服务") {
+		t.Errorf("其他流量 takes rules: %q", tt.Texts())
+	}
+	shot(t, tt, "routes-other-traffic")
+}
+
+// TestPickingKeepsOrder (#376): while a range is picked by hand, the list
+// keeps the order it had when the picking began, however the results that
+// come back rank the nodes; 完成 ranks them again.
+func TestPickingKeepsOrder(t *testing.T) {
+	u := routesFixture()
+	u.selectGroup("ai")
+	u.routes.pol = true
+	timed := func(delay func(i int) int) {
+		for i := range u.snap.Nodes {
+			u.snap.Nodes[i].Routes = map[string]NodeTest{"ai": {Delay: delay(i), Tested: true}}
+		}
+	}
+	rows := func(tt *ui.Tester) []string {
+		var out []string
+		for _, s := range tt.Texts() {
+			if slices.ContainsFunc(u.snap.Nodes, func(n NodeView) bool { return n.Display == s }) && !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	n := len(u.snap.Nodes)
+	timed(func(i int) int { return 100 + 10*i })
+	tt := ui.NewTester(u.view, 1060, 1400)
+	tt.Advance(time.Second)
+	if err := tt.Click("挑选…"); err != nil {
+		t.Fatalf("%v: %q", err, tt.Texts())
+	}
+	tt.Advance(100 * time.Millisecond)
+	began := rows(tt)
+	if len(began) < 2 || began[0] != u.snap.Nodes[0].Display {
+		t.Fatalf("picking began with %q", began)
+	}
+	if err := tt.Click(began[1]); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	timed(func(i int) int { return 100 + 10*(n-i) }) // the results come back the other way round
+	tt.Frame()
+	if got := rows(tt); !slices.Equal(got, began) {
+		t.Errorf("rows moved while picking:\n%q\nwas\n%q", got, began)
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatal(err)
+	}
+	u.changePolicy("ai", func(q *routes.Policy) { q.Nodes = nil }) // the whole range, to see its order
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
+	if got := rows(tt); len(got) == 0 || got[0] != u.snap.Nodes[n-1].Display {
+		t.Errorf("after 完成 the list ranks again, got %q", got)
+	}
+}
+
+// TestOutOfRangeSaid (#377): a ranged 自动最快 says how many nodes its range
+// leaves out and by which filter, the first that does, without listing them;
+// a search that finds a node out of the range says why it isn't listed.
+func TestOutOfRangeSaid(t *testing.T) {
+	u := routesFixture()
+	u.selectGroup("ai")
+	u.routes.pol = true
+	cc := u.snap.Nodes[0].Where.Place.Country
+	var in, out []NodeView
+	for _, n := range u.snap.Nodes {
+		if n.Where.Place != nil && n.Where.Place.Country == cc {
+			in = append(in, n)
+		} else {
+			out = append(out, n)
+		}
+	}
+	if len(in) < 2 || len(out) == 0 {
+		t.Fatalf("fixture: %d in %s, %d out", len(in), cc, len(out))
+	}
+	// One node of the region picked by hand: the region's others are out
+	// by the picks, the rest by the region, though they aren't picked either.
+	u.changePolicy("ai", func(q *routes.Policy) {
+		q.Mode, q.Regions, q.Nodes = routes.ModeAuto, []string{cc}, []string{in[0].Name}
+	})
+	tt := ui.NewTester(u.view, 1060, 1400)
+	tt.Advance(time.Second)
+	shot(t, tt, "routes-auto-out-of-range")
+	want := fmt.Sprintf("范围外还有 %d 个节点：地区 %d · 未勾选 %d", len(out)+len(in)-1, len(out), len(in)-1)
+	if !hasTextPart(tt, want) {
+		t.Errorf("want %q: %q", want, tt.Texts())
+	}
+	for _, n := range out {
+		if slices.Contains(tt.Texts(), n.Display) {
+			t.Errorf("%s is listed", n.Display)
+		}
+	}
+	// The picks left out instead (#370): the one picked is what's out.
+	u.changePolicy("ai", func(q *routes.Policy) { q.ExceptNodes = true })
+	tt.Frame()
+	if want := fmt.Sprintf("范围外还有 %d 个节点：地区 %d · 已排除 1", len(out)+1, len(out)); !hasTextPart(tt, want) {
+		t.Errorf("want %q: %q", want, tt.Texts())
+	}
+	u.home.query = in[0].Display
+	tt.Frame()
+	if want := fmt.Sprintf("「%s」不在范围内：已排除", in[0].Display); !hasTextPart(tt, want) {
+		t.Errorf("want %q: %q", want, tt.Texts())
+	}
+	u.home.query = ""
+	u.changePolicy("ai", func(q *routes.Policy) { q.ExceptNodes = false })
+	tt.Frame()
+	// A search that finds one node out of the range.
+	var lone NodeView
+	for _, n := range out {
+		hits := 0
+		for _, m := range u.snap.Nodes {
+			if strings.Contains(strings.ToLower(m.Display), strings.ToLower(n.Display)) {
+				hits++
+			}
+		}
+		if hits == 1 {
+			lone = n
+			break
+		}
+	}
+	if lone.Name == "" {
+		t.Fatal("fixture: no node found alone by its name")
+	}
+	u.home.query = lone.Display
+	tt.Frame()
+	shot(t, tt, "routes-auto-found-out")
+	if want := fmt.Sprintf("「%s」不在范围内：地区", lone.Display); !hasTextPart(tt, want) {
+		t.Errorf("want %q: %q", want, tt.Texts())
+	}
+	if hasTextPart(tt, "范围外还有") {
+		t.Errorf("the count is said while searching: %q", tt.Texts())
+	}
+	// Found and in the range: nothing to say.
+	u.home.query = in[0].Display
+	tt.Frame()
+	if hasTextPart(tt, "不在范围内") {
+		t.Errorf("an in-range hit is said to be out: %q", tt.Texts())
 	}
 }

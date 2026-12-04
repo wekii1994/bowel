@@ -62,9 +62,11 @@ void main() {
       MediaQuery(
         data: const MediaQueryData(
           size: Size(360, 780),
+          devicePixelRatio: 3.0,
           padding: EdgeInsets.only(top: 24, bottom: 16),
           viewPadding: EdgeInsets.only(top: 24, bottom: 16),
           viewInsets: EdgeInsets.only(bottom: 240),
+          systemGestureInsets: EdgeInsets.only(left: 18, right: 18),
         ),
         child: Directionality(
           textDirection: TextDirection.ltr,
@@ -81,9 +83,11 @@ void main() {
 
     expect(inner.size.width, closeTo(600, 0.01));
     expect(inner.size.height, closeTo(1300, 0.01));
+    expect(inner.devicePixelRatio, closeTo(1.8, 0.01));
     expect(inner.padding.top, closeTo(40, 0.01));
     expect(inner.padding.bottom, closeTo(16 / 0.6, 0.01));
     expect(inner.viewInsets.bottom, closeTo(400, 0.01));
+    expect(inner.systemGestureInsets.left, closeTo(30, 0.01));
     expect(tester.takeException(), isNull);
   });
 
@@ -114,7 +118,9 @@ void main() {
   });
 
   testWidgets('SettingsPage pageScale control fits 1.2x scale on compact phone', (tester) async {
-    final app = AppState()..pageScale = 1.2;
+    final app = AppState()
+      ..skin = 'christmas'
+      ..pageScale = 1.2;
     const physicalSize = Size(360, 640);
     tester.view.physicalSize = physicalSize;
     tester.view.devicePixelRatio = 1;
@@ -124,5 +130,6 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
     expect(find.text('120%'), findsWidgets);
+    expect(find.text('皮肤动效'), findsOneWidget);
   });
 }

@@ -69,6 +69,8 @@ jobs:
           gomobile init
 
       - name: Build mihomo, launcher and bridge (arm64)
+        env:
+          ANDROID_ARM64_ONLY: "1"
         run: ./mobile/android/build.sh
 
       - name: Setup signing key if provided

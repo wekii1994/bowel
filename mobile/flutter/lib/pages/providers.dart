@@ -4,11 +4,14 @@ import 'package:flutter/widgets.dart';
 
 import '../app/i18n.dart';
 import '../app/sample.dart';
+import '../app/shell.dart';
 import '../app/shown.dart';
 import '../app/state.dart';
 import '../ui/atoms.dart';
 import '../ui/skin.dart';
+import 'composite.dart';
 import 'frame.dart';
+import 'receive.dart';
 import 'sheet.dart';
 
 const _open = Duration(milliseconds: 300);
@@ -55,6 +58,11 @@ class _ProvidersPageState extends State<ProvidersPage> {
     });
   }
 
+  /// A TV with no Provider yet shows its address for a phone on the page,
+  /// only while the page is in front: the tabs stay built, and the address
+  /// times out.
+  bool _phoneFirst(AppState app) => Shell.instance.tv && providers.isEmpty && app.tab == 2;
+
   Widget _dock(Look l, AppState app) {
     final i = app.openProvider;
     final p = i == null ? null : providers[i];
@@ -77,24 +85,34 @@ class _ProvidersPageState extends State<ProvidersPage> {
           label: label,
           child: Container(width: 46, height: 44, alignment: Alignment.center, decoration: BoxDecoration(color: l.paper2, borderRadius: l.br(11)), child: Ic(icon, color: l.ink2)),
         );
+    // Only what this device can do. On a TV sending from a phone is the way
+    // to add, so it sits in the bar, and the clipboard, which a TV hardly
+    // has, isn't offered.
+    final dev = Shell.instance;
     return Row(children: [
       Expanded(child: SearchField(key: const ValueKey('add'), controller: app.providerField, hint: tr('粘贴订阅链接或节点链接', 'Paste a subscription or node link'), label: tr('添加 Provider', 'Add Provider'), icon: false, onSubmitted: app.addProvider)),
-      const SizedBox(width: 8),
-      square('scan', tr('扫描二维码', 'Scan QR code'), app.scanLink),
+      if (dev.tv && !_phoneFirst(app)) ...[const SizedBox(width: 8), Btn(tr('从手机发送链接', 'Send a link from a phone'), kind: BtnKind.outline, minH: 44, padH: 13, fontSize: 13.5, onTap: () => receiveSheet(app))],
+      if (dev.camera) ...[const SizedBox(width: 8), square('scan', tr('扫描二维码', 'Scan QR code'), app.scanLink)],
       const SizedBox(width: 8),
       square('more', tr('更多添加方式', 'More ways to add'), () => pickSheet<String>(app, tr('添加或更新', 'Add or update'), [
-            PickOption('file', tr('选择 YAML 文件', 'Choose a YAML file')),
-            PickOption('image', tr('从相册识别二维码', 'Read a QR code from Photos')),
-            PickOption('paste', tr('粘贴剪贴板里的链接', 'Paste link from clipboard')),
+            if (!dev.tv) PickOption('phone', tr('从手机发送链接', 'Send a link from a phone'), sub: tr('手机扫码后粘贴，不用在这里输入', 'Paste it on a phone instead of typing it here')),
+            if (dev.files) PickOption('file', tr('选择 YAML 文件', 'Choose a YAML file')),
+            if (dev.images) PickOption('image', tr('从相册识别二维码', 'Read a QR code from Photos')),
+            if (!dev.tv) PickOption('paste', tr('粘贴剪贴板里的链接', 'Paste link from clipboard')),
+            PickOption('chain', tr('复合节点…', 'Composite node…'), sub: tr('先经过一个节点（入口），再从另一个节点（落地）出去', 'Go through one node (the entry), then out by another (the landing)')),
             PickOption('all', tr('更新全部订阅', 'Update all subscriptions')),
           ], (v) {
             switch (v) {
+              case 'phone':
+                receiveSheet(app);
               case 'file':
                 app.addFile();
               case 'image':
                 app.addFromImage();
               case 'paste':
                 app.addFromClipboard();
+              case 'chain':
+                compositeSheet(app);
               case 'all':
                 app.updateAllProviders();
             }
@@ -111,9 +129,13 @@ class _ProvidersPageState extends State<ProvidersPage> {
       dock: _dock(l, app),
       dockH: 66,
       list: (bottom) => CustomScrollView(
+        clipBehavior: Clip.none,
         controller: _scroll,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
+          // A TV with none yet: its address for a phone is there from the
+          // start, no button away. It stops with the page or the first link.
+          if (_phoneFirst(app)) SliverPadding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 0), sliver: SliverToBoxAdapter(child: ReceivePanel(app: app, inline: true))),
           for (final (i, p) in providers.indexed)
             _ProviderTile(
               key: ValueKey(p.id.isEmpty ? p.name : p.id),
@@ -153,7 +175,7 @@ void _share(AppState app, ProviderInfo p) async {
           child: Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: l.br(12)),
-            child: SizedBox(width: 216, height: 216, child: CustomPaint(painter: _QR(rows))),
+            child: SizedBox(width: 216, height: 216, child: CustomPaint(painter: QRPainter(rows))),
           ),
         )
       else
@@ -168,38 +190,25 @@ void _share(AppState app, ProviderInfo p) async {
   });
 }
 
-class _QR extends CustomPainter {
-  const _QR(this.rows);
-  final List<String> rows;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final cell = size.width / rows.length;
-    final p = Paint()..color = const Color(0xFF000000);
-    for (final (y, row) in rows.indexed) {
-      for (var x = 0; x < row.length; x++) {
-        if (row.codeUnitAt(x) == 0x31) canvas.drawRect(Rect.fromLTWH(x * cell, y * cell, cell + .5, cell + .5), p);
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(_QR old) => !identical(old.rows, rows);
-}
-
 void _more(AppState app, ProviderInfo p) {
   pickSheet<String>(app, p.name, [
+    if (p.chain != null) PickOption('chain', tr('修改入口和落地', 'Change entry and landing')),
     PickOption('rename', tr('重命名', 'Rename')),
+    if (providers.length > 1) PickOption('order', tr('调整顺序', 'Reorder'), sub: tr('节点按 Provider 的顺序排列', 'Nodes are listed in Provider order')),
     if (p.shareable) PickOption('share', tr('分享', 'Share')),
     if (p.subscription) PickOption('auto', tr('自动更新', 'Auto update'), sub: _autoWord(p.autoUpdate)),
     PickOption('enable', p.enabled ? tr('停用', 'Disable') : tr('启用', 'Enable'), sub: p.enabled ? tr('它的节点不再参与路由', 'Its nodes leave every route') : null),
     PickOption('delete', tr('删除', 'Delete'), danger: true),
   ], (v) {
     switch (v) {
+      case 'chain':
+        compositeSheet(app, p);
       case 'rename':
         inputSheet(app, tr('重命名', 'Rename'), (t) {
           if (t.isNotEmpty) app.renameProvider(p, t);
         }, initial: p.name);
+      case 'order':
+        _orderSheet(app, p);
       case 'share':
         _share(app, p);
       case 'auto':
@@ -209,6 +218,42 @@ void _more(AppState app, ProviderInfo p) {
       case 'delete':
         confirmSheet(app, tr('删除 {0}', 'Delete {0}', [p.name]), tr('删除', 'Delete'), () => app.deleteProvider(p), body: tr('它的 {0} 个节点会一起移除。', 'Its {0} nodes are removed with it.', [p.nodes]));
     }
+  });
+}
+
+/// The Providers in their order, each with 上移 and 下移, as the desktop's
+/// list is dragged: their nodes are listed in this order everywhere. `from`,
+/// the one it was opened from, stands out. It stays open while they move.
+void _orderSheet(AppState app, ProviderInfo from) {
+  app.showSheet((context) {
+    final l = Skin.of(context);
+    final list = providers;
+    Widget small(String icon, String label, VoidCallback? onTap) =>
+        Tap(onTap: onTap, label: label, child: SizedBox(width: 44, height: 44, child: Center(child: Ic(icon, size: 18, color: onTap == null ? l.faint : l.ink2))));
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text(tr('调整顺序', 'Reorder'), style: l.text(15, weight: 700, lh: 21)),
+      const SizedBox(height: 2),
+      Text(tr('节点按这个顺序排列，路由组里也是。', 'Nodes are listed in this order, in route groups too.'), style: l.text(12.5, color: l.mute, lh: 17)),
+      const SizedBox(height: 6),
+      Flexible(
+        child: ListView(shrinkWrap: true, children: [
+          for (final (i, p) in list.indexed)
+            hairBottom(
+              l,
+              Container(
+                key: ValueKey(p.id.isEmpty ? p.name : p.id),
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Row(children: [
+                  SizedBox(width: 22, child: Text('${i + 1}', style: l.text(13, color: l.mute, lh: 18))),
+                  Expanded(child: Line1(p.name, l.text(15, weight: (p.id.isNotEmpty ? p.id == from.id : p.name == from.name) ? 600 : 400, color: p.enabled ? l.ink : l.mute, lh: 21))),
+                  small('up', tr('上移', 'Move up'), i == 0 ? null : () => app.moveProvider(p, i - 1)),
+                  small('down', tr('下移', 'Move down'), i == list.length - 1 ? null : () => app.moveProvider(p, i + 1)),
+                ]),
+              ),
+            ),
+        ]),
+      ),
+    ]);
   });
 }
 
@@ -236,7 +281,7 @@ Widget _routing(Look l, AppState app, ProviderInfo p) {
     note = tr('带路由组，但不能使用：{0}', "Has route groups that can't be used: {0}", [r.problem]);
   } else if (r.inUse) {
     note = tr('正在使用它的 {0} 个路由组', 'Using its {0} route groups', [r.groups]);
-    act = Btn(tr('改回 bowel 路由', "Use bowel's routing"), kind: BtnKind.quiet, minH: 36, padH: 11, fontSize: 13, onTap: () => app.useRouting(null));
+    act = Btn(tr('改回 Bowel 路由', "Use Bowel's routing"), kind: BtnKind.quiet, minH: 36, padH: 11, fontSize: 13, onTap: () => app.useRouting(null));
   } else {
     note = tr('这份配置带 {0} 个路由组、{1} 条规则', 'This config has {0} route groups and {1} rules', [r.groups, r.rules]);
     act = Btn(tr('使用它们', 'Use them'), kind: BtnKind.quiet, minH: 36, padH: 11, fontSize: 13, onTap: () => _confirmRouting(app, p, r));
@@ -253,7 +298,7 @@ Widget _routing(Look l, AppState app, ProviderInfo p) {
 void _confirmRouting(AppState app, ProviderInfo p, ProviderRouting r) {
   final body = [
     tr('将按这份配置的 {0} 个路由组和 {1} 条规则分流，保留它的分组类型、成员顺序和嵌套。', "Traffic will go by this config's {0} route groups and {1} rules, with its group kinds, member order and nesting kept.", [r.groups, r.rules]),
-    tr('你的规则和规则集会暂停，改回 bowel 路由后恢复。订阅更新时继续使用它的路由。', "Your rules and rule sets pause until you go back to bowel's routing. Updates of the subscription keep using its routing."),
+    tr('你的规则和规则集会暂停，改回 Bowel 路由后恢复。订阅更新时继续使用它的路由。', "Your rules and rule sets pause until you go back to Bowel's routing. Updates of the subscription keep using its routing."),
     if (r.remote > 0) tr('这份配置自带 {0} 个订阅，里面的节点在使用之后才由内核下载', 'This config brings {0} subscriptions of its own; the core downloads their nodes once it is in use', [r.remote]),
   ].join('\n\n');
   confirmSheet(app, tr('按它的路由分流', 'Route by this config'), tr('使用它们', 'Use them'), () => app.useRouting(p), body: body);
@@ -282,10 +327,14 @@ Widget _removed(Look l, AppState app, ProviderInfo p) {
 }
 
 class _NodeRow extends StatelessWidget {
-  const _NodeRow({required this.app, required this.n, required this.testing});
+  const _NodeRow({required this.app, required this.n, required this.testing, this.composite});
   final AppState app;
   final Node n;
   final bool testing;
+
+  /// The composite node this is the one node of: it is changed, not
+  /// removed, and 删除 takes it.
+  final ProviderInfo? composite;
 
   @override
   Widget build(BuildContext context) {
@@ -295,9 +344,11 @@ class _NodeRow extends StatelessWidget {
       Tap(
         label: n.name,
         pressedColor: l.paper2,
-        onTap: () => pickSheet<String>(app, n.name, [
-          PickOption('hide', tr('移除这个节点', 'Remove this node'), sub: tr('订阅更新后也不会回来，可以在下面放回', 'It stays out through updates; put it back from the list below'), danger: true),
-        ], (_) => app.hideNode(n)),
+        onTap: composite != null
+            ? () => compositeSheet(app, composite)
+            : () => pickSheet<String>(app, n.name, [
+                  PickOption('hide', tr('移除这个节点', 'Remove this node'), sub: tr('订阅更新后也不会回来，可以在下面放回', 'It stays out through updates; put it back from the list below'), danger: true),
+                ], (_) => app.hideNode(n)),
         child: Container(
           constraints: const BoxConstraints(minHeight: 44),
           padding: const EdgeInsets.fromLTRB(45, 0, 16, 0),
@@ -434,6 +485,10 @@ class _ProviderTileState extends State<_ProviderTile> with SingleTickerProviderS
               child: FractionallySizedBox(widthFactor: p.used! / 100, heightFactor: 1, child: ColoredBox(color: p.used! > 90 ? l.warn : l.ink2)),
             ),
           Text('${p.enabled ? p.kind : tr('已停用', 'Disabled')}${p.usage != null ? ' · ${p.usage}' : ''}${p.source.isNotEmpty ? ' · ${p.source}' : ''}', maxLines: 1, overflow: TextOverflow.ellipsis, style: s),
+          if (p.chain != null) ...[
+            Text(chainLine(p.chain!), maxLines: 2, overflow: TextOverflow.ellipsis, style: s),
+            if (p.chain!.now.isNotEmpty) Text('${tr('当前入口', 'Current entry')} · ${p.chain!.now}', maxLines: 1, overflow: TextOverflow.ellipsis, style: s),
+          ],
           if (p.usedBy.isNotEmpty) Text(tr('正在用：{0}', 'Used by {0}', [p.usedBy.join(tr('、', ', '))]), maxLines: 1, overflow: TextOverflow.ellipsis, style: s),
           if (p.warn != null)
             Text(p.warn!, style: s.copyWith(color: l.warnT))
@@ -505,7 +560,7 @@ class _ProviderTileState extends State<_ProviderTile> with SingleTickerProviderS
             alignment: Alignment.topCenter,
             child: Column(children: [
               _tinyActs(l, app, p),
-              for (final n in list) _NodeRow(app: app, n: n, testing: false),
+              for (final n in list) _NodeRow(app: app, n: n, testing: false, composite: p.chain != null ? p : null),
               if (count > ns.length)
                 hairTop(
                   l,
@@ -625,4 +680,15 @@ class _RegionTileState extends State<_RegionTile> with SingleTickerProviderState
       ),
     ]);
   }
+}
+
+/// Asks before a bowel://add-provider link adds anything: any web page can
+/// open one. Added, it is what pasting the subscription does.
+void linkSheet(AppState app, String url, String host) {
+  confirmSheet(app, tr('添加订阅', 'Add a subscription'), tr('添加', 'Add'), () {
+    app.selectTab(2);
+    app.addLink(url);
+  },
+      body: '${tr('一个链接要添加来自 {0} 的订阅。', 'A link asks to add a subscription from {0}.', [host])}\n'
+          '${tr('网页也能打开这种链接。只在你认得这个来源时添加：添加后 Bowel 会下载它的节点，并按设定自动更新。', 'Any web page can open such a link. Add it only if you know this source: Bowel then downloads its nodes and keeps them updated.')}');
 }

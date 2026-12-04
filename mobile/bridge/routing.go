@@ -57,6 +57,13 @@ func coreSame(old, next settings.Settings) bool {
 	return reflect.DeepEqual(old, next)
 }
 
+// routingOnly says whether next differs from old only in the route groups,
+// their targets and the user's rules: no node is another for it.
+func routingOnly(old, next settings.Settings) bool {
+	next.Routing, next.RouteTargets, next.Rules = old.Routing, old.RouteTargets, old.Rules
+	return reflect.DeepEqual(old, next)
+}
+
 func coreView(p routes.Plan) routes.Plan {
 	p = p.Clone()
 	p.ChangePolicy(routes.Default, func(*routes.Policy) {}) // a plan never changed lists no groups yet
@@ -91,7 +98,7 @@ func (x *bridge) fileNodes() []string {
 func inScope(q routes.Policy, name, provider, country string) bool {
 	return q.FromProvider(provider) &&
 		(len(q.Regions) == 0 || slices.Contains(q.Regions, country)) &&
-		(len(q.Nodes) == 0 || slices.Contains(q.Nodes, name))
+		q.PicksAllow(name)
 }
 
 // nodeLists are the node lists the config needs for the groups' strategies.
@@ -166,6 +173,22 @@ func (x *bridge) followPolicies(ctx context.Context, c *mihomo.Client) error {
 	return first
 }
 
+// pointGlobal makes global mode use the default route. The core's own
+// GLOBAL group starts on its first member, DIRECT, so global mode would
+// otherwise send everything direct while the page shows a node.
+func (x *bridge) pointGlobal(ctx context.Context, c *mihomo.Client) error {
+	if x.set.Get().Mode != "global" {
+		return nil
+	}
+	def, err := x.route(routes.Default)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return c.Select(ctx, "GLOBAL", routes.Group(def))
+}
+
 // ---- what the pages read ----
 
 type ruleData struct {
@@ -176,9 +199,18 @@ type ruleData struct {
 	Shown    string `json:"shown"`
 	Builtin  bool   `json:"builtin"`
 	Off      bool   `json:"off"`
+	// Resolvable is a rule of addresses, which may look names up to match;
+	// Resolve says it does (routes.UserRule.Resolve).
+	Resolvable bool `json:"resolvable,omitempty"`
+	Resolve    bool `json:"resolve,omitempty"`
 	// Unlisted is a rule of the user's whose GeoSite or GeoIP list the data
 	// doesn't have: it doesn't count until it does.
 	Unlisted bool `json:"unlisted,omitempty"`
+	// Shadowed says what takes all of its traffic first, a group above it or
+	// the tailnet: it never matches. Ahead is a rule of the user's inside the
+	// tailnet, which goes before the tailnet's own.
+	Shadowed string `json:"shadowed,omitempty"`
+	Ahead    bool   `json:"ahead,omitempty"`
 }
 
 type serviceData struct {
@@ -191,29 +223,44 @@ type serviceData struct {
 	Rules   []ruleData `json:"rules"`
 	// Set is there for a rule set, whose rules are the source's and not in Rules.
 	Set *ruleSetData `json:"set,omitempty"`
+	// Except are the domains its rules leave to 其他流量 (国内网站's Google
+	// Play hosts).
+	Except []string `json:"except,omitempty"`
 }
 
 type groupData struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Summary   string          `json:"summary"`
-	Direct    bool            `json:"direct"`
-	Reject    bool            `json:"reject"`
-	Custom    bool            `json:"custom"`
-	Movable   bool            `json:"movable"`  // all but the default route, which stays last
-	Chooses   bool            `json:"chooses"`  // between a node and going direct, which Direct then says
-	Locked    bool            `json:"locked"`   // its exit lock: by a node or not at all
-	Lockable  bool            `json:"lockable"` // whether the lock can be put on it
-	Mode      string          `json:"mode"`
-	Regions   []string        `json:"regions"`
-	Providers []string        `json:"providers"`
-	Except    bool            `json:"exceptProviders"` // Providers are the ones left out
-	Order     []string        `json:"order"`
-	Fixed     string          `json:"fixed"`
-	Now       string          `json:"now"`
-	Services  []serviceData   `json:"services"`
-	Targets   []routes.Target `json:"targets"`
-	Sites     []siteDelay     `json:"sites"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Summary  string `json:"summary"`
+	Direct   bool   `json:"direct"`
+	Reject   bool   `json:"reject"`
+	Custom   bool   `json:"custom"`
+	Movable  bool   `json:"movable"`  // all but the default route, which stays last
+	Chooses  bool   `json:"chooses"`  // between a node and going direct, which Direct then says
+	Locked   bool   `json:"locked"`   // its exit lock: by a node or not at all
+	Lockable bool   `json:"lockable"` // whether the lock can be put on it
+	// Pointless: a rule or service here changes nothing, its rules coming
+	// last, right before what takes the rest anyway (the default route).
+	Pointless bool     `json:"pointless"`
+	Mode      string   `json:"mode"`
+	Regions   []string `json:"regions"`
+	Providers []string `json:"providers"`
+	Except    bool     `json:"exceptProviders"` // Providers are the ones left out
+	Order     []string `json:"order"`
+	// Picks are the nodes Auto chooses among: empty for all the regions and
+	// providers allow.
+	Picks       []string        `json:"picks"`
+	PicksExcept bool            `json:"picksExcept"`
+	Fixed       string          `json:"fixed"`
+	Now         string          `json:"now"`
+	Services    []serviceData   `json:"services"`
+	Targets     []routes.Target `json:"targets"`
+	Sites       []siteDelay     `json:"sites"`
+
+	// OwnRules and OwnServices are what the user put in it, which deleting
+	// it with drop takes out (routes.Own).
+	OwnRules    int `json:"ownRules"`
+	OwnServices int `json:"ownServices"`
 }
 
 type pickData struct {
@@ -252,6 +299,12 @@ type routingData struct {
 	Regions   []regionData   `json:"regions"`
 	Providers []providerPick `json:"providers"`
 	Kinds     []kindData     `json:"kinds"`
+	// Tailnet: the tailnet's rules are in use, before every group's, as the
+	// list shows at its top. Ahead are the user's rules inside it, which go
+	// before those; Hidden the user's that a group above takes all of.
+	Tailnet bool `json:"tailnet"`
+	Ahead   int  `json:"ahead"`
+	Hidden  int  `json:"hidden"`
 }
 
 type kindData struct {
@@ -285,9 +338,9 @@ func (x *bridge) routing() routingData {
 		out.Providers = append(out.Providers, providerPick{p.ID, p.Name})
 		for _, n := range fullNames(x.store.Names(p.ID), p.ID) {
 			pl := placeOf(n)
-			tests, others := rd.tests(px[n])
+			tests, others := rd.tests(n, px[n])
 			d := -1
-			if ms, ok := rd.last(tests); ok {
+			if ms, ok := rd.last(n, rd.urls[routes.Default], tests); ok {
 				d = ms
 			}
 			out.Nodes = append(out.Nodes, pickData{n, display(n), p.Name, p.ID, pl.Country, strings.ToLower(pl.Country), d, others, rd.refused(n, px[n])})
@@ -304,12 +357,27 @@ func (x *bridge) routing() routingData {
 		out.Regions = append(out.Regions, regionData{code, name, n})
 	}
 	slices.SortFunc(out.Regions, func(a, b regionData) int { return b.Count - a.Count })
+	// What the list's order makes of the rules: an imported config's routing
+	// has its own order, which the page doesn't edit.
+	dev := tailnetOverlay(s.Tailnet)
+	var covers func(string) bool
+	if !dev.Empty() && im == nil {
+		covers = dev.Covers
+	}
+	shadows := map[string]routes.Shadow{}
+	if im == nil {
+		shadows = routes.Shadowed(all, covers, x.ruleSets.Match)
+		out.Tailnet = covers != nil
+	}
 	for _, r := range all {
 		g := groupData{ID: r.ID, Name: routes.Title(r), Summary: routes.Describe(r), Direct: r.Direct, Reject: r.Reject, Custom: r.Custom, Movable: routes.Movable(r.ID), Chooses: choosesExit(r.ID), Locked: r.Locked, Lockable: routes.Lockable(r.ID),
-			Mode: r.Policy.Mode, Regions: nonNil(r.Policy.Regions), Providers: nonNil(r.Policy.Providers), Except: r.Policy.ExceptProviders, Order: nonNil(r.Policy.Order), Fixed: r.Policy.Fixed,
+			Mode: r.Policy.Mode, Regions: nonNil(r.Policy.Regions), Providers: nonNil(r.Policy.Providers), Except: r.Policy.ExceptProviders, Order: nonNil(r.Policy.Order), Picks: nonNil(r.Policy.Nodes), PicksExcept: r.Policy.ExceptNodes, Fixed: r.Policy.Fixed,
 			Services: []serviceData{}, Targets: []routes.Target{}, Sites: []siteDelay{}}
 		if im != nil {
 			g.Movable, g.Chooses, g.Locked, g.Lockable = false, false, false, false
+		} else {
+			g.Pointless = routes.Pointless(r.ID)
+			g.OwnRules, g.OwnServices = routes.Own(r, s.Rules)
 		}
 		if !r.Direct && !r.Reject {
 			node := x.nodeOf(px, prov, r, im)
@@ -317,16 +385,29 @@ func (x *bridge) routing() routingData {
 			g.Targets = s.TargetsOf(r.ID)
 			for _, t := range g.Targets[1:] { // the node's own tests of them, as the core keeps them
 				sd := siteDelay{Name: t.Name, URL: t.URL}
-				sd.Delay, sd.Tested = rd.last(px[node].ResultsOf(t.URL)) // a failure is 0: a timeout, or the site's refusal
+				sd.Delay, sd.Tested = rd.last(node, t.URL, px[node].ResultsOf(t.URL)) // a failure is 0: a timeout, or the site's refusal
 				sd.Refused = rd.refusedOn(node, t.URL, px[node])
 				g.Sites = append(g.Sites, sd)
 			}
 		}
 		for _, sv := range r.Services {
-			d := serviceData{ID: sv.ID, Name: routes.ServiceTitle(sv), Builtin: sv.Builtin, Mine: sv.Mine, Off: sv.Off, Changed: sv.Changed, Rules: []ruleData{}}
+			d := serviceData{ID: sv.ID, Name: routes.ServiceTitle(sv), Builtin: sv.Builtin, Mine: sv.Mine, Off: sv.Off, Changed: sv.Changed, Rules: []ruleData{}, Except: sv.Except}
 			for _, l := range sv.Rules {
-				d.Rules = append(d.Rules, ruleData{Text: l.Text, Kind: l.Kind, KindName: routes.KindName(l.Kind), Value: l.Value, Shown: l.Shown(), Builtin: l.Builtin, Off: l.Off,
-					Unlisted: !l.Builtin && l.User(sv).Unlisted()})
+				rd := ruleData{Text: l.Text, Kind: l.Kind, KindName: routes.KindName(l.Kind), Value: l.Value, Shown: l.Shown(), Builtin: l.Builtin, Off: l.Off,
+					Resolvable: routes.Resolvable(l.Kind), Resolve: l.Resolve, Unlisted: !l.Builtin && l.User(sv).Unlisted()}
+				if live := !l.Off && !sv.Off; live {
+					rd.Ahead = !l.Builtin && covers != nil && covers(l.Text)
+					if sh, ok := shadows[routes.ShadowKey(sv.ID, l.Text)]; ok {
+						rd.Shadowed = sh.Word(all)
+					}
+					switch {
+					case rd.Ahead:
+						out.Ahead++
+					case rd.Shadowed != "" && !l.Builtin:
+						out.Hidden++
+					}
+				}
+				d.Rules = append(d.Rules, rd)
 			}
 			if sv.Source != "" {
 				d.Set = x.ruleSetView(sv)
@@ -358,27 +439,24 @@ type explainData struct {
 }
 
 func (x *bridge) explain(input string) explainData {
-	host := strings.TrimSpace(input)
-	if host == "" {
+	if strings.TrimSpace(input) == "" {
 		return explainData{}
 	}
-	if t, err := routes.ParseRule(routes.KindDomain, host, ""); err == nil {
-		host = t.Value
-	} else if t, err := routes.ParseRule(routes.KindIP, host, ""); err == nil {
-		host, _, _ = strings.Cut(t.Value, "/")
-	} else {
+	conn, err := routes.ParseConn(input)
+	if err != nil {
 		return explainData{Error: err.Error()}
 	}
+	host := conn.Host
 	s := x.set.Get()
 	if x.importedNow() != nil {
 		return explainData{Error: i18n.T("正在使用导入配置的路由，测试一个地址现在不可用；实际命中了哪条规则，可以在「活动」里看。", "An imported config's routing is in use, so an address can't be tested now; Activity shows which rule each connection matched.")}
 	}
-	if r, ok := tailnetOverlay(s.Tailnet).Match(host); ok {
+	if r, ok := tailnetOverlay(s.Tailnet).Match(host); ok && host != "" {
 		return explainData{Rule: r.Text, Name: "Tailscale", Note: i18n.T("走内置 Tailscale：tailnet 的地址和 MagicDNS 名字在所有模式下都走它。", "Goes by the built-in Tailscale: the tailnet's addresses and MagicDNS names go by it in every mode.")}
 	}
 	all := x.routes()
-	id, rule, set, _, sure := routes.ExplainSets(host, routes.Active(all, s.Rules), all, x.ruleSets.Match)
-	if !sure {
+	id, rule, set, _, sure := routes.ExplainConn(conn, routes.Active(all, s.Rules), all, x.ruleSets.Match)
+	if !sure && host != "" {
 		for _, c := range slices.Backward(x.realConns()) {
 			if (c.Host == host || c.IP == host) && c.Route != "" {
 				id, rule = c.Route, c.Rule
@@ -479,6 +557,10 @@ type parsedRule struct {
 	Error    string `json:"error,omitempty"`
 	KindName string `json:"kindName,omitempty"`
 	Value    string `json:"value,omitempty"`
+	// Resolvable: a rule of addresses, which may look names up to match.
+	// Resolve: the text says it does, a mihomo rule without no-resolve.
+	Resolvable bool `json:"resolvable,omitempty"`
+	Resolve    bool `json:"resolve,omitempty"`
 }
 
 func parseRule(kind, text string) parsedRule {
@@ -486,7 +568,11 @@ func parseRule(kind, text string) parsedRule {
 	if err != nil {
 		return parsedRule{Error: err.Error()}
 	}
-	return parsedRule{KindName: routes.KindName(r.Kind), Value: r.Value}
+	v := r.Value
+	if r.Kind == routes.KindPort {
+		v = routes.Rule{Kind: r.Kind, Value: r.Value}.Shown() // udp:3478 reads as UDP 3478
+	}
+	return parsedRule{KindName: routes.KindName(r.Kind), Value: v, Resolvable: routes.Resolvable(r.Kind), Resolve: r.Resolve}
 }
 
 // ---- what the pages change ----
@@ -508,12 +594,23 @@ func (x *bridge) routeOp(ctx context.Context, a callArgs) error {
 	case "setScope":
 		return x.change(ctx, func(s *settings.Settings) {
 			s.Routing.ChangePolicy(a.ID, func(q *routes.Policy) {
-				q.Regions, q.Providers = a.Regions, a.Providers
+				if a.Regions != nil {
+					q.Regions = a.Regions
+				}
+				if a.Providers != nil {
+					q.Providers = a.Providers
+				}
 				if a.Except != nil {
 					q.ExceptProviders = *a.Except
 				}
-				if len(q.Providers) == 0 {
+				if (a.Providers != nil || a.Except != nil) && len(q.Providers) == 0 {
 					q.ExceptProviders = false
+				}
+				if a.PickNodes != nil {
+					q.Nodes = *a.PickNodes
+				}
+				if a.PickNodesExcept != nil {
+					q.ExceptNodes = *a.PickNodesExcept
 				}
 			})
 		})
@@ -559,10 +656,21 @@ func (x *bridge) routeOp(ctx context.Context, a callArgs) error {
 	case "moveGroup":
 		return x.change(ctx, func(s *settings.Settings) { s.Routing.MoveGroup(a.ID, a.To) })
 	case "deleteGroup":
-		return x.change(ctx, func(s *settings.Settings) {
-			s.Routing.DeleteGroup(s.Rules, a.ID, a.To)
+		var gone []string
+		err := x.change(ctx, func(s *settings.Settings) {
+			if a.Drop {
+				s.Rules, gone, _ = s.Routing.DropGroup(s.Rules, a.ID, a.To)
+			} else {
+				s.Routing.DeleteGroup(s.Rules, a.ID, a.To)
+			}
 			delete(s.RouteTargets, a.ID)
 		})
+		if err == nil {
+			for _, id := range gone {
+				x.ruleSets.Delete(id)
+			}
+		}
+		return err
 	case "newService":
 		if msg := routes.ServiceNameError(x.routes(), "", a.Name); msg != "" {
 			return errors.New(msg)
@@ -579,15 +687,20 @@ func (x *bridge) routeOp(ctx context.Context, a callArgs) error {
 		return x.change(ctx, func(s *settings.Settings) { s.Routing.ToggleRule(a.ID, a.Text) })
 	case "moveService":
 		return x.change(ctx, func(s *settings.Settings) { s.Routing.MoveService(s.Rules, a.ID, a.To) })
+	case "moveRuleSet": // to the place of another set of its group: sets apply in the order listed
+		return x.change(ctx, func(s *settings.Settings) { s.Routing.MoveRuleSet(a.ID, a.To) })
 	case "splitService":
 		return x.change(ctx, func(s *settings.Settings) { s.Routing.SplitService(s.Rules, a.ID) })
 	case "removeService":
 		return x.removeService(ctx, a.ID)
+	case "setResolve":
+		return x.setResolve(ctx, a.ID, a.Text, a.On)
 	case "addRule", "moveRule":
 		r, err := routes.ParseRule(a.Kind, a.Text, a.Route)
 		if err != nil {
 			return err
 		}
+		r.Resolve = r.Resolve || a.Resolve && routes.Resolvable(r.Kind)
 		if a.Op == "addRule" { // a rule moved here is one there already
 			if err := appRuleWorks(r); err != nil {
 				return err
@@ -605,7 +718,7 @@ func (x *bridge) routeOp(ctx context.Context, a callArgs) error {
 		}
 		return x.setRule(ctx, r, false)
 	case "editRule":
-		return x.editRule(ctx, a.Old, a.Kind, a.Text, a.Route)
+		return x.editRule(ctx, a.Old, a.Kind, a.Text, a.Route, a.Resolve)
 	case "removeRule":
 		r, err := routes.ParseRule(a.Kind, a.Text, a.Route)
 		if err != nil {
@@ -695,12 +808,14 @@ func appRuleWorks(r routes.UserRule) error {
 
 // editRule makes old match text by kind and go by route: in old's service
 // on the same group, in route's own rules on another. A rule another
-// service has, or this one already, is refused.
-func (x *bridge) editRule(ctx context.Context, old routes.UserRule, kind, text, route string) error {
+// service has, or this one already, is refused. resolve has a rule of
+// addresses look names up to match (routes.UserRule.Resolve).
+func (x *bridge) editRule(ctx context.Context, old routes.UserRule, kind, text, route string, resolve bool) error {
 	next, err := routes.ParseRule(kind, text, route)
 	if err != nil {
 		return err
 	}
+	next.Resolve = next.Resolve || resolve && routes.Resolvable(next.Kind)
 	if err := appRuleWorks(next); err != nil {
 		return err
 	}
@@ -718,6 +833,36 @@ func (x *bridge) editRule(ctx context.Context, old routes.UserRule, kind, text, 
 	x.reroute(ctx, old, "")
 	x.reroute(ctx, next, next.Route)
 	return nil
+}
+
+// setResolve says whether the rule of service id written text, one of
+// addresses, looks names up to match: a built-in's in the plan, the
+// user's in the rule itself.
+func (x *bridge) setResolve(ctx context.Context, id, text string, on bool) error {
+	for _, r := range x.routes() {
+		for _, sv := range r.Services {
+			if sv.ID != id {
+				continue
+			}
+			for _, l := range sv.Rules {
+				if l.Text != text || !routes.Resolvable(l.Kind) {
+					continue
+				}
+				if l.Builtin {
+					return x.change(ctx, func(s *settings.Settings) { s.Routing.SetResolve(id, text, on) })
+				}
+				old := l.User(sv)
+				next := old
+				next.Resolve = on
+				if err := x.change(ctx, func(s *settings.Settings) { s.Rules = routes.Edit(s.Rules, old, next) }); err != nil {
+					return err
+				}
+				x.reroute(ctx, next, next.Route)
+				return nil
+			}
+		}
+	}
+	return errors.New(i18n.T("没有这条规则", "No such rule"))
 }
 
 // reroute closes the open connections r matches that go elsewhere than the

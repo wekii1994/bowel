@@ -14,29 +14,29 @@ import (
 // machineKeys are the settings an exported configuration leaves out and an
 // imported one leaves alone. Every other key travels.
 var machineKeys = []string{
-	"systemProxy", "tun", "paused", "gateway", "gatewayAuto", "gatewayAutoLan",
+	"systemProxy", "tun", "paused", "gateway", "gatewayAuto", "gatewayAutoLan", "gatewayDevices",
 	"mixedPort", "allowLan", "httpPort", "socksPort", "extraPorts", "authentication", "lanAllowedIps",
 	"interface", "tunDevice",
 	"devNetOff", "devNetOffScenarios", "devNetExtra",
 	"extController", "extSecret",
-	"mcpPolicy", "tailnet",
+	"mcpPolicy", "tailnet", "toggleShortcut", "skinStill",
 }
 
 // portableKeys are the settings that travel. A new setting belongs in one
 // of the two lists, and takeMachine must agree: TestEveryKeyIsClassified
 // fails until it does.
 var portableKeys = []string{
-	"language", "accent", "appearance", "borders", "skin",
+	"language", "accent", "appearance", "borders", "skin", "heroRoute",
 	"mode", "bypass", "logLevel", "testUrl", "downloadUrl",
 	"routeTargets", "rules", "routing", "importedRouting", "commonRegions",
 	"startHidden", "traySpeed", "traySpeedTwoLines",
 	"ipv6", "unifiedDelay", "tcpConcurrent", "findProcess",
 	"keepAliveInterval", "disableKeepAlive", "fingerprint",
 	"urlTestInterval", "urlTestTolerance", "healthInterval",
-	"dns", "dnsMode", "nameservers", "defaultNameservers", "fallback", "proxyNameservers", "directNameservers",
+	"dns", "dnsMode", "nameservers", "defaultNameservers", "fallback", "proxyNameservers", "proxyNameserverPolicy", "directNameservers",
 	"nameserverPolicy", "fakeIpRange", "fakeIpFilter", "hosts", "respectRules", "useHosts",
 	"useSystemHosts", "preferH3",
-	"tunStack", "strictRoute", "tunMtu", "autoDetectInterface", "dnsHijack", "endpointIndependentNat", "tunKeepSystemDns",
+	"tunStack", "strictRoute", "tunMtu", "autoDetectInterface", "dnsHijack", "endpointIndependentNat", "blockStun", "tunKeepSystemDns",
 	"sniff", "sniffHttp", "sniffTls", "sniffQuic", "sniffOverride", "sniffForceDnsMapping",
 	"sniffParsePureIp", "sniffSkip",
 	"geoAutoUpdate", "geoUpdateInterval", "geoipUrl", "geositeUrl", "mmdbUrl",

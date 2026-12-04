@@ -94,7 +94,7 @@ func (a *App) nodeLists(all []routes.Route) (scopes, orders map[string][]string)
 func inScope(q routes.Policy, name, provider, country string) bool {
 	return q.FromProvider(provider) &&
 		(len(q.Regions) == 0 || slices.Contains(q.Regions, country)) &&
-		(len(q.Nodes) == 0 || slices.Contains(q.Nodes, name))
+		q.PicksAllow(name)
 }
 
 // wanted is what route r's selector should be on.
@@ -239,6 +239,28 @@ func nodeInScope(q routes.Policy, n NodeView) bool {
 	return inScope(q, n.Name, n.Provider, country)
 }
 
+// scopeMiss is why range q leaves node n out: the first of its filters that
+// does, in the order the range's rows show them ("region", "provider", then
+// for the nodes picked by hand "node" when n isn't picked, or "except" when
+// it is and the picks are left out), or "" when n is in the range.
+func scopeMiss(q routes.Policy, n NodeView) string {
+	country := ""
+	if n.Where.Place != nil {
+		country = n.Where.Place.Country
+	}
+	switch {
+	case len(q.Regions) > 0 && !slices.Contains(q.Regions, country):
+		return "region"
+	case !q.FromProvider(n.Provider):
+		return "provider"
+	case !q.PicksAllow(n.Name) && q.ExceptNodes:
+		return "except"
+	case !q.PicksAllow(n.Name):
+		return "node"
+	}
+	return ""
+}
+
 // scopeWord is a range in words: its regions, its providers, then how
 // many nodes were picked by hand.
 func scopeWord(q routes.Policy, provName func(string) string) string {
@@ -260,7 +282,11 @@ func scopeWord(q routes.Policy, provName func(string) string) string {
 		}
 	}
 	if n := len(q.Nodes); n > 0 {
-		add(fmt.Sprintf(i18n.T("%d 个节点", "%d nodes"), n))
+		if q.ExceptNodes {
+			add(fmt.Sprintf(i18n.T("排除 %d 个节点", "exclude %d nodes"), n))
+		} else {
+			add(fmt.Sprintf(i18n.T("%d 个节点", "%d nodes"), n))
+		}
 	}
 	return out
 }

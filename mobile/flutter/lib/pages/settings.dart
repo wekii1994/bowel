@@ -7,14 +7,19 @@ import '../app/i18n.dart';
 import '../app/shell.dart';
 import '../app/state.dart';
 import '../ui/atoms.dart';
+import '../ui/focus.dart';
 import '../ui/skin.dart';
 import '../ui/skin_data.dart';
 import 'frame.dart';
+import 'keep_alive.dart';
+import 'lan.dart';
 import 'options.dart';
+import 'receive.dart';
 import 'routing.dart';
 import 'rows.dart';
 import 'sheet.dart';
 import 'tailnet.dart';
+import 'webdav.dart';
 
 /// 设置, with its own stack of pages: swiping back stays in this tab, and the
 /// system tab bar stays over them.
@@ -50,9 +55,15 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Navigator(
-      key: widget.app.settingsNav,
-      onGenerateRoute: (_) => routeOf(_SettingsHome(app: widget.app)),
+    // A focused row stands out past the page's sides; a page sliding in
+    // shows no further out than that.
+    return ClipRect(
+      clipper: const SideRoomClip(),
+      child: Navigator(
+        key: widget.app.settingsNav,
+        clipBehavior: Clip.none,
+        onGenerateRoute: (_) => routeOf(_SettingsHome(app: widget.app)),
+      ),
     );
   }
 }
@@ -311,13 +322,19 @@ class _SettingsHomeState extends State<_SettingsHome> {
           child: ListPage(
             title: tr('设置', 'Settings'),
             marginTop: 0,
-            list: (bottom) => ListView(padding: EdgeInsets.only(bottom: bottom), children: [
+            list: (bottom) => ListView(padding: EdgeInsets.only(bottom: bottom), clipBehavior: Clip.none, children: [
+              // A TV's remote is slow to type with: a phone's browser does that.
+              if (Shell.instance.tv)
+                section(l, tr('手机', 'Phone'), top: 8, [
+                  navRow(l, tr('在手机上设置', 'Set up from a phone'), '', sub: tr('用手机浏览器添加 Provider、规则，改 Tailscale 和内核选项', "Add Providers and rules, and change Tailscale and core options, in a phone's browser"), onTap: () => phoneSettingsSheet(app)),
+                ]),
               section(l, tr('接管', 'Connection'), top: 8, [
                 toggleRow(l, 'VPN', app.on, app.toggleTake, sub: app.on ? tr('生效中', 'Active') : tr('已关闭', 'Off')),
                 if (android) ...[
-                  navRow(l, tr('不走 bowel 的 App', 'Apps that skip bowel'), out == 0 ? tr('无', 'None') : tr('{0} 个', '{0}', [out]), sub: tr('排除列表：这些 App 直接联网，不经过 VPN', 'Exclusion list: these apps connect directly, outside the VPN'), onTap: () => pushPage(context, AppsPage(app: app))),
-                  navRow(l, tr('始终开启 VPN', 'Always-on VPN'), tr('系统设置', 'System Settings'), sub: tr('系统级，开机即接管', 'System-wide, on from startup'), onTap: Shell.instance.openVPNSettings),
+                  navRow(l, tr('不走 Bowel 的 App', 'Apps that skip Bowel'), out == 0 ? tr('无', 'None') : tr('{0} 个', '{0}', [out]), sub: tr('排除列表：这些 App 直接联网，不经过 VPN', 'Exclusion list: these apps connect directly, outside the VPN'), onTap: () => pushPage(context, AppsPage(app: app))),
+                  navRow(l, tr('后台保活', 'Keep running in background'), app.keepAlive?.batteryExempt == false ? tr('需要设置', 'Needs setup') : '', sub: tr('电池优化、自启动、始终开启 VPN', 'Battery optimization, autostart, always-on VPN'), onTap: () => pushPage(context, KeepAlivePage(app: app))),
                   navRow(l, 'Tailscale', '', sub: tr('不用官方 App 访问 tailnet', 'Reach your tailnet without the Tailscale app'), onTap: () => pushPage(context, TailnetPage(app: app))),
+                  navRow(l, tr('局域网', 'LAN'), app.lan > 0 ? tr('已开启', 'On') : '', sub: tr('让同一网络里的电脑把手机当代理用', 'Lets computers on the same network use the phone as their proxy'), onTap: () => pushPage(context, LanPage(app: app))),
                 ] else
                   toggleRow(l, tr('断线后自动接管', 'Reconnect automatically'), app.vpnOnDemand, () => app.setOnDemand(!app.vpnOnDemand), sub: tr('网络恢复或切换后自动重连，下次开启 VPN 时生效', 'Reconnects when the network returns or changes. Applies the next time VPN turns on.')),
               ]),
@@ -326,16 +343,22 @@ class _SettingsHomeState extends State<_SettingsHome> {
                 _appearance(l),
                 navRow(l, tr('边框', 'Borders'), app.twisted ? tr('弯曲', 'Twisted') : tr('笔直', 'Straight'), onTap: () => pickSheet<bool>(app, tr('边框', 'Borders'), [PickOption(false, tr('笔直', 'Straight')), PickOption(true, tr('弯曲', 'Twisted'))], app.setTwisted, value: app.twisted)),
                 _accents(l),
+                // only Christmas moves on the phone
+                if (app.skin == 'christmas')
+                  toggleRow(l, tr('皮肤动效', 'Skin motion'), !app.skinStill, () => app.setSkinStill(!app.skinStill), sub: tr('飘雪、闪烁的彩灯这类会动的装饰；关掉后静止不动，不再占用 CPU', 'Decorations that move, as falling snow and twinkling lights; off, they hold still and use no CPU')),
                 _pageScale(context, l),
               ]),
               section(l, tr('路由与规则', 'Routes and rules'), [
                 navRow(l, tr('路由组', 'Route groups'), tr('{0} 个', '{0}', [app.ruleTargets.length]), onTap: () => pushPage(context, RoutesPage(app: app))),
                 navRow(l, tr('我的规则', 'My rules'), app.imported != null ? tr('已暂停', 'Paused') : tr('{0} 条', '{0}', [app.userRules]), sub: app.appRules ? tr('让某个域名、关键词、IP 段或 App 走指定路由', 'Send a domain, keyword, IP range or app through a chosen route') : tr('让某个域名、关键词或 IP 段走指定路由', 'Send a domain, keyword or IP range through a chosen route'), onTap: () => pushPage(context, MyRulesPage(app: app))),
               ]),
+              section(l, tr('备份与恢复', 'Backup and restore'), [
+                navRow(l, tr('备份与恢复', 'Backup and restore'), '', onTap: () => pushPage(context, WebdavPage(app: app))),
+              ]),
               section(l, tr('通用', 'General'), [
                 navRow(l, tr('语言', 'Language'), languageNames[language]!, onTap: () => pickSheet<String>(app, tr('语言', 'Language'), [for (final c in languages) PickOption(c, languageNames[c]!)], app.setLanguage, value: language)),
                 navRow(l, tr('内核选项', 'Core options'), app.coreText, onTap: () => pushPage(context, OptionsPage(app: app))),
-                if (app.update != null) navRow(l, tr('新版本 {0}', 'Version {0}', [app.update!.version]), tr('去下载', 'Download'), dot: l.accent, onTap: app.openUpdate),
+                if (app.update != null) navRow(l, tr('新版本 {0}', 'Version {0}', [app.update!.version]), app.updateOpening ? tr('正在检查…', 'Checking…') : tr('去下载', 'Download'), dot: l.accent, onTap: app.openUpdate),
                 if (app.appVersion.isNotEmpty) navRow(l, tr('检查更新', 'Check for updates'), app.updateChecking ? tr('正在检查…', 'Checking…') : '', onTap: () => app.checkUpdate(manual: true)),
                 navRow(l, tr('关于与开源许可', 'About and licenses'), app.versionText, onTap: () => pushPage(context, AboutPage(app: app))),
               ]),

@@ -12,6 +12,20 @@ package main
 // agent ran it (internal/cli sees the agent's environment), and then the
 // policy holds as on mcp.sock. That is a guard rail, not a wall: a program
 // of this user that wants round it can also write settings.json.
+//
+// The environment does not always come along: `docker exec` runs a command
+// with the container's, and `ssh` with the server's, so an agent that
+// reaches bowel that way reads as the user. The policy is what keeps that
+// from mattering most, so loosening it takes more than a command on
+// cli.sock: the person typing the confirmation at a terminal, which the
+// command says with update_settings' confirmed (policyChange).
+//
+// In a container every command comes through `docker exec`, so there the
+// user is who has a terminal: a command whose stdin is no person's
+// terminal (internal/cli's atTerminal: none, or the 0×0 one of an agent's
+// `docker exec -t`) is unattended, and its changes follow the policy as an
+// agent's do. The user's `docker exec -it`, and so `bowel tui`, are still
+// the user's.
 
 import (
 	"context"
@@ -34,9 +48,20 @@ import (
 	"github.com/oboo/moho/internal/routes"
 )
 
-// cliSocket is where the app serves the command line, beside mcp.sock.
-func cliSocket(dataDir string) string {
-	p := filepath.Join(dataDir, "cli.sock")
+// cliSocket is where the app serves the command line, beside mcp.sock
+// (app_socket.go).
+func cliSocket(dataDir string) string { return cliSocketIn(socketDir(dataDir), dataDir) }
+
+// olderCLISocket is where bowel 0.4.9 and before served it, "" when that
+// is cliSocket.
+func olderCLISocket(dataDir string) string {
+	return olderSocket(cliSocket(dataDir), cliSocketIn(dataDir, dataDir))
+}
+
+// cliSocketIn is cli.sock in the folder dir, or, when that path is too
+// long for a unix socket, in the temporary folder.
+func cliSocketIn(dir, dataDir string) string {
+	p := filepath.Join(dir, "cli.sock")
 	if len(p) < 100 {
 		return p
 	}
@@ -48,11 +73,35 @@ func cliSocket(dataDir string) string {
 // isLocal says the session is the user's own command, not an agent's.
 func isLocal(s *mcp.Session) bool { return s != nil && s.Get("local") == true }
 
+// cliSessionIs is who a session on cli.sock is, from what its initialize
+// says: an agent by its environment, unattended (a command in a container
+// with no person's terminal, which may be an agent's), or the user. A
+// command older than terminal says none, and in a container is unattended.
+func cliSessionIs(agent string, terminal *bool, container bool) string {
+	switch {
+	case agent != "":
+		return "agent"
+	case container && (terminal == nil || !*terminal):
+		return "unattended"
+	}
+	return "user"
+}
+
+// unattendedNote is err with why an unattended command (cliSessionIs) is
+// refused what the user's would not be.
+func unattendedNote(s *mcp.Session, err error) error {
+	if err == nil || s == nil || s.Get("unattended") != true {
+		return err
+	}
+	return fmt.Errorf("%s %w", i18n.T("没有终端的 `docker exec` 命令算作 agent 的命令，因为 Bowel 分不清是谁运行的。用户可以在自己的终端里用 `docker exec -it` 运行；agent 不行。",
+		"A command through `docker exec` with no terminal counts as an agent's, since Bowel can't tell who ran it. The user can run it at their own terminal with `docker exec -it`; an agent can't."), err)
+}
+
 // cliServer is mcpServer with the command line's own tools, for sessions
 // that are the user's unless they say an agent runs them.
 func (a *App) cliServer() *mcp.Server {
 	srv := a.mcpServer()
-	srv.Name, srv.Title, srv.Instructions = "bowel-cli", "bowel CLI", ""
+	srv.Name, srv.Title, srv.Instructions = "bowel-cli", "Bowel CLI", ""
 	for i, t := range srv.Tools {
 		if t.Name == "list_connections" || t.Name == "get_logs" {
 			run := t.Run
@@ -66,11 +115,15 @@ func (a *App) cliServer() *mcp.Server {
 	srv.Tools = append(srv.Tools, a.healthTool()) // app_container.go
 	srv.OnInit = func(s *mcp.Session, params json.RawMessage) {
 		var p struct {
-			Agent string `json:"agent"`
+			Agent    string `json:"agent"`
+			Terminal *bool  `json:"terminal"`
 		}
 		_ = json.Unmarshal(params, &p)
-		if p.Agent == "" {
+		switch cliSessionIs(p.Agent, p.Terminal, inContainer()) {
+		case "user":
 			s.Set("local", true)
+		case "unattended":
+			s.Set("unattended", true)
 		}
 	}
 	return srv
@@ -108,61 +161,6 @@ func (a *App) findProvider(s string) (provider.Provider, error) {
 func (a *App) cliTools() []mcp.Tool {
 	return []mcp.Tool{
 		{
-			Name: "provider_add", Title: "Add a provider",
-			Description: "Adds a provider: a subscription URL or a node link (source), or a file on this machine (file, an absolute path).",
-			Input:       obj(map[string]any{"source": str("A subscription URL or a node link."), "file": str("An absolute path.")}),
-			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
-				var p struct{ Source, File string }
-				if err := mcp.Args(raw, &p); err != nil {
-					return nil, err
-				}
-				if (p.Source == "") == (p.File == "") {
-					return nil, errors.New("give source or file")
-				}
-				var v ProviderView
-				err := a.change(ctx, s, words{"添加 Provider", "Add Provider"}, p.Source+p.File, func() error {
-					done := a.begin("add")
-					defer done()
-					var pv provider.Provider
-					var err error
-					if p.File != "" {
-						pv, err = a.providers.AddFile(p.File)
-					} else {
-						pv, err = a.providers.Add(ctx, a.http, p.Source)
-					}
-					if err != nil {
-						return err
-					}
-					v, err = a.afterProviderAdded(pv)
-					return err
-				})
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{"provider": v}, nil
-			},
-		},
-		{
-			Name: "provider_remove", Title: "Remove a provider", Destructive: true,
-			Description: "Removes a provider, by id or name, and its nodes with it.",
-			Input:       obj(map[string]any{"id": str("A provider's id or name.")}, "id"),
-			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
-				var p struct{ ID string }
-				if err := mcp.Args(raw, &p); err != nil {
-					return nil, err
-				}
-				pv, err := a.findProvider(p.ID)
-				if err != nil {
-					return nil, err
-				}
-				err = a.change(ctx, s, words{"删除 Provider", "Remove Provider"}, pv.Name, func() error { return a.deleteProvider(pv.ID) })
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{"removed": a.providerView(pv)}, nil
-			},
-		},
-		{
 			Name: "provider_enable", Title: "Turn a provider on or off",
 			Description: "Turns a provider on or off, by id or name: off, its nodes are not used.",
 			Input:       obj(map[string]any{"id": str("A provider's id or name."), "enabled": map[string]any{"type": "boolean"}}, "id", "enabled"),
@@ -190,7 +188,7 @@ func (a *App) cliTools() []mcp.Tool {
 		},
 		{
 			Name: "list_nodes", Title: "Nodes on a route",
-			Description: "The nodes with their delays on a route's test target, the node the route uses, and the providers' names. With test, the delays are measured first. refusedBySite marks a failed test the site answered by turning the node away.",
+			Description: "The nodes with their delays on a route's test target, the node the route uses, and the providers' names. With test, the delays are measured first. namesUnresolved lists the providers most of whose failed nodes' names did not resolve: their names may need the provider's own DNS (the proxyServerNameserverPolicy setting, or proxyNameservers). refusedBySite marks a failed test the site answered by turning the node away; error, why another failed test failed, once known: dns, the server's name did not resolve; tcp, it resolved and the node did not answer.",
 			Input:       obj(map[string]any{"route": str("A route's id."), "test": map[string]any{"type": "boolean"}}),
 			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
 				var p struct {
@@ -216,90 +214,27 @@ func (a *App) cliTools() []mcp.Tool {
 						out["error"] = err.Error()
 					}
 				}
-				snap := a.snapshot()
+				// Failed tests say why: lookups of their names that stand are
+				// quick, and new ones are given a few seconds.
+				snap := a.testedSnapshot(ctx, r.ID)
 				for _, rv := range snap.Routes {
 					if rv.ID == r.ID {
 						out["current"], out["auto"] = rv.Node, rv.Auto
 					}
 				}
 				names := map[string]string{}
+				var unresolved []string
 				for _, pv := range snap.Providers {
 					names[pv.ID] = pv.Name
+					if pv.Enabled && pv.NamesUnresolved {
+						unresolved = append(unresolved, pv.ID)
+					}
 				}
 				out["nodes"], out["providers"] = mcpNodes(snap, r.ID), names
+				if unresolved != nil {
+					out["namesUnresolved"] = unresolved
+				}
 				return out, nil
-			},
-		},
-		{
-			Name: "set_gateway", Title: "Set gateway mode", Destructive: true,
-			Description: "Turns gateway mode on or off: this machine as the LAN's gateway. On turns TUN and the takeover on too.",
-			Input:       obj(map[string]any{"enabled": map[string]any{"type": "boolean"}}, "enabled"),
-			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
-				var p struct{ Enabled bool }
-				if err := mcp.Args(raw, &p); err != nil {
-					return nil, err
-				}
-				old := a.settings.Get().Gateway
-				if old != p.Enabled {
-					err := a.change(ctx, s, words{"更改网关模式", "Change gateway mode"}, fmt.Sprintf("gateway: %v → %v", old, p.Enabled),
-						func() error { return a.setGateway(p.Enabled) })
-					if err != nil {
-						return nil, err
-					}
-				}
-				return map[string]any{"changed": old != p.Enabled, "takeover": a.snapshot().Takeover}, nil
-			},
-		},
-		{
-			Name: "set_gateway_auto", Title: "Hand out the LAN's addresses", Destructive: true,
-			Description: "The gateway's second step. Enabled: bowel becomes the LAN's DHCP server, so every device uses this machine as its router and DNS by itself. It refuses while another DHCP server answers on the LAN (the router's must be turned off first; check_dhcp says who answers), and while this machine's own address comes from DHCP (.takeover.gateway.dhcp is true): it needs a fixed address set on the machine itself, which is the user's to do. Disabled: back to manual, where devices are pointed at the gateway one by one; devices that got their address here lose their way out until another DHCP server is on again.",
-			Input:       obj(map[string]any{"enabled": map[string]any{"type": "boolean"}}, "enabled"),
-			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
-				var p struct{ Enabled bool }
-				if err := mcp.Args(raw, &p); err != nil {
-					return nil, err
-				}
-				a.auto.mu.Lock()
-				old := a.settings.Get().GatewayAuto
-				// Manual also cancels the current enable before it saves the
-				// setting, even if a superseded request cleared the UI busy flag.
-				if !p.Enabled && a.auto.enabling {
-					old = true
-				}
-				a.auto.mu.Unlock()
-				if old != p.Enabled {
-					err := a.change(ctx, s, words{"更改网关的地址分配", "Change the gateway's handing out of addresses"}, fmt.Sprintf("gatewayAuto: %v → %v", old, p.Enabled),
-						func() error { return a.setGatewayAuto(p.Enabled) })
-					if err != nil {
-						return nil, err
-					}
-				}
-				return map[string]any{"changed": old != p.Enabled, "gateway": a.snapshot().Takeover.Gateway}, nil
-			},
-		},
-		{
-			Name: "check_dhcp", Title: "Check the LAN for DHCP servers",
-			Description: "Asks the LAN who hands out addresses, as a device that just joined would (it takes none), and returns the servers that answered. Takes a few seconds. An empty list means bowel may become the DHCP server (set_gateway_auto).",
-			Input:       obj(map[string]any{}),
-			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
-				if _, err := a.checkDHCP(); err != nil {
-					return nil, err
-				}
-				g := a.snapshot().Takeover.Gateway
-				return map[string]any{"servers": g.Auto.Servers, "gateway": g}, nil
-			},
-		},
-		{
-			Name: "list_devices", Title: "List the devices that use the gateway", ReadOnly: true,
-			Description: "The other devices on the LAN that go out through this machine: address, name, whether each got its address from bowel (auto) or was pointed here by hand (manual), whether it is online, its open connections and when it came and went.",
-			Input:       obj(map[string]any{}),
-			Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
-				snap := a.snapshot()
-				devs := snap.Devices
-				if devs == nil {
-					devs = []DeviceView{}
-				}
-				return map[string]any{"devices": devs, "gateway": snap.Takeover.Gateway}, nil
 			},
 		},
 		{
@@ -392,10 +327,10 @@ func (a *App) cliTools() []mcp.Tool {
 			},
 		},
 		{
-			Name: "stop", Title: "Quit bowel", Destructive: true,
+			Name: "stop", Title: "Quit Bowel", Destructive: true,
 			Description: "Quits bowel: the system proxy and the gateway go back as they were, and the core ends.",
 			Run: func(ctx context.Context, s *mcp.Session, _ json.RawMessage) (any, error) {
-				err := a.change(ctx, s, words{"退出 bowel", "Quit bowel"}, "bowel", func() error {
+				err := a.change(ctx, s, words{"退出 Bowel", "Quit Bowel"}, "Bowel", func() error {
 					// After the answer has gone: quitting closes this socket.
 					time.AfterFunc(200*time.Millisecond, a.quit)
 					return nil
@@ -414,7 +349,7 @@ func (a *App) cliTools() []mcp.Tool {
 // an agent's to run, whatever the policy.
 func userOnly(s *mcp.Session, path string) error {
 	if !isLocal(s) {
-		return errors.New(i18n.T("导出和导入配置只能由用户自己操作", "Only the user can export or import the configuration"))
+		return unattendedNote(s, errors.New(i18n.T("导出和导入配置只能由用户自己操作", "Only the user can export or import the configuration")))
 	}
 	if !filepath.IsAbs(path) {
 		return errors.New("path must be absolute")
@@ -445,6 +380,7 @@ var cliStop context.CancelFunc
 func (a *App) startCLI() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cliStop = cancel
+	dropOlderSocket(olderCLISocket(a.dataDir))
 	l, err := mcp.Listen(cliSocket(a.dataDir))
 	if err != nil {
 		log.Println("cli:", err)

@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/oboo/moho/internal/backup"
+	"github.com/oboo/moho/internal/configmerge"
 	"github.com/oboo/moho/internal/i18n"
 	"github.com/oboo/moho/internal/provider"
 	"github.com/oboo/moho/internal/routes"
@@ -79,13 +81,77 @@ func coreHas(a *App, name string) bool {
 	return false
 }
 
+// TestConfigImportMerge: a merge brings in only the Providers and rule sets
+// this machine lacks, leaving its own alone and its settings as they are; an
+// overwrite replaces them.
+func TestConfigImportMerge(t *testing.T) {
+	a, _ := routingApp(t, nil)
+	fileID := withBackupState(t, a)
+	if err := a.applyConfig(); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "c."+backup.Ext)
+	if err := a.exportConfig(file, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Since: the file's Provider gone, one of this machine's own added, and
+	// settings the file would not bring back.
+	if err := a.providers.Delete(fileID); err != nil {
+		t.Fatal(err)
+	}
+	mine, err := a.providers.Add(context.Background(), nil, "trojan://pw@local.example:443#local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.settings.Update(func(s *settings.Settings) { s.LogLevel = "debug" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyConfig(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.importConfigMode(file, "", configmerge.Compatible); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, p := range a.providers.List() {
+		ids[p.ID] = true
+	}
+	if !ids[mine.ID] || !ids[fileID] {
+		t.Fatalf("the merge left %v, want both the local and the file's Provider", ids)
+	}
+	if s := a.settings.Get(); s.LogLevel != "debug" {
+		t.Fatalf("the merge changed a setting: log level %q", s.LogLevel)
+	}
+	if !coreHas(a, "local") || !coreHas(a, "one") {
+		t.Fatal("the core does not run on both Providers after the merge")
+	}
+
+	if err := a.importConfigMode(file, "", configmerge.Overwrite); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range a.providers.List() {
+		if p.ID == mine.ID {
+			t.Fatal("the overwrite kept this machine's own Provider")
+		}
+	}
+	if s := a.settings.Get(); s.LogLevel != "warning" {
+		t.Fatalf("the overwrite did not bring the file's setting back: %q", s.LogLevel)
+	}
+}
+
 // TestConfigExportImport: with the real core, what is exported comes back
 // on import, whatever was changed since, except the settings of the
 // machine, which stay as they are; the core runs on it; and the import can
 // be undone.
 func TestConfigExportImport(t *testing.T) {
-	a, _ := routingApp(t, nil)
+	a, nodes := routingApp(t, nil)
 	id := withBackupState(t, a)
+	jp := nodes["JP"].Name
+	changeRouting(t, a, func(p *routes.Plan) {
+		p.ChangePolicy("ai", func(q *routes.Policy) { q.Nodes, q.ExceptNodes = []string{jp}, true })
+	})
 	if err := a.applyConfig(); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +181,9 @@ func TestConfigExportImport(t *testing.T) {
 	}
 
 	other := changeSince(t, a, id)
+	changeRouting(t, a, func(p *routes.Plan) {
+		p.ChangePolicy("ai", func(q *routes.Policy) { q.Nodes, q.ExceptNodes = nil, false })
+	})
 	if err := a.applyConfig(); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +205,9 @@ func TestConfigExportImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := a.settings.Get()
+	if q := s.Routing.Policy("ai"); !q.ExceptNodes || len(q.Nodes) != 1 || q.Nodes[0] != jp {
+		t.Errorf("node exclusion did not come back: %+v", q)
+	}
 	if len(s.Rules) != 1 || s.Rules[0].Value != "kept.example" || s.LogLevel != "warning" || s.TestURL != "https://kept.example/204" {
 		t.Errorf("what travels did not come back: %+v %s %s", s.Rules, s.LogLevel, s.TestURL)
 	}
@@ -164,7 +236,9 @@ func TestConfigExportImport(t *testing.T) {
 	if !a.canUndoImport() || !a.snapshot().CanUndoImport {
 		t.Fatal("nothing to undo after an import")
 	}
-	if fi, err := os.Stat(a.undoImportPath()); err != nil || fi.Mode().Perm()&0o077 != 0 {
+	// Windows has no mode bits: Go reports any file that isn't read-only
+	// as 0666, so only Unix can show the file is the owner's alone.
+	if fi, err := os.Stat(a.undoImportPath()); err != nil || fi.Mode().Perm()&0o077 != 0 && runtime.GOOS != "windows" {
 		t.Errorf("what the import replaced: %v %v", fi, err)
 	}
 

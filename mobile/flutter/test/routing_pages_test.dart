@@ -60,6 +60,7 @@ Map _group(String id, String name, List<Map> services, {bool direct = false, boo
       'movable': !const {'default', 'direct', 'reject'}.contains(id),
       'chooses': !const {'default', 'direct', 'reject'}.contains(id),
       'lockable': !const {'default', 'direct', 'reject'}.contains(id),
+      'pointless': id == 'default',
       'locked': id == 'ai' && _aiLocked,
       'mode': mode,
       'regions': <String>[],
@@ -81,6 +82,10 @@ bool _aiLocked = false;
 /// Whether the bridge offers rules for apps, as on Android from 10.
 bool _appKind = false;
 
+/// The range of AI 服务's 自动最快, and the nodes beside the two everyone has.
+Map _aiRange = {};
+List<Map> _moreNodes = [];
+
 /// The rules of AI 服务's 我的规则.
 List<Map> _myAiRules = [];
 
@@ -97,11 +102,14 @@ Map _appRule(String id) => {'text': 'PROCESS-NAME,$id', 'kind': 'app', 'kindName
 Map _routing() => {
       'groups': [
         _group('default', '默认', [_service('mine:default', '我的规则', mine: true)]),
-        _group('ai', 'AI 服务', direct: _aiDirect, [
-          {..._service('mine:ai', '我的规则', mine: true), 'rules': _myAiRules},
-          _service('openai', 'OpenAI', builtin: true, rules: ['openai.com', 'chatgpt.com', 'oaistatic.com']),
-          _service('work', '工作', rules: ['work.example.com']),
-        ]),
+        {
+          ..._group('ai', 'AI 服务', direct: _aiDirect, [
+            {..._service('mine:ai', '我的规则', mine: true), 'rules': _myAiRules},
+            _service('openai', 'OpenAI', builtin: true, rules: ['openai.com', 'chatgpt.com', 'oaistatic.com']),
+            _service('work', '工作', rules: ['work.example.com']),
+          ]),
+          ..._aiRange,
+        },
         _group('solo', '单项', [_service('mine:solo', '我的规则', mine: true), _service('only', '唯一', rules: ['only.example.com'])]),
         _group('direct', '直连', [_service('mine:direct', '我的规则', mine: true), ..._sets], direct: true),
         _group('reject', '拦截', [_service('mine:reject', '我的规则', mine: true), _service('ads', '广告', builtin: true, off: true, rules: ['ads.example.com'])], direct: true, reject: true),
@@ -109,6 +117,7 @@ Map _routing() => {
       'nodes': [
         {'name': 'a|东京 01', 'display': '东京 01', 'provider': 'P1', 'providerId': 'p1', 'country': 'JP', 'flag': 'jp', 'delay': 80},
         {'name': 'b|香港 02', 'display': '香港 02', 'provider': 'P2', 'providerId': 'p2', 'country': 'HK', 'flag': 'hk', 'delay': -1},
+        ..._moreNodes,
       ],
       'regions': [
         {'code': 'JP', 'name': '东京', 'count': 1},
@@ -164,7 +173,7 @@ Map _checked(Map args) {
   return {'count': 4, 'skipped': 0, 'where': where, 'name': 'ChinaDNS', 'rules': _preview(4)};
 }
 
-void _fakeCore() {
+void _fakeCore({Map Function() routing = _routing, void Function(Map)? onRouteOp}) {
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('bowel/shell'), (call) async {
     return switch (call.method) {
       'pickFile' => '/cache/picked/1/ChinaDNS.yaml',
@@ -178,7 +187,7 @@ void _fakeCore() {
     final args = jsonDecode(call.arguments['payload'] as String) as Map;
     switch (method) {
       case 'routing':
-        return jsonEncode(_routing());
+        return jsonEncode(routing());
       case 'parseRule':
         if (args['kind'] == 'geo') return jsonEncode({'kindName': 'GeoSite 域名库', 'value': (args['text'] as String).toLowerCase()});
         final uri = Uri.tryParse(args['text'] as String);
@@ -199,6 +208,7 @@ void _fakeCore() {
       case 'routeOp':
         if ((args['op'] == 'addRule' || args['op'] == 'editRule') && _refuseWith != null) throw PlatformException(code: 'x', message: _refuseWith);
         _ops.add(args);
+        onRouteOp?.call(args);
         return 'null';
     }
     return 'null';
@@ -264,6 +274,8 @@ void main() {
     _aiDirect = false;
     _aiLocked = false;
     _appKind = false;
+    _aiRange = {};
+    _moreNodes = [];
     _myAiRules = [];
     _installed = [..._twoApps];
     language = 'zh';
@@ -271,6 +283,75 @@ void main() {
   });
 
   tearDown(() => language = 'zh');
+
+  testWidgets('Auto can exclude nodes while picking and All resets the node scope', (tester) async {
+    List<String> picks = [];
+    var except = false;
+    _fakeCore(routing: () {
+      final data = _routing();
+      final g = (data['groups'] as List).cast<Map>().firstWhere((g) => g['id'] == 'ai');
+      g['picks'] = picks;
+      g['picksExcept'] = except;
+      return data;
+    }, onRouteOp: (args) {
+      if (args.containsKey('pickNodes')) picks = (args['pickNodes'] as List).cast<String>();
+      if (args.containsKey('pickNodesExcept')) except = args['pickNodesExcept'] as bool;
+    });
+    final app = _app();
+    await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'ai')));
+    await _settle(tester);
+    final only = find.text('只用所选'), exclude = find.text('排除所选');
+    final sheet = find.byType(SheetHost);
+    Finder inSheet(Finder matching) => find.descendant(of: sheet, matching: matching);
+    final check = inSheet(find.byWidgetPredicate((w) => w is Ic && w.name == 'check'));
+    expect(only, findsNothing);
+    expect(exclude, findsNothing);
+
+    await tester.tap(find.text('挑选…'));
+    await _settle(tester);
+    expect(inSheet(only), findsOneWidget);
+    await tester.tap(inSheet(exclude));
+    await _settle(tester);
+    expect(_ops.last, {'op': 'setScope', 'id': 'ai', 'pickNodesExcept': true});
+
+    final tokyo = find.text('东京 01'), hongKong = find.text('香港 02');
+    expect(tester.getTopLeft(tokyo).dy, lessThan(tester.getTopLeft(hongKong).dy));
+    await tester.tap(tokyo);
+    await _settle(tester);
+    expect(_ops.last, {'op': 'setScope', 'id': 'ai', 'pickNodes': ['a|东京 01']});
+    expect(tester.widget<Text>(tokyo).style?.decoration, TextDecoration.lineThrough);
+    expect(check, findsNothing);
+
+    await tester.tap(inSheet(only));
+    await _settle(tester);
+    expect(tester.widget<Text>(tokyo).style?.decoration, TextDecoration.none);
+    expect(check, findsOneWidget);
+    await tester.tap(inSheet(exclude));
+    await _settle(tester);
+    app.closeSheet();
+    await _settle(tester);
+
+    const missing = '失效节点\u200b‹p1';
+    picks = [...picks, missing];
+    await app.refreshRouting();
+    await _settle(tester);
+    await tester.tap(find.text('已排除 2 个'));
+    await _settle(tester);
+    final stale = find.text('失效节点');
+    expect(find.text('已不存在的节点'), findsOneWidget);
+    expect(tester.widget<Text>(stale).style?.decoration, TextDecoration.lineThrough);
+    await tester.tap(stale);
+    await _settle(tester);
+    expect(_ops.last, {'op': 'setScope', 'id': 'ai', 'pickNodes': ['a|东京 01']});
+    app.closeSheet();
+    await _settle(tester);
+    expect(exclude, findsOneWidget);
+    await tester.tap(find.text('全部').first);
+    await _settle(tester);
+    expect(_ops.last, {'op': 'setScope', 'id': 'ai', 'pickNodes': [], 'pickNodesExcept': false});
+    expect(find.text('挑选…'), findsOneWidget);
+    expect(exclude, findsNothing);
+  });
 
   for (final lang in ['zh', 'en', 'ja', 'zh-Hant']) {
     testWidgets('$lang: the pages fit a narrow phone', (tester) async {
@@ -504,6 +585,17 @@ void main() {
     expect(find.byType(GroupPage), findsNothing);
   });
 
+  testWidgets('the default route shows last, under what the rules above missed, wherever the plan keeps it', (tester) async {
+    final app = _app();
+    await tester.pumpWidget(_host(app, RoutesPage(app: app)));
+    await _settle(tester);
+    // The bridge lists it first, as the template does (#346).
+    final def = tester.getTopLeft(find.text('默认')).dy;
+    expect(def, greaterThan(tester.getTopLeft(find.text('拦截')).dy));
+    expect(def, greaterThan(tester.getTopLeft(find.text('以上规则都没命中')).dy));
+    expect(tester.getTopLeft(find.text('AI 服务')).dy, lessThan(tester.getTopLeft(find.text('单项')).dy));
+  });
+
   testWidgets('the first group that can move has nowhere to go up, the last nowhere down', (tester) async {
     final app = _app();
     await tester.pumpWidget(_host(app, RoutesPage(app: app)));
@@ -569,7 +661,7 @@ void main() {
     for (final r in _dnsRules) {
       expect(find.text(r), findsOneWidget);
     }
-    expect(find.text('命中的流量走「单项」。优先级：你的规则 → 规则集 → 内置规则。'), findsOneWidget);
+    expect(find.text('命中的流量走「单项」。和这个路由组里的其他规则一样，按它在列表里的位置匹配：上面的路由组先匹配。'), findsOneWidget);
     await tester.tap(find.text('导入'));
     await _settle(tester);
     expect(called(), ['checkRuleSet', 'importRuleSet']);
@@ -706,6 +798,49 @@ void main() {
     expect(_setCalls.single.$2, containsPair('id', 'set1'));
   });
 
+  testWidgets('rule sets move up and down among the sets of their group, as they apply in that order', (tester) async {
+    _sets = [_ruleSet('set1', 'ChinaDNS'), _service('plain', '普通服务', rules: ['plain.example.com']), _ruleSet('set2', 'Other')];
+    final app = _app();
+    await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'direct')));
+    await _settle(tester);
+    // Only the sets have arrows; the service between them is skipped over.
+    expect(find.bySemanticsLabel('上移'), findsNWidgets(2));
+    expect(find.bySemanticsLabel('下移'), findsNWidgets(2));
+    await tester.tap(find.bySemanticsLabel('上移').first);
+    await tester.tap(find.bySemanticsLabel('下移').last);
+    await _settle(tester);
+    expect(_ops, isEmpty, reason: 'the first has nowhere up, the last nowhere down');
+    await tester.tap(find.bySemanticsLabel('下移').first);
+    await _settle(tester);
+    expect(_ops.single, {'op': 'moveRuleSet', 'id': 'set1', 'to': 'set2'});
+    _ops.clear();
+    await tester.tap(find.bySemanticsLabel('上移').last);
+    await _settle(tester);
+    expect(_ops.single, {'op': 'moveRuleSet', 'id': 'set2', 'to': 'set1'});
+  });
+
+  testWidgets('a lone rule set has no arrows', (tester) async {
+    _sets = [_ruleSet('set1', 'ChinaDNS')];
+    final app = _app();
+    await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'direct')));
+    await _settle(tester);
+    expect(find.bySemanticsLabel('上移'), findsNothing);
+    expect(find.bySemanticsLabel('下移'), findsNothing);
+  });
+
+  for (final lang in ['zh', 'en', 'ja', 'zh-Hant']) {
+    testWidgets('$lang: rule sets with arrows fit a narrow phone', (tester) async {
+      addTearDown(() => language = 'zh');
+      language = lang;
+      _sets = [_ruleSet('set1', '一个名字特别特别长的规则集 · 国内 DNS 与常用服务'), _ruleSet('set2', 'Another very long rule set name for testing')];
+      final app = _app();
+      await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'direct'), width: 320, height: 640));
+      await _settle(tester);
+      expect(find.bySemanticsLabel(tr('上移', 'Move up')), findsNWidgets(2));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('a rule set whose update failed keeps its rules and says so', (tester) async {
     _sets = [_ruleSet('set1', 'ChinaDNS', error: 'HTTP 404')];
     final app = _app();
@@ -837,6 +972,33 @@ void main() {
     expect(_ops.last, {'op': 'setDirect', 'id': 'ai', 'on': false});
   });
 
+  testWidgets('a ranged 自动最快 says how many nodes it leaves out and by what, as on the desktop', (tester) async {
+    _moreNodes = [
+      {'name': 'c|东京 02', 'display': '东京 02', 'provider': 'P2', 'providerId': 'p2', 'country': 'JP', 'flag': 'jp', 'delay': 90},
+    ];
+    Future<void> open() async {
+      final app = _app();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'ai')));
+      await _settle(tester);
+    }
+
+    await open();
+    expect(find.textContaining('范围外', skipOffstage: false), findsNothing, reason: 'every node is in range');
+    // 香港 02 is out by its region, 东京 02 by its Provider, though its region is in.
+    _aiRange = {'regions': ['JP'], 'providers': ['p1']};
+    await open();
+    expect(find.text('范围外还有 2 个节点：地区 1 · Provider 1', skipOffstage: false), findsOneWidget);
+    // Picked by hand, the region's other node is out by the picks.
+    _aiRange = {'regions': ['JP'], 'picks': ['a|东京 01']};
+    await open();
+    expect(find.text('范围外还有 2 个节点：地区 1 · 未勾选 1', skipOffstage: false), findsOneWidget);
+    // The picks left out instead: the one picked is what's out.
+    _aiRange = {'regions': ['JP'], 'picks': ['a|东京 01'], 'picksExcept': true};
+    await open();
+    expect(find.text('范围外还有 2 个节点：地区 1 · 已排除 1', skipOffstage: false), findsOneWidget);
+  });
+
   testWidgets('a route group can lock its exit, asked the first time, as on the desktop', (tester) async {
     final app = _app();
     for (final id in ['default', 'direct', 'reject']) {
@@ -853,7 +1015,7 @@ void main() {
     await _settle(tester);
     expect(_ops, isEmpty, reason: 'the first lock is asked first');
     expect(find.text('锁定「AI 服务」的出口'), findsOneWidget);
-    expect(find.textContaining('关闭 VPN 后 bowel 拦不住它'), findsOneWidget, reason: "it says what the phone can't do");
+    expect(find.textContaining('关闭 VPN 后 Bowel 拦不住它'), findsOneWidget, reason: "it says what the phone can't do");
     await tester.tap(find.text('锁定'));
     await _settle(tester);
     expect(_ops.last, {'op': 'setLocked', 'id': 'ai', 'on': true});
@@ -925,13 +1087,13 @@ void main() {
     expect(find.text('App 0'), findsOneWidget, reason: 'the list is there, shorter');
   });
 
-  testWidgets('a typed package bowel cannot see says the rule would not match, and still takes it', (tester) async {
+  testWidgets('a typed package Bowel cannot see says the rule would not match, and still takes it', (tester) async {
     _appKind = true;
     final app = _app();
     await openAppSheet(tester, app);
     await tester.enterText(find.byType(EditableText), _hidden);
     await _settle(tester);
-    expect(find.text('bowel 看不到这个 App：没装，或者系统对其他 App 隐藏了它。看不到时，这条规则不会生效。'), findsOneWidget);
+    expect(find.text('Bowel 看不到这个 App：没装，或者系统对其他 App 隐藏了它。看不到时，这条规则不会生效。'), findsOneWidget);
     expect(find.text('列表里没有这个包名，也可以照样添加。'), findsNothing);
     await tester.tap(find.text('添加').last);
     await _settle(tester);
@@ -979,10 +1141,10 @@ void main() {
     _appKind = true;
     final app = _app()..vpnExcluded = 'com.google.android.gm';
     await openAppSheet(tester, app);
-    expect(find.text('com.google.android.gm · 不走 bowel'), findsOneWidget);
+    expect(find.text('com.google.android.gm · 不走 Bowel'), findsOneWidget);
     await tester.tap(find.text('Gmail'));
     await _settle(tester);
-    final why = find.textContaining('Gmail 已设为不走 bowel');
+    final why = find.textContaining('Gmail 已设为不走 Bowel');
     expect(why, findsOneWidget);
     expect(tester.widget<EditableText>(find.byType(EditableText)).controller.text, isEmpty, reason: 'it is not picked');
     await tester.enterText(find.byType(EditableText), 'com.google.android.gm');
@@ -1001,11 +1163,11 @@ void main() {
     final app = _app()..vpnExcluded = 'com.google.android.gm';
     await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'ai', service: 'mine:ai')));
     await _settle(tester);
-    expect(find.text('应用 · 已设为不走 bowel，重新连接后规则不生效'), findsOneWidget, reason: 'only the one kept out');
+    expect(find.text('应用 · 已设为不走 Bowel，重新连接后规则不生效'), findsOneWidget, reason: 'only the one kept out');
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(_host(app, MyRulesPage(app: app)));
     await _settle(tester);
-    expect(find.text('应用 · AI 服务 · 已设为不走 bowel，重新连接后规则不生效'), findsOneWidget);
+    expect(find.text('应用 · AI 服务 · 已设为不走 Bowel，重新连接后规则不生效'), findsOneWidget);
     expect(find.text('应用 · AI 服务'), findsOneWidget);
   });
 
@@ -1042,5 +1204,24 @@ void main() {
     await _settle(tester);
     expect(find.widgetWithText(Chip, 'IP 段'), findsOneWidget, reason: 'the end of the kinds');
     expect(find.widgetWithText(Chip, '应用'), findsNothing);
+  });
+
+  testWidgets('a rule a group above takes all of says what takes it', (tester) async {
+    _myAiRules = [
+      {'text': 'DOMAIN-SUFFIX,api.example.com', 'kind': 'suffix', 'kindName': '域名后缀', 'value': 'api.example.com', 'shown': 'api.example.com', 'builtin': false, 'off': false, 'shadowed': '不会生效：上面「单项 / 唯一」的 *.example.com 先匹配'},
+      {'text': 'DOMAIN-SUFFIX,ok.example.org', 'kind': 'suffix', 'kindName': '域名后缀', 'value': 'ok.example.org', 'shown': 'ok.example.org', 'builtin': false, 'off': false},
+    ];
+    final app = _app();
+    await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'ai', service: 'mine:ai')));
+    await _settle(tester);
+    expect(find.text('不会生效：上面「单项 / 唯一」的 *.example.com 先匹配'), findsOneWidget, reason: 'only under the rule taken');
+  });
+
+  testWidgets('其他流量 takes no rule or service, and says why', (tester) async {
+    final app = _app();
+    await tester.pumpWidget(_host(app, GroupPage(app: app, id: 'default')));
+    await _settle(tester);
+    expect(find.textContaining('不能在这里加规则或服务'), findsOneWidget);
+    expect(find.text('添加服务'), findsNothing);
   });
 }
