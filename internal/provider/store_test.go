@@ -57,7 +57,7 @@ func TestSubscriptionLifecycle(t *testing.T) {
 			t.Error("no User-Agent")
 		}
 		w.Header().Set("Subscription-Userinfo", "upload=1; download=2; total=10; expire=1798732800")
-		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''%E6%9C%BA%E5%9C%BA%20A")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''%E6%9C%8D%E5%8A%A1%E5%95%86%20A")
 		_, _ = w.Write([]byte(body))
 	}))
 	defer srv.Close()
@@ -70,7 +70,7 @@ func TestSubscriptionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Name != "机场 A" || p.Kind != Subscription || p.Usage == nil || p.Usage.Total != 10 || !p.Enabled || p.AutoUpdate != 12 {
+	if p.Name != "服务商 A" || p.Kind != Subscription || p.Usage == nil || p.Usage.Total != 10 || !p.Enabled || p.AutoUpdate != 12 {
 		t.Fatalf("added %+v", p)
 	}
 	if b, _ := os.ReadFile(s.Path(p.ID)); string(b) != body {
@@ -93,6 +93,45 @@ func TestSubscriptionLifecycle(t *testing.T) {
 	}
 	if err := s.Delete(p.ID); err != nil || len(s.List()) != 0 {
 		t.Fatal("delete")
+	}
+}
+
+// TestUpdateReplacesTheFile: an update writes the new content beside the
+// old file and swaps it in, so the old file is never truncated or written
+// over in place. A reader that has the old file, or a crash halfway
+// through the write, still finds all of the old content.
+func TestUpdateReplacesTheFile(t *testing.T) {
+	old, body := "proxies:\n  - {name: a, type: direct}\n", "proxies:\n  - {name: a, type: direct}\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.Add(context.Background(), srv.Client(), srv.URL+"/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second name for the old file stands for a reader that has it.
+	held := filepath.Join(t.TempDir(), "held")
+	if err := os.Link(s.Path(p.ID), held); err != nil {
+		t.Fatal(err)
+	}
+	body = "proxies:\n  - {name: b, type: direct}\n"
+	if _, err := s.Update(context.Background(), srv.Client(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := s.Content(p.ID); string(b) != body {
+		t.Fatalf("content %q", b)
+	}
+	if b, _ := os.ReadFile(held); string(b) != old {
+		t.Fatalf("the old file was written over in place: %q", b)
+	}
+	if _, err := os.Stat(s.Path(p.ID) + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("the temporary file stayed: %v", err)
 	}
 }
 
@@ -336,7 +375,7 @@ func TestDownloadErrorLeavesTheLinkOut(t *testing.T) {
 
 	// A link that cannot be read at all is quoted by the error too.
 	bad := "https://sub.example/api/v1/sub?access_token=FAKETOKEN123\x7f"
-	if _, err := fetch(context.Background(), client, bad); err == nil {
+	if _, err := fetch(context.Background(), client, bad, DefaultUserAgent); err == nil {
 		t.Fatal("unreadable link: no error")
 	} else if strings.Contains(err.Error(), "FAKETOKEN123") {
 		t.Errorf("unreadable link shows the link: %s", err)

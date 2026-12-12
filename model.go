@@ -40,7 +40,10 @@ type RuleSetView struct {
 type Snapshot struct {
 	State State  `json:"state"`
 	Issue *Issue `json:"issue,omitempty"`
-	Core  Core   `json:"core"`
+	// More are the issues after Issue, in the order judged: the title
+	// bar's light lists them all when pressed.
+	More []*Issue `json:"more,omitempty"`
+	Core Core     `json:"core"`
 	// Mode is "rule", "global" or "direct".
 	Mode     string   `json:"mode"`
 	Takeover Takeover `json:"takeover"`
@@ -145,6 +148,7 @@ type Issue struct {
 type Core struct {
 	State   string `json:"state"` // stopped, starting, running, error
 	Version string `json:"version"`
+	Memory  int64  `json:"memory,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
 
@@ -429,16 +433,18 @@ type Usage struct {
 }
 
 type ProviderView struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	Kind       string    `json:"kind"`   // subscription, link, file
-	Source     string    `json:"source"` // masked URL or file path
-	Enabled    bool      `json:"enabled"`
-	AutoUpdate int       `json:"autoUpdate"` // hours, 0 never
-	UpdatedAt  time.Time `json:"updatedAt"`
-	Usage      *Usage    `json:"usage,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	Nodes      int       `json:"nodes"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`   // subscription, link, file
+	Source     string `json:"source"` // masked URL or file path
+	Enabled    bool   `json:"enabled"`
+	AutoUpdate int    `json:"autoUpdate"` // hours rounded up, 0 never
+	// AutoUpdateMinutes is the interval itself, in minutes; 0 never.
+	AutoUpdateMinutes int       `json:"autoUpdateMinutes"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+	Usage             *Usage    `json:"usage,omitempty"`
+	Error             string    `json:"error,omitempty"`
+	Nodes             int       `json:"nodes"`
 	// Hidden are the nodes the user removed, by their names in the
 	// provider's content; they come back with 恢复.
 	Hidden []string `json:"hidden,omitempty"`
@@ -529,8 +535,9 @@ type MemberView struct {
 // ---- Tick ----
 
 type Tick struct {
-	Down int64 `json:"down"` // bytes per second
-	Up   int64 `json:"up"`
+	Down   int64 `json:"down"` // bytes per second
+	Up     int64 `json:"up"`
+	Memory int64 `json:"memory,omitempty"`
 	// ByRoute is the download rate of each route id.
 	ByRoute   map[string]int64 `json:"byRoute"`
 	Apps      []AppRate        `json:"apps"`
@@ -539,6 +546,8 @@ type Tick struct {
 	TodayDown int64            `json:"todayDown"`
 	TodayUp   int64            `json:"todayUp"`
 	MonthDown int64            `json:"monthDown"`
+	// Failed is how many dials failed in the last 10 minutes.
+	Failed int `json:"failed"`
 	// AppsUnknown: the core can't tell which program on this computer
 	// opened a connection (monitor.Snapshot.Unnamed), so no rule for an
 	// application matches. On macOS it takes how the core is signed: one
@@ -589,6 +598,9 @@ type Conn struct {
 	End      time.Time `json:"end,omitzero"`
 	Status   string    `json:"status"` // active, closed, failed, blocked
 	Error    string    `json:"error,omitempty"`
+	// Source is the client's address: this computer's own, or a device's
+	// on the LAN that goes through the gateway (DeviceView.IP).
+	Source string `json:"source,omitempty"`
 }
 
 type LogLine struct {

@@ -19,6 +19,8 @@ Bowel's own preferences; the core doesn't see them.
 | Language | The interface's language: 简体中文, 繁體中文, English, 日本語 | 简体中文 |
 | Skin | The whole interface's colors, type, corners and texture. Picking a skin also changes the theme color to the skin's own | Paper |
 | Skin motion | The decorations in a skin that move, such as Christmas's falling snow and twinkling lights, and Mr. Robot's blinking cursor. Off, they hold still and use no CPU. They also hold still while another app is in front, and when the system asks for reduced motion. This machine's own setting | On |
+| Text size (desktop) | 100% or 125%. Changes text immediately, not icons or the whole window. The choice stays on this computer after restart. Select 100% to reset. | 100% |
+| Text size (Android TV) | Standard or Large. Standard fits more on a screen, Large is the size TVs had before. The choice stays on this TV after restart. | Standard |
 | Appearance | System, Light or Dark. Some skins are dark only or light only, and then this row just says so | System |
 | Borders | The lines between the home board's blocks: Straight, or Twisted like the logo's | Straight |
 | Theme color | The color of buttons, switches and what is selected. Pick Lime, Indigo, Coral, Teal, Pink or Ink, or type `#RRGGBB` in the box beside them; an empty box is Ink | Lime |
@@ -103,6 +105,7 @@ When a rule matches by app (such as the app rules under Settings › Rules), the
 | --- | --- | --- | --- |
 | Test URL | Used for provider health checks, and as the main target of Other and of groups you made unless you changed their test sites. Other groups set theirs in their node list; see [test sites](routes.md#test-sites) | the provider's `health-check.url` | `http://cp.cloudflare.com/generate_204` |
 | Download test file | The file Downloads fetches through each node. It should be big enough to take a few seconds; your usual download source works too. Empty uses the default. See [download test](routes.md#download-test) | — | `https://speed.cloudflare.com/__down?bytes=50000000` |
+| Subscription User-Agent | The client identity sent when downloading subscriptions. Some services use it to allow access | — | `clash.meta/v1.19.34` |
 | Test interval | How often Auto tests every node, 10 to 86400 seconds | the url-test groups' `interval` | 300 s |
 | Tolerance | How much faster another node must be before Auto switches, 0 to 5000 ms | the url-test groups' `tolerance` | 30 ms |
 | Health check interval | How often providers check that their nodes work, 10 to 86400 seconds | the provider's `health-check.interval` | 600 s |
@@ -135,20 +138,20 @@ With the built-in DNS off and TUN off, the core still has a resolver, because no
 
 | Setting | What it does | mihomo | Default |
 | --- | --- | --- | --- |
-| Upstream servers | The servers that resolve names as a rule: DoH or DoT links, or IPs; at least one | `dns.nameserver` | `https://doh.pub/dns-query`, `https://dns.alidns.com/dns-query` |
-| Bootstrap servers | Resolve the servers above by name; must be IPs, at least one | `dns.default-nameserver` | `223.5.5.5`, `119.29.29.29` |
+| Upstream servers | The servers that resolve names as a rule: DoH or DoT links, or IPs; at least one | `dns.nameserver` | `https://cloudflare-dns.com/dns-query`, `https://dns.google/dns-query` |
+| Bootstrap servers | Resolve the servers above by name; must be IPs, at least one | `dns.default-nameserver` | `1.1.1.1`, `8.8.8.8` |
 | Fallback servers | Asked when the upstream answer looks wrong, as a foreign IP; may be empty | `dns.fallback` | Empty |
 | Servers for node names | Only resolve the nodes' addresses; may be empty | `dns.proxy-server-nameserver` | Empty |
 | Policy for node names | One `domain=server` per entry, only for those nodes' addresses, as `+.example.com=https://dns.example/dns-query`; other nodes stay as they are | `dns.proxy-server-nameserver-policy` | Empty |
 | Servers for direct connections | Resolve names that connect directly; empty uses the upstream servers, `system` the system's DNS | `dns.direct-nameserver`, with `direct-nameserver-follow-policy` | Empty |
-| Nameserver policy | One `domain=server` per entry, as `geosite:cn=223.5.5.5`; a domain may repeat | `dns.nameserver-policy` | Empty |
+| Nameserver policy | One `domain=server` per entry, as `+.corp.example=10.0.0.53`; a domain may repeat | `dns.nameserver-policy` | Empty |
 | Respect rules | DNS queries follow the routing rules too; needs servers for node names | `dns.respect-rules` | Off |
 | Prefer HTTP/3 | Use HTTP/3 with DoH servers that support it | `dns.prefer-h3` | Off |
 
 Each set of servers has one job:
 
 - **Upstream servers** answer nearly every query. The defaults are DoH servers in mainland China: fast, but they answer with the addresses seen from there.
-- **Bootstrap servers** break the chicken-and-egg: an upstream given by name (`doh.pub`) has to be found by IP before it can be asked, so these must be IPs.
+- **Bootstrap servers** break the chicken-and-egg: an upstream given by name (`dns.google`) has to be found by IP before it can be asked, so these must be IPs.
 - **Fallback servers** are asked again when the upstream's answer looks wrong, such as a foreign IP. Also, the names of a route group with the exit lock are asked of the fallback servers through that group's node; with none, of `1.1.1.1` and `8.8.8.8` over DoH, not of the upstream, since servers in mainland China asked from abroad are slow and answer for the wrong place.
 - **Servers for node names** only resolve the nodes' own addresses. Fill them in when your provider's node names are poisoned upstream, or when Respect rules is on: that sends DNS queries through the proxy, and a node has to be resolved before it can be reached, so that one lookup can't go through the proxy.
 - **Policy for node names** gives the nodes under some domains servers of their own and leaves every other node as it is. Use it when one provider's node names resolve only through its own DoH: `+.example.com=https://dns.example/dns-query` sends that provider's nodes to its DoH, and your other providers' nodes are not asked of it. Nodes the policy doesn't match go to the servers for node names, or to the upstream servers when those are empty.
@@ -205,7 +208,7 @@ With it on, the system can no longer send traffic around TUN by another interfac
 
 Some systems send DNS queries straight to the router, past TUN, and then Bowel can't tell which domain a program wants. This setting brings the queries into TUN. It only acts while TUN is on and DNS hijack isn't empty:
 
-- **macOS**: while TUN is on, every network service's DNS is set to a public address such as `223.5.5.5`, so that queries enter TUN; they are put back when TUN goes off or Bowel quits. The old settings are kept on disk, so after a crash the next start puts them back.
+- **macOS**: while TUN is on, every network service's DNS is set to a public address such as `1.0.0.1`, so that queries enter TUN; they are put back when TUN goes off or Bowel quits. The old settings are kept on disk, so after a crash the next start puts them back.
 - **Windows**: while TUN is on, the firewall stops queries to other DNS servers (as the router's); the rules go when the core stops. It turns on strict route with it.
 
 With it off, the system's DNS settings are left as they are.
@@ -279,7 +282,7 @@ Back up the settings, Providers, rules and rule sets to a local file or your own
 
 ### What a backup holds
 
-A backup is one `.bowel` file with the settings, the Providers (with subscription links and nodes), the rules and the rule sets they use. **This machine's own settings are left out**, and an import never replaces them: the takeover and the gateway, the mixed port and the HTTP and SOCKS ports, LAN connections (allowed addresses, authentication), the outbound interface, the TUN device's name, developer networks, the controller, the MCP change policy, the Tailscale node, the global shortcut and skin motion. The WebDAV server and its password stay on this machine too.
+A backup is one `.bowel` file with the settings, the Providers (with subscription links and nodes), the rules and the rule sets they use. **This machine's own settings are left out**, and an import never replaces them: the takeover and the gateway, the mixed port and the HTTP and SOCKS ports, LAN connections (allowed addresses, authentication), the outbound interface, the TUN device's name, developer networks, the controller, the MCP change policy, the Tailscale node, the global shortcut and skin motion. The WebDAV server, its password and the number of backups to keep stay on this machine too.
 
 ### Local file
 
@@ -305,11 +308,12 @@ A backup is one `.bowel` file with the settings, the Providers (with subscriptio
 | Backup file password | Optional. With one, the uploaded backup is encrypted; empty keeps the saved one |
 | Clear backup file password | Remove the saved backup password; later uploads are not encrypted |
 | Auto-backup interval | 0 to 720 hours; 0 or empty means only when you click |
+| Backups to keep | How many timestamped copies stay on the server; older ones are deleted after each upload. Empty keeps 20, 0 keeps them all |
 | Save WebDAV settings | The fields above take effect only once saved |
 | Back up to WebDAV | Upload the configuration as `latest.bowel`, plus a timestamped copy |
 | Restore from WebDAV (merge), Restore from WebDAV (overwrite) | Download `latest.bowel` and import it as the two local imports do; an overwrite can be undone as well |
 
-Each backup uploads the timestamped copy (`bowel-<date>-<time>….bowel`) first and updates `latest.bowel` only after it; the remote folder keeps the 20 latest timestamped copies. When the server's `latest.bowel` already holds the configuration as it is, nothing is uploaded and Bowel says "Nothing changed: the server already holds this configuration".
+Each backup uploads the timestamped copy (`bowel-<date>-<time>….bowel`) first and updates `latest.bowel` only after it; then the oldest timestamped copies beyond "Backups to keep" are deleted. `latest.bowel` and other files in the folder are never deleted, and a copy that can't be deleted doesn't fail the backup. When the server's `latest.bowel` already holds the configuration as it is, nothing is uploaded and Bowel says "Nothing changed: the server already holds this configuration".
 
 **Auto-backup**: with an interval set and saved, Bowel backs up that often while it runs. The first run is one interval after Bowel starts; a failed run waits the interval again. An unchanged configuration isn't uploaded here either.
 
@@ -329,24 +333,18 @@ The running config is written by Bowel from the settings; an edit made to it by 
 
 ## Android
 
-On Android the settings are on the Settings tab, grouped differently from the desktop:
+On Android the settings are the Settings tab; on a tablet, or a phone turned on its side, the Settings item of the rail on the left. At the top is Takeover, the VPN switch. Below it come the desktop's pages, in the same groups and order, with these differences:
 
-- **Connection**: the VPN switch; Apps that skip Bowel (they connect directly, outside the VPN; changes apply after the VPN reconnects); Always-on VPN (opens the system's settings); Hide from Recents; Tailscale.
-- **Appearance**: skin, color mode, borders and theme color, as on the desktop. The phone has seven of the skins: Paper, Broadsheet, Phosphor, Neon, Blueprint, Sakura and Christmas. With Christmas picked, Skin motion shows under them, as on the desktop: off, the falling snow and the twinkling lights hold still. They also hold still while Bowel is in the background and when the system asks for less motion (remove animations). Skin motion is the phone's own setting and isn't in a backup.
-- **Routes and rules**: route groups and My rules.
-- **Backup and restore**: a local file and WebDAV, with the same configuration file password, merge and overwrite imports, Undo last import, and auto-backup interval as the desktop.
-- **General**: language, Core options, Check for updates, About and licenses.
+- **Common** has one more page, **Background & VPN**:
+  - Unrestricted battery use: whether Android's battery optimization applies to Bowel; Open asks the system to lift it.
+  - Allow starting in the background: on phones whose maker adds its own manager of background apps; Open goes there.
+  - Always-on VPN: opens the system's VPN settings, where Bowel can be made the always-on VPN, which the system brings back when it stops.
+  - Restore the VPN after a restart: on by default. If the VPN was on when the phone turned off, it connects again after the phone starts.
+  - Hide from recent apps: Bowel doesn't show when switching apps.
+  - Apps that skip Bowel: these apps go online directly, outside the VPN, where no rule reaches them. A change applies the next time the VPN connects; while it is on, the VPN reconnects at once. See [Android](android.md#apps-that-skip-bowel).
+- **Devices & data** has one more page, **Tailscale**: Bowel's own Tailscale node; see [Mesh networks and VPNs](headscale.md#on-android).
+- **General** has Language, and under Notification, Show network speed in the notification (on by default). There is no Open at login, Start hidden or global shortcut.
+- **Inbound**: there is no gateway mode. On a phone, Allow LAN connections always comes with a login: turning it on adds a user name and password under Authentication and shows them; without one, the phone doesn't share.
+- There is no **MCP** page.
 
-Core options is part of the desktop's Core, DNS, Sniffing and GeoData pages, with Reset at the top right too:
-
-| Group | What it has |
-| --- | --- |
-| Basic | Log level, Default test URL, IPv6, Unified delay, TCP concurrency, Disable TCP Keep-Alive, Keep-Alive interval, TLS fingerprint |
-| Auto select | Test interval, Switch tolerance, Provider check interval |
-| DNS | DNS mode, DNS servers, DNS for resolving DNS servers (bootstrap), Fallback DNS, DNS for node addresses (servers for node names), DNS for node addresses by domain (policy for node names), DNS by domain, Fake IP range, Fake IP exceptions, Hosts, Route DNS requests by rules, Use Hosts, Use system Hosts, Prefer DoH/3, Flush DNS cache (while the VPN is on) |
-| Domain sniffing | As the desktop's Sniffing page |
-| Geo data | Auto update, Update interval, GeoIP, GeoSite and MMDB URLs, Update now |
-
-IPv6 on Android is a single switch: on is On, and there is no Auto; a setting carried over as Auto shows as on.
-
-Android doesn't have: Open at login, the global shortcut, Start hidden, and the menu bar speed on the General page; the whole Inbound page (on a phone, takeover is the VPN); Process matching, Outbound interface and Download test file on the Core page; the Built-in DNS switch and servers for direct connections on the DNS page; and the TUN, Developer networks, Controller and MCP pages.
+On a phone the search field is at the bottom of the list, above the tabs, and a page opens over the list; back returns to it.

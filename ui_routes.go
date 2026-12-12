@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/oboo/moho/internal/devnet"
@@ -21,56 +22,176 @@ import (
 	"github.com/oboo/moho/internal/i18n"
 	"github.com/oboo/moho/internal/routes"
 	"github.com/oboo/moho/internal/settings"
+	"github.com/oboo/moho/internal/speed"
 )
 
 type routesUI struct {
-	group string // the group shown
-	svc   string // the service open, "" for none
-	pol   bool   // the strategy card is open
-	test  string // 测试一个地址
+	// drafts are the groups' unapplied changes to their nodes, by group
+	// (ui_routes_draft.go): a map made anew on each change, never changed
+	// in place. orderFocus is the button of an order's row that is to
+	// take the focus, which follows a row moved from the keyboard
+	// (focusOrder), "" for none.
+	drafts     *ui.Signal[map[string]*policyDraft]
+	orderFocus *ui.Signal[string]
+
+	group *ui.Signal[string] // the group shown
+	svc   *ui.Signal[string] // the service open, "" for none
+	test  *ui.Signal[string] // 测试一个地址
+	// phoneSort: on a phone, the list of groups shows ↑ and ↓ on each row
+	// to reorder them, as a desktop drags (ui_phone_routes.go).
+	phoneSort *ui.Signal[bool]
 	// fillDNS: the imported config's page is asking before it copies the
 	// config's DNS into the settings.
-	fillDNS bool
+	fillDNS *ui.Signal[bool]
 
-	// The group's name as typed, and whose it is.
-	name, nameOf, nameErr string
+	// The group's name as typed, and whose it is; focusName has its field
+	// take the focus as it is made, a group just made.
+	name, nameOf, nameErr *ui.Signal[string]
+	nameEl                ui.Element
 	focusName             bool
-	nameH                 ui.Handle
 
 	// The open service's name as typed, and whose it is.
-	sname, snameOf, snameErr string
+	sname, snameOf, snameErr *ui.Signal[string]
 
-	// The new rule of the open service.
-	rule, kind, ruleErr string
-	resolve             bool // a rule of addresses looks names up (UserRule.Resolve)
-	ruleH               ui.Handle
-	focusRule           bool
-	conflict            *ruleConflict
-	picker              appPicker // the apps a rule of kind 应用 can be for
+	// The new rule of the open service, and its field as last made.
+	rule, kind, ruleErr *ui.Signal[string]
+	resolve             *ui.Signal[bool] // a rule of addresses looks names up (UserRule.Resolve)
+	ruleEl              ui.Element
+	conflict            *ui.Signal[*ruleConflict]
+	picker              appPicker            // the apps a rule of kind 应用 can be for
+	apps                *ui.Signal[[]string] // the apps picked for new rules of kind 应用
+	appsOpen            *ui.Signal[bool]     // their dropdown shows
+	appsListed          *ui.Signal[int]      // the listings picker took: its fields are no signals
 
 	// The rule of the user's edited in its row, by its text as mihomo
 	// writes it ("" for none), and what it becomes.
-	editing                               string
-	editVal, editKind, editRoute, editErr string
+	editing                               *ui.Signal[string]
+	editVal, editKind, editRoute, editErr *ui.Signal[string]
 
-	armed   string // "g:id" or "s:id": 删除 asks to be pressed again
-	delTo   string // who inherits a group being deleted
-	delDrop bool   // the user's own rules and services go with it
+	delOf   *ui.Signal[string] // the group 删除分组's dialog is about
+	delOpen *ui.Signal[bool]   // that dialog shows
+	delTo   *ui.Signal[string] // who inherits a group being deleted
+	delDrop *ui.Signal[bool]   // the user's own rules and services go with it
 
-	// main is the group's column, edit the open service's editor as the
-	// last frame laid it out, and reveal a service just opened, made or
-	// moved here, to bring into view once it shows.
-	main   *ui.ScrollState
-	edit   ui.Rect
-	reveal string
+	// itemDel is the service or the rule 删除's dialog asks about, while
+	// itemOpen shows it (itemDeleteDialog).
+	itemDel  *ui.Signal[itemDel]
+	itemOpen *ui.Signal[bool]
+
+	// reveal is a service just opened, made or moved here, to bring into
+	// view once it shows.
+	reveal *ui.Signal[string]
 
 	rs ruleSetDraft // 导入规则集
 
-	// order is what the list's order makes of the rules, this frame;
-	// added is the rule just added, by its routes.ShadowKey, to say what
-	// the order makes of it while that holds.
-	order routeOrder
-	added string
+	// dsc is the open group's body scroll (detailScroll), which its title
+	// folds away by (headFolds); listIn how far what 分组策略's list has
+	// that the board's lacks has come in, 0 to 1 (slideIn), nil once in.
+	dsc    *ui.Signal[*ui.ScrollState]
+	listIn *ui.Animated
+
+	// order is what the list's order makes of the rules; added is the
+	// rule just added, by its routes.ShadowKey, to say what the order
+	// makes of it while that holds.
+	order *ui.Memo[routeOrder]
+	added *ui.Signal[string]
+}
+
+// newRoutesUI makes the routes cell's state for u.
+func newRoutesUI(u *UI) routesUI {
+	str := func() *ui.Signal[string] { return ui.NewSignal("") }
+	no := func() *ui.Signal[bool] { return ui.NewSignal(false) }
+	return routesUI{
+		drafts:     ui.NewSignalFunc(map[string]*policyDraft(nil), nil),
+		orderFocus: str(),
+		group:      str(), svc: str(), test: str(),
+		phoneSort: no(), fillDNS: no(),
+		name: str(), nameOf: str(), nameErr: str(),
+		sname: str(), snameOf: str(), snameErr: str(),
+		rule: str(), kind: str(), ruleErr: str(),
+		resolve:  no(),
+		conflict: ui.NewSignal[*ruleConflict](nil),
+		apps:     ui.NewSignalFunc([]string(nil), slices.Equal[[]string]),
+		appsOpen: no(), appsListed: ui.NewSignal(0),
+		editing: str(), editVal: str(), editKind: str(), editRoute: str(), editErr: str(),
+		delOf: str(), delOpen: no(), delTo: str(), delDrop: no(),
+		itemDel: ui.NewSignal(itemDel{}), itemOpen: no(),
+		reveal: str(),
+		rs:     newRuleSetDraft(),
+		dsc:    ui.NewSignal[*ui.ScrollState](nil),
+		order:  ui.NewMemoFunc(u.orderNow, nil),
+		added:  str(),
+	}
+}
+
+// The board's state the routes cell reads and sets (homeUI's): which cell
+// is expanded and which group in it, the detail's tab, the node list's
+// filters, and the dialogs of its 测速.
+func (u *UI) cellX() *ui.Signal[string]          { return u.home.x }
+func (u *UI) cellSub() *ui.Signal[string]        { return u.home.sub }
+func (u *UI) cellTab() *ui.Signal[string]        { return u.home.dtab }
+func (u *UI) cellRegion() *ui.Signal[string]     { return u.home.region }
+func (u *UI) cellQuery() *ui.Signal[string]      { return u.home.query }
+func (u *UI) cellPicking() *ui.Signal[string]    { return u.home.picking }
+func (u *UI) cellRegionsEdit() *ui.Signal[bool]  { return u.home.regionsEdit }
+func (u *UI) cellTargetsOpen() *ui.Signal[bool]  { return u.home.targetsOpen }
+func (u *UI) cellTargetsNew() *ui.Signal[string] { return u.home.targetsNew }
+func (u *UI) cellTargetsErr() *ui.Signal[string] { return u.home.targetsErr }
+func (u *UI) cellBwOpen() *ui.Signal[bool]       { return u.home.bwOpen }
+func (u *UI) closeCell()                         { u.cellX().Set(""); u.cellSub().Set("") }
+func (u *UI) clearNodeFilter() {
+	u.cellRegion().Set("")
+	u.cellQuery().Set("")
+	u.cellPicking().Set("")
+}
+func (u *UI) settingsNow() settings.Settings { return ui.Untrack(u.shownSettings) }
+func (u *UI) builtNow() []routes.Route       { return ui.Untrack(u.built) }
+func (u *UI) snapNow() Snapshot              { return u.snap.Peek() }
+func (u *UI) policyNow(rid string) routes.Policy {
+	return ui.Untrack(func() routes.Policy { return u.policy(rid) })
+}
+func (u *UI) routeNow(rid string) RouteView        { return u.snap.Peek().route(rid) }
+func (u *UI) nodeNow(name string) (NodeView, bool) { return nodeIn(u.snap.Peek().Nodes, name) }
+func (u *UI) importedNow() bool                    { return u.snap.Peek().Imported != nil }
+func (u *UI) imported() bool                       { return u.snap.Get().Imported != nil }
+func (u *UI) drafting(rid string) func() bool      { return func() bool { return u.drafted(rid) } }
+func (u *UI) groupTitle(rid string) func() string  { return func() string { return u.route(rid).Name } }
+func (u *UI) exitWordNow(r RouteView) string {
+	return ui.Untrack(func() string { return u.exitWord(r) })
+}
+func (u *UI) orderNowFor(rid string) []string { return u.policyNow(rid).Order }
+func nodeIn(nodes []NodeView, name string) (NodeView, bool) {
+	for _, n := range nodes {
+		if n.Name == name {
+			return n, true
+		}
+	}
+	return NodeView{}, false
+}
+
+// built is the route groups of the settings shown. Read in a binding, it
+// follows them.
+func (u *UI) built() []routes.Route {
+	s := u.shownSettings()
+	return routes.Build(s.Routing, s.Rules)
+}
+
+// groupOf is group id among all.
+func groupOf(all []routes.Route, id string) (routes.Route, bool) {
+	if i := slices.IndexFunc(all, func(g routes.Route) bool { return g.ID == id }); i >= 0 {
+		return all[i], true
+	}
+	return routes.Route{}, false
+}
+
+// serviceOf is service id among all's.
+func serviceOf(all []routes.Route, id string) (routes.Service, bool) {
+	for _, g := range all {
+		if i := slices.IndexFunc(g.Services, func(s routes.Service) bool { return s.ID == id }); i >= 0 {
+			return g.Services[i], true
+		}
+	}
+	return routes.Service{}, false
 }
 
 // ruleConflict is a rule that is already in another service.
@@ -97,64 +218,60 @@ func routeKindLabels() []string {
 	return out
 }
 
-// openRoutes shows the tab at a group, and in it a service if svc is given.
+// openRoutes shows 路由组 at a group, and in it a service if svc is given.
+// On desktop it switches to the 路由组 tab; on phones, tablets and TVs it
+// expands the routes cell on 代理 instead.
 func (u *UI) openRoutes(group, svc string) {
-	u.page = "routes"
-	u.selectGroup(group)
-	u.routes.svc, u.routes.reveal = svc, svc
+	if u.hasRoutesTab() {
+		u.page.Set("routes")
+	} else {
+		u.page.Set("home")
+		u.cellX().Set("routes")
+	}
+	if group != "" {
+		u.cellSub().Set("") // so that the group opens afresh, its drafts cleared
+		u.openGroup(group)
+	}
+	u.routes.svc.Set(svc)
+	u.routes.reveal.Set(svc)
+	if svc != "" {
+		u.cellTab().Set("rules")
+	}
 }
 
-// ruleHome is where in 路由组 the rule a connection matched lives.
+// ruleHome is where in 路由组 the rule a connection matched lives, read
+// once, as ruleOf.
 func (u *UI) ruleHome(cn Conn) (group, svc string, ok bool) {
-	if u.snap.Imported != nil {
+	if u.snap.Peek().Imported != nil {
 		return "", "", false // the rule is the config's: nowhere here to show it
 	}
-	st := u.shownSettings()
+	st := ui.Untrack(u.shownSettings)
 	sv, found := routes.FindMatched(routes.Build(st.Routing, st.Rules), cn.Rule, cn.Payload)
 	return sv.Group, sv.ID, found
 }
 
 func (u *UI) selectGroup(id string) {
 	r := &u.routes
-	r.group, r.svc, r.pol, r.armed, r.nameOf, r.nameErr, r.reveal = id, "", false, "", "", "", ""
-	u.home.region, u.home.query, u.home.picking = "", "", ""
+	r.group.Set(id)
+	r.svc.Set("")
+	r.nameOf.Set("")
+	r.nameErr.Set("")
+	r.reveal.Set("")
+	u.clearNodeFilter()
+	if u.cellX().Peek() == "routes" || u.page.Peek() == "routes" {
+		u.cellSub().Set(id) // a group moved to or left for opens in the detail
+	}
 	u.clearRuleDraft()
 	u.closeRuleSetImport()
 }
 
 func (u *UI) clearRuleDraft() {
 	r := &u.routes
-	r.rule, r.ruleErr, r.conflict, r.snameOf, r.snameErr, r.resolve = "", "", nil, "", "", false
-	r.editing, r.editErr, r.added = "", "", ""
-}
-
-// changeRouting changes route groups as setOpt changes an option, at once
-// on the page and then in the app, from the main window.
-func (u *UI) changeRouting(fn func(*settings.Settings), after func()) {
-	next := u.shownSettings().Clone()
-	fn(&next)
-	u.set.over = &next
-	u.set.seq++
-	if u.app == nil {
-		return
+	for _, s := range []*ui.Signal[string]{r.rule, r.ruleErr, r.snameOf, r.snameErr, r.editing, r.editErr, r.added} {
+		s.Set("")
 	}
-	seq := u.set.seq
-	go func() {
-		err := u.app.updateSettings(fn)
-		if err == nil && after != nil {
-			after()
-		}
-		saved := u.app.settings.Get()
-		u.win.Update(func() {
-			u.snap.Settings = saved
-			if u.set.seq == seq {
-				u.set.over = nil
-			}
-			if err != nil {
-				u.toasts = append(u.toasts, err.Error())
-			}
-		})
-	}()
+	r.conflict.Set(nil)
+	r.resolve.Set(false)
 }
 
 // setRule puts r in the rules, or takes it out, and closes the connections
@@ -174,25 +291,45 @@ func (u *UI) setRule(r routes.UserRule, removed bool) {
 	}, func() { u.app.reroute(r, keep) })
 }
 
-// policy is route rid's policy as the page shows it.
+// policy is route rid's policy as the page shows it: the settings', with
+// the group's unapplied changes if it has any (savedPolicy is without).
+// Read in a binding, it follows both.
 func (u *UI) policy(rid string) routes.Policy {
-	q := u.shownSettings().Routing.Policy(rid)
-	if q.Mode == "" {
-		q.Mode = routes.ModeAuto
+	q := u.savedPolicy(rid)
+	if d := u.draft(rid); d != nil {
+		q = draftOnto(q, d.base, d.cur)
 	}
 	return q
 }
 
+// setStrategy switches group rid to mode. That is a selector's position,
+// set at once, but for the first switch to 顺序选择: its list is the
+// config's, so it begins in the group's draft, with the list it is seeded
+// with. Choosing another strategy takes that switch out of the draft again.
 func (u *UI) setStrategy(rid, mode string) {
-	if u.policy(rid).Mode == mode {
+	if u.policyNow(rid).Mode == mode {
 		return
 	}
-	cur := u.route(rid).Node
-	u.home.region, u.home.query, u.home.picking = "", "", ""
-	u.changeRouting(func(s *settings.Settings) { s.Routing.SetStrategy(rid, mode, cur) }, nil)
+	cur := u.routeNow(rid).Node
+	u.clearNodeFilter()
+	saved := ui.Untrack(func() routes.Policy { return u.savedPolicy(rid) })
+	if mode == routes.ModeOrder && saved.Mode != routes.ModeOrder && len(saved.Order) == 0 {
+		u.draftPolicy(rid, func(q *routes.Policy) {
+			if len(q.Order) == 0 && cur != "" {
+				q.Order = []string{cur}
+			}
+			q.Mode = routes.ModeOrder
+		})
+		return
+	}
+	u.undraftMode(rid)
+	if saved.Mode != mode {
+		u.changeRouting(func(s *settings.Settings) { s.Routing.SetStrategy(rid, mode, cur) }, nil)
+	}
 }
 
-// changePolicy edits a group's strategy settings.
+// changePolicy edits a group's strategy settings at once. Which nodes it
+// may use is changed in its draft instead (draftPolicy).
 func (u *UI) changePolicy(rid string, fn func(*routes.Policy)) {
 	u.changeRouting(func(s *settings.Settings) { s.Routing.ChangePolicy(rid, fn) }, nil)
 }
@@ -207,166 +344,21 @@ func modeName(mode string) string {
 	return i18n.T("自动最快", "Fastest")
 }
 
-// stratSeg chooses a route group's strategy.
-func (u *UI) stratSeg(c *ui.Context, p *pal, rid string) {
-	cur := u.policy(rid).Mode
-	ui.Row(c).Padding(2).Radius(p.r(8)).Background(p.hair2).Children(func() {
-		for _, mode := range routes.Modes {
-			on := cur == mode
-			b := ui.ButtonBase(c.Key(mode)).Padding(3, 11).Radius(p.r(6))
-			if on && !p.brackets() {
-				b.Background(p.card).Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, .12))
-			}
-			picked(b, p, on).OnClick(func() { u.setStrategy(rid, mode) }).Children(func() {
-				w := 500
-				if on {
-					w = 600
-				}
-				p.word(c, modeName(mode)).FontSize(12).FontWeight(w).TextColor(p.ink).NoWrap()
-			})
-		}
-	})
-}
-
-// autoSeg is what a group's in-place expansion offers: its strategy, and
-// the way to what it carries.
-func (u *UI) autoSeg(c *ui.Context, p *pal, rid string) {
-	if u.snap.Imported != nil {
-		return // a group's strategy is its kind, and the config's
-	}
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		btn(c.Key("services"), p, i18n.T("服务和规则", "Services and rules")).OnClick(func() { u.openRoutes(rid, "") })
-		if !u.route(rid).Direct {
-			u.stratSeg(c, p, rid)
-		}
-	})
-}
-
-// setExitDirect says whether group rid's traffic goes without a node, and
-// closes its connections, so that the change shows.
+// setExitDirect says whether group rid's traffic goes without a node, or
+// by its own node, and closes its connections, so that the change shows.
+// Either way it stops following the default route.
 func (u *UI) setExitDirect(rid string, on bool) {
 	u.changeRouting(func(s *settings.Settings) {
-		s.Routing.ChangePolicy(rid, func(q *routes.Policy) { q.Direct = on })
+		s.Routing.ChangePolicy(rid, func(q *routes.Policy) { q.Direct, q.Follow = on, false })
 	}, func() { u.app.closeRoute(rid) })
 }
 
-// exitChoice is where group rid's traffic leaves: by a node, or directly.
-// It comes before the node strategy, which only the first of those has.
-func (u *UI) exitChoice(c *ui.Context, p *pal, rid string) {
-	q := u.policy(rid)
-	opt := func(key, title, sub string, on bool, onClick func()) {
-		b := ui.ButtonBase(c.Key(key)).Column().Gap(1).Grow(1).Basis(0).MinWidth(0).Padding(9, 12).Radius(p.r(8)).AlignItems(ui.Start)
-		switch {
-		case on && p.brackets():
-			picked(b.Border(1, p.hair), p, on)
-		case on:
-			b.Border(1.5, p.ink)
-		default:
-			b.Border(1, p.hair)
-			if b.Hovered() {
-				b.Background(p.hover)
-			}
-		}
-		b.OnClick(onClick).Children(func() {
-			ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(p.ink).NoWrap()
-			ui.Text(c, sub).FontSize(11.5).TextColor(p.mute).SingleLine()
-		})
-	}
-	ui.Column(c.Key("exit-choice")).Gap(8).Children(func() {
-		ui.Row(c).Gap(8).Children(func() {
-			opt("node", i18n.T("走节点", "Via a node"), modeName(q.Mode), !q.Direct, func() {
-				if q.Direct {
-					u.setExitDirect(rid, false)
-				}
-			})
-			// A locked group never goes direct: its lock comes off first.
-			if u.shownSettings().Routing.Locked(rid) {
-				opt("direct", i18n.T("直接连接", "Direct"), i18n.T("已锁定出口，先关掉出口锁定", "The exit is locked; turn the lock off first"), false, func() {})
-			} else {
-				opt("direct", i18n.T("直接连接", "Direct"), i18n.T("不经过节点，用本机网络", "No node, this machine's network"), q.Direct, func() {
-					if !q.Direct {
-						u.setExitDirect(rid, true)
-					}
-				})
-			}
-			u.lockChip(c, p, rid)
-		})
-		if q.Direct {
-			text := i18n.T("没命中规则的网站会用本机网络访问。当前网络打不开的网站，需要加规则送到走节点的路由组。", "Sites no rule matches use this machine's network. A site that won't open on it needs a rule sending it to a route group with a node.")
-			if rid != routes.Default {
-				text = i18n.T("这个路由组的流量用本机网络访问，不经过节点。节点策略会保留，切回「走节点」后和原来一样。", "This group's traffic uses this machine's network, with no node. Its node strategy is kept, and is as it was once you switch back to a node.")
-			}
-			if u.snap.Mode == "global" {
-				text += i18n.T("现在是全局模式，所有流量仍走节点，回到规则模式后生效。", " Global mode sends everything through a node, so this applies once you're back in rule mode.")
-			}
-			ui.Text(c, text).FontSize(12).TextColor(p.ink2).Padding(9, 12).Radius(p.r(8)).Background(p.warn.Alpha(.13))
-		}
-	})
-}
-
-// groupExit is the body of a route group's detail: where it leaves, and
-// the nodes if a node is what it leaves by.
-func (u *UI) groupExit(c *ui.Context, p *pal, rid string, w float32) {
-	if u.snap.Imported == nil && routes.ChoosesExit(rid) {
-		choice := func() {
-			ui.Column(c).Padding(10, 26, 12, 26).Shrink(0).Children(func() { u.exitChoice(c, p, rid) })
-		}
-		if u.route(rid).Direct {
-			choice()
-			return
-		}
-		u.nodePicker(c, p, rid, w, choice)
-		return
-	}
-	u.nodePicker(c, p, rid, w, nil)
-}
-
-// The route list's measures: matchLine draws through its swatches by them.
-const (
-	matchRowH    = 58
-	matchLabelH  = 30
-	matchNameH   = 22
-	matchSwatchY = (matchRowH-40)/2 + matchNameH/2 // from a row's top
-	matchSwatchX = 15
-	matchGap     = 9 // the line stops this far from a swatch's middle
-)
-
-// matchLabel introduces the row for what the others miss.
-func (u *UI) matchLabel(c *ui.Context, p *pal, other RouteView) {
-	text := i18n.T("以上规则都没命中", "None of the rules above matched")
-	if other.Share > 0 {
-		text = fmt.Sprintf(i18n.T("以上规则都没命中 · 今日还剩 %d%% 的流量", "None of the rules above matched · %d%% of today's traffic is left"), int(other.Share*100+.5))
-	}
-	ui.Row(c).Height(matchLabelH).AlignItems(ui.Center).Padding(0, 10, 0, 32).Children(func() {
-		ui.Text(c, text).FontSize(11).FontWeight(600).TextColor(p.mute).SingleLine()
-	})
-}
-
-// matchLine runs down through the route groups' swatches into the row for
-// what none of them matched: rules are tried in turn, and what isn't caught
-// goes on. A hairline of one quiet color, so the swatches keep theirs.
-func (u *UI) matchLine(c *ui.Context, p *pal, rest []RouteView, other RouteView) {
-	if len(rest) == 0 {
-		return
-	}
-	n := len(rest)
-	col := p.faint
-	y := func(i int) float32 { return float32(matchRowH*i + matchSwatchY) }
-	endY := float32(matchRowH*n+matchLabelH) + matchSwatchY - matchGap
-	ui.Box(c.Key("line")).Absolute().Left(0).Top(0).Bottom(0).Width(30).IgnoreInput(true).AccessHidden(true).Draw(func(pt *ui.Painter, r ui.Rect) {
-		x := r.X + matchSwatchX
-		var path ui.Path
-		path.MoveTo(x, r.Y+2).LineTo(x, r.Y+y(0)-matchGap)
-		for i := 0; i < n-1; i++ {
-			path.MoveTo(x, r.Y+y(i)+matchGap).LineTo(x, r.Y+y(i+1)-matchGap)
-		}
-		path.MoveTo(x, r.Y+y(n-1)+matchGap).LineTo(x, r.Y+endY-6)
-		path.Cap(ui.RoundCap)
-		pt.StrokePath(&path, 1, col)
-		var tip ui.Path
-		tip.MoveTo(x-3.5, r.Y+endY-6).LineTo(x+3.5, r.Y+endY-6).LineTo(x, r.Y+endY).Close()
-		pt.FillPath(&tip, col)
-	})
+// setFollow sends group rid's traffic the way the default route goes, and
+// closes its connections, so that the change shows.
+func (u *UI) setFollow(rid string) {
+	u.changeRouting(func(s *settings.Settings) {
+		s.Routing.ChangePolicy(rid, func(q *routes.Policy) { q.Direct, q.Follow = false, true })
+	}, func() { u.app.closeRoute(rid) })
 }
 
 // chip is one choice of a row of toggles. It keeps the width widest takes
@@ -374,17 +366,15 @@ func (u *UI) matchLine(c *ui.Context, p *pal, rest []RouteView, other RouteView)
 // never moves a chip to another line from under the pointer. widest is the
 // label with its highest count; a lower one has no more digits, but can be
 // wider, as 0 is than 1, so the digits are measured as the widest there is.
-func chip(c *ui.Context, p *pal, key, label, widest string, on bool, onClick func()) {
-	chipStruck(c, p, key, label, widest, on, false, onClick)
+func chip(p *pal, key, label, widest string, on bool, onClick func()) {
+	chipStruck(p, key, label, widest, on, false, onClick)
 }
 
 // chipStruck is a chip whose label, if struck, is crossed out: a choice
 // that leaves its thing out.
-func chipStruck(c *ui.Context, p *pal, key, label, widest string, on, struck bool, onClick func()) {
-	measure := func(s string) float32 {
-		w, _ := c.MeasureText(0, ui.Span{Text: s, Size: 12, Weight: 600})
-		return w
-	}
+func chipStruck(p *pal, key, label, widest string, on, struck bool, onClick func()) {
+	face := p.face(style.Of(style.FontSize(p.measureSize(12)), style.FontWeight(600)))
+	measure := func(s string) float32 { return ui.ShapeText(s, face, 0).Width }
 	digit, dw := '0', float32(0)
 	for d := '0'; d <= '9'; d++ {
 		if w := measure(string(d)); w > dw {
@@ -397,22 +387,18 @@ func chipStruck(c *ui.Context, p *pal, key, label, widest string, on, struck boo
 		}
 		return r
 	}, widest))
-	b := ui.ButtonBase(c.Key(key)).Padding(3, 10).Radius(p.r(99)).Shrink(0).MinWidth(tw + 20).Justify(ui.Center)
-	switch {
-	case on:
-		b.Background(p.hair2)
-	case b.Hovered():
-		b.Background(p.hover)
+	b := ui.ButtonBase().Key(key).Style(style.Height(ctlChipH), style.Padding(0, 10), style.Radius(p.r(99)), style.NoShrink(true), style.MinWidth(tw+20), style.Justify(style.Center), style.Align(style.Center)).Role(ui.RoleCheckBox).Checked(on)
+	if on {
+		b.Style(style.Background(p.hair2))
+	} else {
+		b.Style(style.Hover(style.Background(p.hover)), style.Pressed(style.Background(p.hair)))
 	}
 	col, w := p.mute, 500
 	if on {
 		col, w = p.ink, 600
 	}
 	b.OnClick(onClick).Children(func() {
-		t := ui.Text(c, label).FontSize(12).FontWeight(w).TextColor(col).NoWrap()
-		if struck {
-			t.Strikethrough()
-		}
+		ui.Text(label).Style(style.FontSize(12), style.FontWeight(style.Weight(w)), style.TextColor(col), style.NoWrap(true), style.Strikethrough(struck))
 	})
 }
 
@@ -424,145 +410,266 @@ func toggled(list []string, v string) []string {
 	return append(slices.Clone(list), v)
 }
 
-// scopeRows is 自动最快's range: which nodes the fastest is picked from.
-func (u *UI) scopeRows(c *ui.Context, p *pal, rid string, q routes.Policy) {
-	row := func(key, label string, body func()) {
-		ui.Row(c.Key(key)).Gap(10).AlignItems(ui.Baseline).Children(func() {
-			ui.Text(c, label).FontSize(11.5).TextColor(p.mute).NoWrap().Width(30).Shrink(0)
-			// Wrapped, not scrolled: a row this short would be half covered
-			// by its scroll bar, which takes presses before the chips do.
-			ui.Row(c.Key("chips")).Wrap().GapX(2).GapY(4).AlignItems(ui.Center).Grow(1).Shrink(1).Basis(0).MinWidth(0).Children(body)
-		})
-	}
-	count := func(match func(NodeView) bool) string {
-		n := 0
-		for _, v := range u.snap.Nodes {
-			if match(v) {
-				n++
-			}
+// scopeChips is 自动最快's range in the node list's filter box: which
+// nodes the fastest is picked from, and how. As 活动's conditions, only
+// what is set shows, a chip whose menu changes it and whose × sets it
+// back; ＋ 筛选 after the search holds them all. q is the group's policy
+// as the chips are made; their menus read it as they open.
+func (u *UI) scopeChips(p *pal, rid string, q routes.Policy) []scopeField {
+	fields := []scopeField{u.regionMenu(p, rid, q), u.providerMenu(p, rid, q), u.nodesMenu(p, rid, q), u.byMenu(p, rid, q)}
+	for _, f := range fields {
+		if f.set {
+			scopeChip(p, f)
 		}
-		return fmt.Sprintf(" %d", n)
 	}
-	ui.Column(c).Gap(6).Padding(10, 26).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).Children(func() {
-		row("regions", i18n.T("地区", "Where"), func() {
-			u.regionChips(c, p, rid, q, func(r string) (label, widest string) {
+	ui.Show(func() bool { return u.cellPicking().Get() == rid }, func() {
+		ui.ButtonBase().Key("done").Style(style.Padding(3, 6)).OnClick(func() { u.cellPicking().Set("") }).Children(func() {
+			ui.Text(i18n.T("完成", "Done")).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(p.ink), style.Underline(true), style.NoWrap(true))
+		})
+	})
+	return fields
+}
+
+// scopeField is one of the node list's filters: its chip's key, what it
+// is and what is chosen, whether that is other than all, how to go back
+// to all, and its menu.
+type scopeField struct {
+	key, label, value string
+	set               bool
+	reset             func()
+	build             func(m *ui.Menu)
+}
+
+// scopeChip is a filter that is set: its menu, and × setting it back,
+// inside one bordered pill so hover/focus never splits between the two.
+func scopeChip(p *pal, f scopeField) {
+	ui.Row().Key("chip:"+f.key).Style(style.Align(style.Center), style.NoShrink(true), style.Radius(p.r(6)), style.BorderWidth(1), style.BorderColor(p.hair), style.Background(p.hair2), style.Overflow(style.Clip)).Children(func() {
+		scopePill(p, f.key, f.label, f.value, f.build).Style(style.BorderWidth(0), style.Radius(0))
+		ui.Box().Style(style.Width(1), style.AlignSelf(style.Stretch), style.Background(p.hair)).IgnoreInput(true).AccessHidden(true)
+		x := ui.ButtonBase().Key("x:"+f.key).Group().Style(style.Padding(0, 7, 0, 5), style.AlignSelf(style.Stretch), style.Align(style.Center), style.Background(p.hair2), style.Hover(style.Background(p.hover))).
+			Label(i18n.T("去掉这个条件", "Remove this condition")).Tooltip(i18n.T("去掉这个条件", "Remove this condition")).OnClick(f.reset)
+		x.Children(func() {
+			ui.Text("×").Style(style.FontSize(13), style.TextColor(p.mute), style.GroupHover(style.TextColor(p.signal)))
+		})
+	})
+}
+
+// scopeAdd is ＋ 筛选: each filter a submenu, its value beside it.
+func scopeAdd(p *pal, fields func() []scopeField) {
+	label := i18n.T("＋ 筛选", "＋ Filter")
+	b := ui.ButtonBase().Key("fadd").Label(label)
+	col := ctlFrame(b, p, ctlQuiet, ctlChipH)
+	b.Style(style.Radius(p.r(ctlR-1)), style.Padding(0, 9))
+	b.Children(func() { ctlWord(p, label, col, 600).Style(style.FontSize(12), ctlQuietWord(p)) })
+	b.Menu(func(m *ui.Menu) {
+		m.MaxWidth(320)
+		for _, f := range fields() {
+			m.Submenu(f.label, f.build).ID(f.key).Trailing(f.value)
+		}
+	})
+}
+
+// commonRegionsRow is the common regions being chosen, as chips, under
+// the filter box while 地区's 调整常用地区 is on. The counts are of the
+// sources q, the group's policy as the row is made, allows.
+func (u *UI) commonRegionsRow(p *pal, q routes.Policy) {
+	ui.Row().Key("common").Style(style.Wrap(true), style.GapX(2), style.GapY(4), style.Align(style.Center), style.Padding(0, paneX, space3, paneX), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+		ui.Dynamic(func() {
+			nodes := u.snap.Get().Nodes
+			count := func(match func(NodeView) bool) string {
+				n := 0
+				for _, v := range nodes {
+					if match(v) {
+						n++
+					}
+				}
+				return fmt.Sprintf(" %d", n)
+			}
+			u.commonEditor(p, u.shownSettings().CommonRegions, regionCounts(nodes), func(r string) (label, widest string) {
 				in := func(n NodeView) bool { return n.Where.Place != nil && n.Where.Place.Country == r }
 				return r + count(func(n NodeView) bool {
 					return in(n) && q.FromProvider(n.Provider)
 				}), r + count(in)
 			})
 		})
-		row("providers", i18n.T("来源", "From"), func() {
-			all := i18n.T("全部", "All")
-			chip(c, p, "all", all, all, len(q.Providers) == 0, func() { u.changePolicy(rid, func(q *routes.Policy) { q.Providers, q.ExceptProviders = nil, false }) })
-			for _, pv := range u.snap.Providers {
-				if !pv.Enabled {
-					continue
-				}
-				id := pv.ID
-				in := func(n NodeView) bool { return n.Provider == id }
-				label := pv.Name + count(func(n NodeView) bool {
-					return in(n) && (len(q.Regions) == 0 || n.Where.Place != nil && slices.Contains(q.Regions, n.Where.Place.Country))
-				})
-				picked := slices.Contains(q.Providers, id)
-				chipStruck(c, p, id, label, pv.Name+count(in), picked, picked && q.ExceptProviders, func() {
-					u.changePolicy(rid, func(q *routes.Policy) {
-						if q.Providers = toggled(q.Providers, id); len(q.Providers) == 0 {
-							q.ExceptProviders = false // 全部 again, which starts over at 只用
-						}
-					})
-				})
+	})
+}
+
+// nodeRegion is one of the node list's regions: a country, "" for all,
+// or "?" for nodes whose place isn't known.
+type nodeRegion struct{ id, flag, label string }
+
+// regionChip is the region the list shows outside 自动最快: a chip in the
+// filter box while one is chosen, and ＋ 筛选's 地区, whose menu has each
+// region's nodes counted.
+func (u *UI) regionChip(p *pal, regions []nodeRegion) []scopeField {
+	count := func(id string) int {
+		n := 0
+		for _, v := range u.snap.Peek().Nodes {
+			switch pl := v.Where.Place; {
+			case id == "", id == "?" && pl == nil, pl != nil && pl.Country == id:
+				n++
 			}
-			// What the picked ones are: the only ones used, or the ones
-			// left out (a provider added later is then used too).
-			if len(q.Providers) > 0 {
-				ui.Box(c).Width(10)
-				only, except := i18n.T("只用所选", "Only these"), i18n.T("排除所选", "All but these")
-				chip(c, p, "only", only, only, !q.ExceptProviders, func() {
-					u.changePolicy(rid, func(q *routes.Policy) { q.ExceptProviders = false })
-				})
-				chip(c, p, "except", except, except, q.ExceptProviders, func() {
-					u.changePolicy(rid, func(q *routes.Policy) { q.ExceptProviders = true })
-				})
+		}
+		return n
+	}
+	word := func(r nodeRegion) string {
+		switch {
+		case r.id == "":
+			return i18n.T("全部地区", "All regions")
+		case r.flag != "" && r.flag != "-":
+			return r.flag + " " + r.label
+		}
+		return r.label
+	}
+	field := func(cur string) scopeField {
+		shown := regions[0]
+		for _, r := range regions {
+			if r.id == cur {
+				shown = r
 			}
-		})
-		row("nodes", i18n.T("节点", "Nodes"), func() {
-			h := &u.home
-			picking := h.picking == rid
-			all := i18n.T("全部", "All")
-			chip(c, p, "all", all, all, len(q.Nodes) == 0 && !picking, func() {
-				h.picking = ""
-				u.changePolicy(rid, func(q *routes.Policy) { q.Nodes, q.ExceptNodes = nil, false })
-			})
-			// The count says what the picks are, as on the phone: the only
-			// nodes used, or the ones left out. The chip keeps the width of
-			// the longest so switching between them does not move the row.
-			picked := func(n int) string { return fmt.Sprintf(i18n.T("已选 %d", "%d picked"), n) }
-			if q.ExceptNodes {
-				picked = func(n int) string { return fmt.Sprintf(i18n.T("已排除 %d", "%d excluded"), n) }
-			}
-			pick := i18n.T("挑选…", "Pick…")
-			if len(q.Nodes) > 0 {
-				pick = picked(len(q.Nodes))
-			}
-			widest := i18n.T("挑选…", "Pick…")
-			for _, w := range []string{fmt.Sprintf(i18n.T("已选 %d", "%d picked"), max(len(q.Nodes), 10)), fmt.Sprintf(i18n.T("已排除 %d", "%d excluded"), max(len(q.Nodes), 10))} {
-				if len(w) > len(widest) {
-					widest = w
-				}
-			}
-			chip(c, p, "pick", pick, widest, len(q.Nodes) > 0 || picking, func() {
-				if picking {
-					h.picking = ""
-				} else {
-					h.picking = rid
-				}
-			})
-			if picking {
-				ui.ButtonBase(c.Key("done")).Padding(3, 10).OnClick(func() { h.picking = "" }).Children(func() {
-					ui.Text(c, i18n.T("完成", "Done")).FontSize(12).FontWeight(600).TextColor(p.ink).Underline().NoWrap()
-				})
-			}
-			// What the picked nodes are: the only ones used, or the ones
-			// left out, as the providers row above does. Shown as soon as
-			// picking starts, before the first node is ticked.
-			if picking || len(q.Nodes) > 0 {
-				ui.Box(c).Width(10)
-				only, except := i18n.T("只用所选", "Only these"), i18n.T("排除所选", "All but these")
-				chip(c, p, "nodes-only", only, only, !q.ExceptNodes, func() {
-					u.changePolicy(rid, func(q *routes.Policy) { q.ExceptNodes = false })
-				})
-				chip(c, p, "nodes-except", except, except, q.ExceptNodes, func() {
-					u.changePolicy(rid, func(q *routes.Policy) { q.ExceptNodes = true })
-				})
-			}
-		})
-		row("by", i18n.T("选法", "By"), func() {
-			delay, dl := i18n.T("延迟", "Delay"), i18n.T("下载速度", "Download speed")
-			chip(c, p, "delay", delay, delay, q.DownloadEvery == 0, func() {
-				u.changePolicy(rid, func(q *routes.Policy) { q.DownloadEvery = 0 })
-			})
-			chip(c, p, "download", dl, dl, q.DownloadEvery > 0, func() {
-				u.changePolicy(rid, func(q *routes.Policy) {
-					if q.DownloadEvery == 0 {
-						q.DownloadEvery = defaultDownloadEvery
+		}
+		value := word(shown)
+		if shown.id == "" {
+			value = i18n.T("全部", "All")
+		}
+		return scopeField{key: "region", label: i18n.T("地区", "Where"), value: value, set: cur != "",
+			reset: func() { u.cellRegion().Set("") },
+			build: func(m *ui.Menu) {
+				now := u.cellRegion().Peek()
+				for _, r := range regions {
+					n := count(r.id)
+					if n == 0 && r.id != "" && r.id != now {
+						continue
 					}
-				})
-			})
-			if q.DownloadEvery > 0 {
-				ui.Box(c).Width(10)
-				for _, hrs := range routes.DownloadEveries {
-					label := fmt.Sprintf(i18n.T("每 %d 小时", "Every %d h"), hrs)
-					chip(c, p, fmt.Sprint("every", hrs), label, label, q.DownloadEvery == hrs, func() {
-						u.changePolicy(rid, func(q *routes.Policy) { q.DownloadEvery = hrs })
-					})
+					item := r
+					if r.id != "" && r.id != "?" {
+						item.label = regionMenuLabel(r.id)
+					}
+					m.Item(word(item)).ID("r" + r.id).Radio(now == r.id).Trailing(fmt.Sprint(n)).OnClick(func() { u.cellRegion().Set(r.id) })
 				}
+			}}
+	}
+	ui.DynamicOn(u.cellRegion().Get, func(cur string) {
+		if f := field(cur); f.set {
+			scopeChip(p, f)
+		}
+	})
+	return []scopeField{field(u.cellRegion().Peek())}
+}
+
+// routeTestBtn is the node list's 测速, as 提供商's: a dropdown of the
+// tests, which while one runs says so. byDownload is a group that picks
+// by download speed, whose download test is a round of its schedule now
+// (issue 267); shown is the nodes the filters leave, which a download
+// test takes its nodes from.
+func (u *UI) routeTestBtn(p *pal, rid string, testing, downloading, byDownload bool, shown func() []string) {
+	if testing || downloading {
+		label := i18n.T("测速中…", "Testing…")
+		if downloading {
+			label = i18n.T("下载测速中…", "Downloading…")
+		}
+		// Busy: the toolkit's dimming would fade the shimmer that says so.
+		b := ui.ButtonBase().Key("test").Label(label).Disabled(true).DimDisabled(false).Busy(true)
+		col := ctlFrame(b, p, ctlPlain, ctlM)
+		b.Children(func() { shimmer(ctlWord(p, label, col, 500), true, p) })
+		return
+	}
+	b := selectBtn(p, i18n.T("测速", "Test"), ctlM, false).Key("test")
+	bwLabel := i18n.T("测下载", "Downloads")
+	bwTip := i18n.T("经延迟最低的几个节点各下载一个测速文件，比较真实的下载速度；会用掉一些流量，开始前会先告诉你", "Download a test file through the few nodes with the lowest delay, to compare real download speeds. It uses some traffic; you're told how much before it starts")
+	if byDownload {
+		bwLabel = i18n.T("现在测一轮", "Test round now")
+		bwTip = i18n.T("不等下一轮，现在就测，测完换到下载最快的节点，下一轮从测完时算起；开始前会先告诉你用掉多少流量", "Run the next round now instead of waiting: the fastest download is chosen, and the next round is counted from then. You're told how much traffic it uses before it starts")
+	}
+	b.Menu(func(m *ui.Menu) {
+		m.Item(i18n.T("全部测速", "Test all")).Subtitle(i18n.T("测列表里每个节点的延迟，在这个分组的测速站点上", "Tests the delay of every node listed, on this group's test sites")).OnClick(func() {
+			u.do(func() error { return u.app.testRoute(bg(), rid) })
+		})
+		m.Item(bwLabel).Subtitle(bwTip).OnClick(func() {
+			nodes := shown()
+			if u.app != nil {
+				u.home.bwPlan = u.app.planBandwidth(rid, nodes)
+			} else { // a test's UI: the rows the plan is made from
+				u.home.bwPlan = bandwidthPlan{Nodes: nodes, Cap: speed.DownloadCap, MaxBytes: int64(len(nodes)) * speed.DownloadCap, URL: settings.Defaults.DownloadURL}
 			}
+			u.cellBwOpen().Set(true)
+		})
+		m.Separator()
+		m.Item(i18n.T("测速站点…", "Test sites…")).Subtitle(i18n.T("延迟按第一个站点测，其余的经当前节点测来参考", "Delays are tested on the first site; the rest only through the current node, for reference")).OnClick(func() {
+			u.cellTargetsOpen().Set(true)
+			u.cellTargetsNew().Set("")
+			u.cellTargetsErr().Set("")
 		})
 	})
 }
 
-// exitWord is where a group leaves now, in a few words.
+// nodesMenu is 自动最快's 节点: every node the regions and sources allow,
+// or the ones picked in the list, which are the only ones used or the
+// ones left out.
+func (u *UI) nodesMenu(p *pal, rid string, q routes.Policy) scopeField {
+	picking := u.cellPicking().Peek() == rid
+	value := i18n.T("全部", "All")
+	switch {
+	case len(q.Nodes) > 0 && q.ExceptNodes:
+		value = fmt.Sprintf(i18n.T("已排除 %d", "%d excluded"), len(q.Nodes))
+	case len(q.Nodes) > 0:
+		value = fmt.Sprintf(i18n.T("已选 %d", "%d picked"), len(q.Nodes))
+	case picking:
+		value = i18n.T("挑选中", "Picking")
+	}
+	all := func() {
+		u.cellPicking().Set("")
+		u.draftPolicy(rid, func(q *routes.Policy) { q.Nodes, q.ExceptNodes = nil, false })
+	}
+	return scopeField{key: "nodes-menu", label: i18n.T("节点", "Nodes"), value: value, set: len(q.Nodes) > 0 || picking,
+		reset: all,
+		build: func(m *ui.Menu) {
+			q := u.policyNow(rid)
+			picking := u.cellPicking().Peek() == rid
+			m.Item(i18n.T("全部节点", "All nodes")).ID("all").Radio(len(q.Nodes) == 0 && !picking).OnClick(all)
+			pick := i18n.T("在列表里挑选…", "Pick in the list…")
+			if len(q.Nodes) > 0 {
+				pick = i18n.T("在列表里改选…", "Change the picks…")
+			}
+			m.Item(pick).ID("pick").Radio(len(q.Nodes) > 0 || picking).OnClick(func() { u.cellPicking().Set(rid) })
+			if picking || len(q.Nodes) > 0 {
+				m.Separator()
+				m.Item(i18n.T("只用所选", "Only these")).ID("only").Radio(!q.ExceptNodes).OnClick(func() {
+					u.draftPolicy(rid, func(q *routes.Policy) { q.ExceptNodes = false })
+				})
+				m.Item(i18n.T("排除所选", "All but these")).ID("except").Radio(q.ExceptNodes).OnClick(func() {
+					u.draftPolicy(rid, func(q *routes.Policy) { q.ExceptNodes = true })
+				})
+			}
+		}}
+}
+
+// byMenu is 自动最快's 选法: by delay, or by download speed on a schedule.
+func (u *UI) byMenu(p *pal, rid string, q routes.Policy) scopeField {
+	every := func(hrs int) string { return fmt.Sprintf(i18n.T("每 %d 小时", "Every %d h"), hrs) }
+	value := i18n.T("延迟", "Delay")
+	if q.DownloadEvery > 0 {
+		value = i18n.T("下载速度 · ", "Download · ") + every(q.DownloadEvery)
+	}
+	set := func(hrs int) func() {
+		return func() { u.changePolicy(rid, func(q *routes.Policy) { q.DownloadEvery = hrs }) }
+	}
+	return scopeField{key: "by-menu", label: i18n.T("选法", "By"), value: value, set: q.DownloadEvery > 0,
+		reset: set(0),
+		build: func(m *ui.Menu) {
+			q := u.policyNow(rid)
+			m.Item(i18n.T("延迟最低", "Lowest delay")).ID("delay").Radio(q.DownloadEvery == 0).OnClick(set(0))
+			m.Separator()
+			m.Item(i18n.T("下载速度最快，测速间隔：", "Fastest download, tested:")).ID("dl-head").Disabled(true)
+			for _, hrs := range routes.DownloadEveries {
+				m.Item(every(hrs)).ID(fmt.Sprint("every", hrs)).Radio(q.DownloadEvery == hrs).OnClick(set(hrs))
+			}
+		}}
+}
+
+// exitWord is where a group leaves now, in a few words. Read in a binding,
+// it follows the nodes.
 func (u *UI) exitWord(r RouteView) string {
 	if r.Direct {
 		return noNodeWord(r)
@@ -584,7 +691,7 @@ func (u *UI) nodeDisplay(name string) string {
 	if n, ok := u.node(name); ok {
 		return n.Display
 	}
-	return geo.Visible(display(name))
+	return geo.Label(display(name))
 }
 
 // nodeFlag2 is a node's flag as text, with a space after it.
@@ -597,6 +704,9 @@ func nodeFlag2(n NodeView) string {
 
 // policyWord is a strategy in a few words: 自动最快 · HK.
 func (u *UI) policyWord(r RouteView) string {
+	if u.following(r.ID) {
+		return followWord()
+	}
 	if r.Direct {
 		return noNodeWord(r)
 	}
@@ -619,85 +729,18 @@ func (u *UI) policyWord(r RouteView) string {
 	return modeName(q.Mode)
 }
 
-func (u *UI) delayWord(r RouteView) (string, ui.Color, bool) {
+// delayWord is a group's delay, and whether its node was tested.
+func (u *UI) delayWord(r RouteView) (string, style.Color, bool) {
 	n, ok := u.node(r.Node)
 	if r.Direct || r.Broken != "" || !ok {
-		return "—", ui.Color{}, false
+		return "—", style.Transparent, false
 	}
 	n = n.On(r.ID)
 	u.see(n.Name, r.Main.URL)
-	return fmtDelay(n), ui.Color{}, n.Tested
+	return fmtDelay(n), style.Transparent, n.Tested
 }
 
 // ---- The page ----
-
-func (u *UI) routesPage(c *ui.Context, p *pal) {
-	if u.snap.Imported != nil {
-		u.importedPage(c, p)
-		return
-	}
-	s := u.shownSettings()
-	all := routes.Build(s.Routing, s.Rules)
-	st := &u.routes
-	at := slices.IndexFunc(all, func(r routes.Route) bool { return r.ID == st.group })
-	if at < 0 {
-		u.selectGroup(routes.Default)
-		at = max(0, slices.IndexFunc(all, func(r routes.Route) bool { return r.ID == routes.Default }))
-	}
-	nsvc, nrules := 0, 0
-	for _, r := range all {
-		for _, sv := range r.Services {
-			if !sv.Mine && !sv.Off {
-				nsvc++
-			}
-			nrules += len(sv.Live())
-		}
-	}
-	st.order = u.orderOf(s, all)
-	ui.Column(c).Fill().Children(func() {
-		pageHead(c, p, i18n.T("路由组 · 流量往哪里去", "Routes · Where traffic goes"),
-			fmt.Sprintf(i18n.T("%d 个路由组", "%d route groups"), len(all)),
-			fmt.Sprintf(i18n.T("%d 个服务 · %d 条规则，从上到下匹配", "%d services · %d rules, tried from the top down"), nsvc, nrules), true, nil)
-		u.routesTester(c, p, s, all)
-		u.hiddenBanner(c, p, all)
-		ui.Row(c).Grow(1).Basis(0).MinHeight(0).Padding(0, 26, 18, 26).Gap(18).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Width(244).Shrink(0).Gap(8).Children(func() {
-				ui.Scroll(c.Key("list")).Grow(1).Basis(0).MinHeight(0).Gap(2).Children(func() {
-					u.devItem(c, p)
-					for _, r := range all {
-						if r.ID != routes.Default {
-							u.routesItem(c, p, r)
-						}
-					}
-					ui.Text(c, i18n.T("以上规则都没命中", "None of the rules above matched")).FontSize(11).FontWeight(600).TextColor(p.mute).SingleLine().Padding(8, 10, 2, 10)
-					u.routesItem(c, p, all[slices.IndexFunc(all, func(r routes.Route) bool { return r.ID == routes.Default })])
-				})
-				ui.Text(c, i18n.T("从上到下匹配：第一个有规则能认出这个连接的路由组决定它走哪里，规则写得多具体都不改变这个顺序。拖动可以调整顺序。", "Tried from the top down: the first group with a rule that knows a connection decides where it goes, however specific a rule below is. Drag to reorder.")).
-					FontSize(11).TextColor(p.mute).Padding(0, 10)
-				btn(c.Key("new"), p, i18n.T("＋ 新建路由组", "＋ New route group")).AlignSelf(ui.Start).OnClick(func() { u.newGroup(all) })
-			})
-			main := ui.Scroll(c.Key("main:"+st.group)).Grow(1).Basis(0).MinWidth(0).Padding(0, 12, 0, 0)
-			// Both last as long as the column: a group comes up at its top,
-			// with 我添加的 first if it has rules then, and keeps that order
-			// while it shows, so that adding the first rule or removing the
-			// last doesn't carry the list away from under the pointer.
-			st.main = ui.Local(main, "scroll", func() ui.ScrollState { return ui.ScrollState{} })
-			mineUp := *ui.Local(main, "mine-up", func() bool { return hasMine(all[at]) })
-			main.TrackScroll(st.main).Children(func() {
-				u.routesGroup(c, p, all, all[at], mineUp)
-			})
-		})
-	})
-}
-
-func (u *UI) newGroup(all []routes.Route) {
-	base := i18n.T("新路由组", "New group")
-	s := u.shownSettings().Clone()
-	id := s.Routing.AddGroup(s.Rules, base)
-	u.changeRouting(func(s *settings.Settings) { s.Routing.AddGroup(s.Rules, base) }, nil)
-	u.selectGroup(id)
-	u.routes.focusName = true
-}
 
 // groupDrag and setDrag are a route group and a rule set being dragged to
 // another's place, by their ids.
@@ -706,170 +749,177 @@ type (
 	setDrag   string
 )
 
-// sortsGroup makes group id's row b one to drag to another group's place,
-// and the place of a group dragged to it. mark, called among the row's
-// children, draws the edge the dragged group would come in at: under this
-// one if it comes from above, over it if from below.
-func (u *UI) sortsGroup(c *ui.Context, p *pal, b ui.Element, id string) (mark func()) {
-	b.Drag(groupDrag(id)).Tooltip(i18n.T("拖动调整顺序", "Drag to reorder"))
-	if b.Dragging() {
-		b.Opacity(.35)
-	}
-	if d, ok := ui.Drop[groupDrag](b); ok && string(d) != id {
-		u.changeRouting(func(s *settings.Settings) { s.Routing.MoveGroup(string(d), id) }, nil)
-	}
-	d, over := ui.DragOver[groupDrag](b)
+// sortsGroup makes group id's row b the place of a group dragged to it.
+// mark, called among the row's children, draws the edge the dragged group
+// would come in at: under this one if it comes from above, over it if from
+// below. The group is dragged by its grip (groupGrip), not by the row: the
+// rest of the row scrolls the list under a finger, and opens the group.
+func (u *UI) sortsGroup(p *pal, b ui.Element, id string) (mark func()) {
+	over := ui.NewSignal(groupDrag(""))
+	b.OnDrop(func(d groupDrag, _ ui.Point) {
+		over.Set("")
+		if string(d) != id {
+			u.changeRouting(func(s *settings.Settings) { s.Routing.MoveGroup(string(d), id) }, nil)
+		}
+	})
+	b.OnDragOver(func(d groupDrag, in bool) {
+		if !in {
+			d = ""
+		}
+		over.Set(d)
+	})
 	return func() {
-		if !over || string(d) == id {
-			return
-		}
-		order := u.shownSettings().Routing.GroupOrder()
-		line := ui.Box(c.Key("drop")).Absolute().Left(0).Right(0).Height(2).Radius(1).Background(p.accentLine).IgnoreInput(true).AccessHidden(true)
-		if slices.Index(order, string(d)) < slices.Index(order, id) {
-			line.Bottom(0)
-		} else {
-			line.Top(0)
-		}
+		ui.DynamicOn(over.Get, func(d groupDrag) {
+			if d == "" || string(d) == id {
+				return
+			}
+			order := u.settingsNow().Routing.GroupOrder()
+			edge := style.Top(0)
+			if slices.Index(order, string(d)) < slices.Index(order, id) {
+				edge = style.Bottom(0)
+			}
+			ui.Box().Key("drop").Style(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Height(2), style.Radius(1), style.Background(p.accentLine), edge).IgnoreInput(true).AccessHidden(true)
+		})
 	}
+}
+
+// groupGrip is the handle group id's row b is dragged by: the row's left
+// edge, w wide and as tall as the row, with the grip drawn in it 4 DIPs
+// in, darker while the row is under the pointer. While it drags, the row
+// fades where it was.
+func (u *UI) groupGrip(p *pal, b ui.Element, id string, w float32) ui.Element {
+	return dragGrip(p, b, groupDrag(id), w, 4)
+}
+
+// dragGrip is the handle row b is dragged by, carrying v: its left edge,
+// w wide, the grip in it in DIPs in.
+func dragGrip(p *pal, b ui.Element, v any, w, in float32) ui.Element {
+	dragging := ui.NewSignal(false)
+	b.Group().Style(ui.LiveOpacity(func() float32 {
+		if dragging.Get() {
+			return .35
+		}
+		return 1
+	}))
+	g := ui.Column().Key("grip").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Bottom(0), style.Width(w), style.Padding(0, 0, 0, in), style.Justify(style.Center), style.Align(style.Start),
+		style.Cursor(style.CursorGrab), style.When(dragging, style.Cursor(style.CursorGrabbing))).
+		Drag(v).OnDragging(dragging.Set).Tooltip(i18n.T("拖动调整顺序", "Drag to reorder")).AccessHidden(true)
+	return g.Children(func() {
+		grip(p.faint, 8, style.GroupHover(style.Background(p.ink2)), style.When(dragging, style.Background(p.ink2)))
+	})
 }
 
 // grip is three bars, the mark of a row that can be dragged, in a box of
-// size.
-func grip(c *ui.Context, col ui.Color, size float32) ui.Element {
-	return ui.Column(c).Size(size, size).Shrink(0).Justify(ui.Center).AlignItems(ui.Stretch).Gap(2.5).IgnoreInput(true).AccessHidden(true).Children(func() {
+// size; more styles the bars, as their color under the pointer.
+func grip(col style.Color, size float32, more ...style.Attr) ui.Element {
+	return ui.Column().Style(style.Width(size), style.Height(size), style.NoShrink(true), style.Justify(style.Center), style.Align(style.Stretch), style.Gap(2.5)).IgnoreInput(true).AccessHidden(true).Children(func() {
 		for range 3 {
-			ui.Box(c).Height(1.5).Radius(1).Background(col)
+			ui.Box().Style(style.Height(1.5), style.Radius(1), style.Background(col)).Style(more...)
 		}
 	})
 }
 
-func (u *UI) routesItem(c *ui.Context, p *pal, r routes.Route) {
+// testerPath is where the address being tested goes, as one chip: the
+// node it leaves by, which opens its group at the rule; the group, the
+// service and the rule in its tooltip. Nothing while the field is empty.
+// It follows what is typed and the settings.
+func (u *UI) testerPath(p *pal) {
 	st := &u.routes
-	on := st.group == r.ID
-	v := u.route(r.ID)
-	b := ui.ButtonBase(c.Key(r.ID)).Column().Gap(2).Padding(8, 10).Radius(p.r(8)).AlignItems(ui.Stretch)
-	switch {
-	case on:
-		b.Background(p.hair2)
-	case b.Hovered():
-		b.Background(p.hover)
+	quiet := func(word, tip string, col style.Color) {
+		ui.Text(word).Style(style.FontSize(12), style.TextColor(col), style.SingleLine(true), style.Shrink(1), style.MinWidth(0), style.Margin(0, 6, 0, 0)).Tooltip(tip)
 	}
-	movable := routes.Movable(r.ID)
-	mark := func() {}
-	if movable {
-		mark = u.sortsGroup(c, p, b, r.ID)
-	}
-	b.OnClick(func() { u.selectGroup(r.ID) }).Children(func() {
-		mark()
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			swatch(c, p.routeColor(r.ID), 9).Shrink(0)
-			ui.Text(c, routes.Title(r)).FontSize(13).FontWeight(600).TextColor(p.ink).SingleLine().Grow(1).Basis(0).MinWidth(0)
-			if d, _, _ := u.delayWord(v); !r.Direct {
-				ui.Text(c, d).FontSize(11.5).FontFeatures("tnum").TextColor(p.mute).NoWrap().Shrink(0)
+	ui.Dynamic(func() {
+		typed := st.test.Get()
+		if strings.TrimSpace(typed) == "" {
+			return
+		}
+		conn, err := routes.ParseConn(typed)
+		if err != nil {
+			quiet(i18n.T("看不懂", "Can't read it"), err.Error(), p.signal)
+			return
+		}
+		s := u.shownSettings()
+		all := routes.Build(s.Routing, s.Rules)
+		host := conn.Host
+		if r, ok := u.takenByDev(all, routes.Active(all, s.Rules), host); ok && host != "" { // before every group
+			to := r.Target
+			if to == devnet.Direct {
+				to = i18n.T("直接连接", "Direct")
 			}
-		})
-		line := u.exitWord(v)
-		if r.Direct && !v.Direct { // just chosen: the app has yet to say so
-			line = noNodeWord(v)
+			chip := ui.Row().Key("dev").Style(style.Gap(6), style.Align(style.Center), style.Padding(3, 8), style.Radius(p.r(6)), style.Background(p.paper), style.Shrink(1), style.MinWidth(0)).
+				Tooltip(i18n.T("开发者网络", "Developer networks") + " / " + r.Text + " → " + to)
+			chip.Children(func() {
+				swatch(p.faint, 8).Style(style.NoShrink(true))
+				ui.Text(to).Style(style.FontSize(12.5), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+			})
+			return
 		}
-		if !r.Direct {
-			line = modeName(u.policy(r.ID).Mode) + " · " + line
+		id, rule, set, _, sure := routes.ExplainConn(conn, routes.Active(all, s.Rules), all, u.matchRuleSet())
+		if !sure {
+			switch u.snap.Get().Mode {
+			case "direct":
+				quiet(i18n.T("直接连接", "Direct"), i18n.T("直连模式", "Direct mode"), p.ink2)
+				return
+			case "global":
+				v := u.route(routes.Default)
+				quiet(u.exitWord(v), i18n.T("全局模式", "Global mode")+" · "+v.Name, p.ink2)
+				return
+			}
 		}
-		col := p.mute
-		if v.Broken != "" {
-			col = p.signal
-		}
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			shimmer(ui.Text(c, line).FontSize(11.5).TextColor(col).SingleLine(), u.pending("node:"+r.ID), p).Margin(0, 0, 0, 17).Grow(1).Basis(0).MinWidth(0)
-			if movable {
-				gc := p.faint
-				if b.Hovered() {
-					gc = p.ink2
+		seen := false
+		if !sure && host != "" {
+			conns := u.act.conns.Get()
+			for i := len(conns) - 1; i >= 0; i-- {
+				if cn := conns[i]; (cn.Host == host || cn.IP == host) && cn.Route != "" {
+					id, rule, seen = cn.Route, actRule(cn), true
+					break
 				}
-				grip(c, gc, 10)
-			}
-		})
-	})
-}
-
-// routesTester says where an address would go: group, service and rule.
-func (u *UI) routesTester(c *ui.Context, p *pal, s settings.Settings, all []routes.Route) {
-	st := &u.routes
-	ui.Row(c).Margin(0, 26, 12, 26).Padding(8, 14).Gap(12).AlignItems(ui.Center).Radius(p.r(10)).Background(p.card).Border(1, p.hair).Children(func() {
-		ui.Text(c, i18n.T("测试一个地址", "Test an address")).FontSize(12.5).FontWeight(600).TextColor(p.ink).NoWrap().Shrink(0)
-		ui.TextInput(c.Key("test"), &st.test).Label(i18n.T("测试地址", "Address to test")).Placeholder(i18n.T("api.anthropic.com 或 github.com:22", "api.anthropic.com or github.com:22")).
-			Padding(4, 8).Radius(p.r(6)).Background(p.paper).Border(1, p.hair).FontSize(12.5).Font(actMono).Width(280).Shrink(0)
-		ui.Row(c).Gap(7).AlignItems(ui.Center).Grow(1).Basis(0).MinWidth(0).Children(func() { u.testerPath(c, p, s, all) })
-	})
-}
-
-func (u *UI) testerPath(c *ui.Context, p *pal, s settings.Settings, all []routes.Route) {
-	st := &u.routes
-	sep := func(t string) { ui.Text(c, t).FontSize(12).TextColor(p.faint).Shrink(0) }
-	if strings.TrimSpace(st.test) == "" {
-		ui.Text(c, i18n.T("输入域名或 IP，可加端口，看它会走哪里", "Type a domain or an IP, a port after it if you like, to see where it goes")).FontSize(12).TextColor(p.faint).SingleLine()
-		return
-	}
-	conn, err := routes.ParseConn(st.test)
-	if err != nil {
-		ui.Text(c, err.Error()).FontSize(12).TextColor(p.signal).SingleLine()
-		return
-	}
-	host := conn.Host
-	if r, ok := u.takenByDev(all, routes.Active(all, s.Rules), host); ok && host != "" { // before every group
-		swatch(c, p.faint, 9).Shrink(0)
-		ui.Text(c, i18n.T("开发者网络", "Developer networks")).FontSize(12.5).FontWeight(600).TextColor(p.ink).NoWrap().Shrink(0)
-		sep("/")
-		ui.Text(c, r.Text).FontSize(11.5).Font(actMono).TextColor(p.mute).SingleLine().Shrink(1).MinWidth(0)
-		sep("→")
-		to := r.Target
-		if to == devnet.Direct {
-			to = i18n.T("直接连接", "Direct")
-		}
-		ui.Text(c, to).FontSize(12.5).FontWeight(600).TextColor(p.ink).SingleLine().Shrink(1).MinWidth(0)
-		return
-	}
-	id, rule, set, _, sure := routes.ExplainConn(conn, routes.Active(all, s.Rules), all, u.matchRuleSet())
-	seen := false
-	if !sure && host != "" {
-		for i := len(u.act.conns) - 1; i >= 0; i-- {
-			if cn := u.act.conns[i]; (cn.Host == host || cn.IP == host) && cn.Route != "" {
-				id, rule, seen = cn.Route, actRule(cn), true
-				break
 			}
 		}
-	}
-	if id == "" {
-		ui.Text(c, i18n.T("没有命中域名规则：国内网站和局域网按 GeoSite / GeoIP 走「直连」，其余归「其他流量」。", "No domain rule matches it: mainland sites and the LAN go Direct by GeoSite / GeoIP, the rest is Other.")).
-			FontSize(12).TextColor(p.ink2).SingleLine().Tooltip(host)
-		return
-	}
-	v := u.route(id)
-	swatch(c, p.routeColor(id), 9).Shrink(0)
-	ui.Text(c, v.Name).FontSize(12.5).FontWeight(600).TextColor(p.ink).NoWrap().Shrink(0)
-	var sv routes.Service
-	found := false
-	if !seen {
-		if set != "" {
-			sv, found = routes.FindMatched(all, "RuleSet", routes.RuleSetProvider(set))
-		} else {
-			sv, found = routes.FindRule(all, rule)
+		if id == "" {
+			v := u.route(routes.Default)
+			to := v.Name
+			if v.Direct {
+				to = noNodeWord(v)
+			}
+			word := fmt.Sprintf(i18n.T("兜底：%s", "Fallback: %s"), to)
+			tip := fmt.Sprintf(i18n.T("连接时若仍未命中其他规则，将走「%s」。当前出口：%s", "If no other rule matches at connection time, traffic uses %s. Current exit: %s"), v.Name, u.exitWord(v))
+			quiet(word, tip, p.ink2)
+			return
 		}
+		v := u.route(id)
+		if !sure && !seen {
+			tip := fmt.Sprintf(i18n.T("前面有规则会先解析这个域名，按解析到的 IP 匹配。没被它们接走时走「%s」", "A rule before it looks the name up and matches the IP it gets. If that rule doesn't take it, traffic uses %s"), v.Name)
+			quiet(i18n.T("取决于解析结果", "Depends on DNS result"), tip, p.ink2)
+			return
+		}
+		var sv routes.Service
+		found := false
+		if !seen {
+			if set != "" {
+				sv, found = routes.FindMatched(all, "RuleSet", routes.RuleSetProvider(set))
+			} else {
+				sv, found = routes.FindRule(all, rule)
+			}
+		}
+		tip := v.Name
 		if found {
-			sep("/")
-			ui.Text(c, routes.ServiceTitle(sv)).FontSize(12.5).TextColor(p.ink).NoWrap().Shrink(0)
+			tip += " / " + routes.ServiceTitle(sv)
 		}
-	}
-	sep("/")
-	ui.Text(c, rule).FontSize(11.5).Font(actMono).TextColor(p.mute).SingleLine().Shrink(1).MinWidth(0)
-	sep("→")
-	ui.Text(c, u.exitWord(v)).FontSize(12.5).FontWeight(600).TextColor(p.ink).SingleLine().Shrink(1).MinWidth(0)
-	if found {
-		ui.Spacer(c)
-		ui.ButtonBase(c.Key("see")).Shrink(0).OnClick(func() { u.openRoutes(id, sv.ID) }).Children(func() {
-			ui.Text(c, i18n.T("查看", "View")).FontSize(12).FontWeight(600).Underline().TextColor(p.ink).NoWrap()
+		tip += " / " + rule
+		svc := ""
+		if found {
+			svc = sv.ID
+		}
+		node := u.exitWord(v)
+		ui.ButtonBase().Key("see").Style(style.Direction(style.Horizontal), style.Gap(6), style.Align(style.Center), style.Padding(3, 8), style.Radius(p.r(6)), style.Background(p.paper), style.Shrink(1), style.MinWidth(0)).
+			Label(fmt.Sprintf(i18n.T("查看 %s：%s", "View %s: %s"), v.Name, node)).Tooltip(tip).
+			OnClick(func() { u.openRoutes(id, svc) }).Children(func() {
+			swatch(p.routeColor(id), 8).Style(style.NoShrink(true))
+			ui.Text(node).Style(style.FontSize(12.5), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+			ui.Icon(nextIcon).Style(style.Width(11), style.Height(11), style.NoShrink(true), style.TextColor(p.faint))
 		})
-	}
+	})
 }
 
 // hasMine tells whether r's 我添加的 has rules.
@@ -882,87 +932,60 @@ func hasMine(r routes.Route) bool {
 	return false
 }
 
-// routesGroup is the chosen group: name, strategy, services. 我添加的 is
-// listed first when mineUp, and last otherwise.
-func (u *UI) routesGroup(c *ui.Context, p *pal, all []routes.Route, r routes.Route, mineUp bool) {
+// groupName is a route group's name as a title, which can be edited in
+// place where the group can be renamed: in 路由组 and in the home page's
+// detail of the group. It follows a rename made elsewhere.
+func (u *UI) groupName(p *pal, all []routes.Route, r routes.Route, size float32) ui.Element {
 	st := &u.routes
-	v := u.route(r.ID)
-	fixedName := routes.Fixed(r.ID)
-	if st.nameOf != r.ID {
-		st.name, st.nameOf, st.nameErr = routes.Title(r), r.ID, ""
+	rid := r.ID
+	if routes.Fixed(rid) {
+		return ui.Text(routes.Title(r)).Style(style.FontSize(size), style.FontWeight(700), style.TextColor(p.ink), style.NoWrap(true))
 	}
-	named := 0
-	live := 0
-	for _, sv := range r.Services {
-		if !sv.Mine && !sv.Off {
-			named++
+	title := func() string {
+		if g, ok := groupOf(u.built(), rid); ok {
+			return routes.Title(g)
 		}
-		live += len(sv.Live())
+		return ""
 	}
-	share := int(v.Share*100 + .5)
-	count := fmt.Sprintf(i18n.T("今日 %d%% 的流量", "%d%% of today's traffic"), share)
-	if r.ID != routes.Default {
-		count = fmt.Sprintf(i18n.T("%d 个服务 · %d 条规则 · 今日 %d%% 的流量", "%d services · %d rules · %d%% of today's traffic"), named, live, share)
-	}
-	if r.Reject { // it carries none
-		count = fmt.Sprintf(i18n.T("%d 个服务 · %d 条规则", "%d services · %d rules"), named, live)
-	}
-	ui.Row(c).Gap(10).AlignItems(ui.Center).Padding(2, 0, 10, 0).Children(func() {
-		swatch(c, p.routeColor(r.ID), 12).Shrink(0)
-		if fixedName {
-			ui.Text(c, routes.Title(r)).FontSize(22).FontWeight(700).TextColor(p.ink).NoWrap()
-		} else {
-			in := ui.TextInput(c.Key("name"), &st.name).Bind(&st.nameH).Label(i18n.T("路由组名字", "Route group name")).
-				FontSize(22).FontWeight(700).TextColor(p.ink).Padding(0, 4).Margin(0, 0, 0, -4).Radius(p.r(6)).Grow(1).Basis(0).MinWidth(0)
-			if st.focusName {
-				st.focusName = false
-				st.nameH.Focus(c)
-			}
-			switch {
-			case st.nameErr != "":
-				in.Border(1, p.signal)
-			case st.nameH.Focused(c):
-				in.Border(1, p.hair)
-			default: // reads as the title until it's being edited
-				in.Border(1, ui.RGBA(0, 0, 0, 0)).Background(ui.RGBA(0, 0, 0, 0))
-			}
-			if in.Changed() {
-				st.nameErr = routes.GroupNameError(all, r.ID, st.name)
-				if st.nameErr == "" {
-					name := st.name
-					u.changeRouting(func(s *settings.Settings) { s.Routing.RenameGroup(r.ID, name) }, nil)
-				}
-			}
+	ui.Watch(title, func(t, _ string) {
+		if st.nameOf.Peek() != rid || st.nameErr.Peek() == "" {
+			st.name.Set(t)
+			st.nameOf.Set(rid)
+			st.nameErr.Set("")
 		}
-		if fixedName {
-			ui.Spacer(c)
-		}
-		ui.Text(c, count).FontSize(12).FontFeatures("tnum").TextColor(p.mute).NoWrap().Shrink(0)
 	})
-	if st.nameErr != "" {
-		ui.Text(c, st.nameErr).FontSize(11.5).TextColor(p.signal).Padding(0, 0, 8, 22)
+	refused := func() bool { return st.nameErr.Get() != "" && st.nameOf.Get() == rid }
+	in := ui.TextInput(st.name).Key("name").Ref(&st.nameEl).Label(i18n.T("路由组名字", "Route group name")).
+		Style(style.FontSize(size), style.FontWeight(700), style.TextColor(p.ink), style.Padding(0, 4), style.Margin(0, 0, 0, -4), style.Radius(p.r(6)),
+			// Reads as the title until it's being edited.
+			style.BorderWidth(1), style.BorderColor(style.Transparent), style.Background(style.Transparent),
+			style.Focused(style.BorderColor(p.hair)), style.When(refused, style.BorderColor(p.signal)))
+	if st.focusName {
+		st.focusName = false
+		in.AutoFocus()
 	}
-	note := func(t string) {
-		ui.Text(c, t).FontSize(12).TextColor(p.mute).Padding(9, 12).Radius(p.r(8)).Background(p.hair2).Margin(0, 0, 10, 0)
-	}
-	if r.Reject {
-		note(i18n.T("命中这里规则的连接会被拒绝，不经过节点，所以没有节点策略。", "Connections matching the rules here are refused, with no node, so there's no node strategy."))
-	} else if !routes.ChoosesExit(r.ID) {
-		note(i18n.T("这里的流量直接连接，不经过节点，所以没有节点策略。", "Traffic here connects directly, with no node, so there's no node strategy."))
-	} else {
-		ui.Column(c).Margin(0, 0, 14, 0).Children(func() { u.exitChoice(c, p, r.ID) })
-		if !r.Direct {
-			u.strategyCard(c, p, v)
+	return in.OnChange(func() {
+		name := st.name.Peek()
+		st.nameOf.Set(rid)
+		st.nameErr.Set(routes.GroupNameError(u.builtNow(), rid, name))
+		if st.nameErr.Peek() == "" {
+			u.changeRouting(func(s *settings.Settings) { s.Routing.RenameGroup(rid, name) }, nil)
 		}
+	})
+}
+
+// groupServices is a route group's services and their rules, to open, edit
+// and add to: 路由组's, and the 策略明细 of the home page's detail. r is
+// the group, by its id: the services listed follow the settings. mineUp
+// puts 我添加的 first.
+func (u *UI) groupServices(p *pal, all []routes.Route, r routes.Route, mineUp bool) {
+	st := &u.routes
+	rid := r.ID
+	if routes.Pointless(rid) {
+		ui.Text(pointlessNote()).Style(style.FontSize(12), style.TextColor(p.mute), style.Padding(9, 12), style.Radius(p.r(8)), style.Background(p.hair2), style.Margin(0, 0, 10, 0))
 	}
-	if routes.Pointless(r.ID) {
-		note(pointlessNote())
-	}
-	u.servicesHead(c, p, all, r)
-	if st.rs.open {
-		u.ruleSetImport(c, p, all, r)
-	}
-	list := slices.Clone(r.Services)
+	u.servicesHead(p, r)
+	ui.Show(st.rs.open, func() { u.ruleSetImport(p, all, r) })
 	mineAt := func(s routes.Service) int {
 		switch {
 		case s.Source != "": // up here, so that one just imported is in view
@@ -974,394 +997,387 @@ func (u *UI) routesGroup(c *ui.Context, p *pal, all []routes.Route, r routes.Rou
 		}
 		return 3
 	}
-	slices.SortStableFunc(list, func(a, b routes.Service) int { return mineAt(a) - mineAt(b) })
-	ui.Column(c).Children(func() {
-		for _, sv := range list {
-			if sv.Mine && routes.Pointless(r.ID) && len(sv.Rules) == 0 { // nothing can be added there
-				continue
-			}
-			u.serviceRow(c, p, all, r, sv)
-		}
-	})
-	if !fixedName {
-		u.groupDelete(c, p, all, r)
-	}
-}
-
-// strategyCard is one line until opened, then the same control and node
-// list as 代理's in-place expansion.
-func (u *UI) strategyCard(c *ui.Context, p *pal, v RouteView) {
-	st := &u.routes
-	pol := ui.Column(c.Key("pol")).Radius(p.r(10)).Background(p.card).Border(1, p.hair).Margin(0, 0, 14, 0).ClipX()
-	winW, _ := c.Size()
-	lastWinW := ui.Local(pol, "winW", func() float32 { return 0 })
-	winChanged := winW != *lastWinW
-	*lastWinW = winW
-	pol.Children(func() {
-		b := ui.ButtonBase(c.Key("head")).Row().Gap(10).Padding(10, 14).AlignItems(ui.Center)
-		b.Label(i18n.T("节点策略", "Node strategy")).OnClick(func() {
-			st.pol = !st.pol
-			u.home.region, u.home.query, u.home.picking = "", "", ""
-		}).Children(func() {
-			ui.Text(c, i18n.T("节点策略", "Node strategy")).FontSize(12.5).FontWeight(600).TextColor(p.ink).NoWrap().Shrink(0)
-			ui.Text(c, u.policyWord(v)).FontSize(12.5).TextColor(p.ink2).NoWrap().Shrink(0).Margin(0, 0, 0, 4)
-			ui.Text(c, "→").FontSize(12).TextColor(p.faint).Shrink(0)
-			col := p.ink
-			if v.Broken != "" {
-				col = p.signal
-			}
-			shimmer(ui.Text(c, u.exitWord(v)).FontSize(12.5).FontWeight(600).TextColor(col).SingleLine().Shrink(1).MinWidth(0), u.pending("node:"+v.ID), p)
-			ui.Spacer(c)
-			d, _, _ := u.delayWord(v)
-			ui.Text(c, d).FontSize(12).FontFeatures("tnum").TextColor(p.mute).NoWrap().Shrink(0)
-			chevron(c, p.mute, st.pol)
+	listed := func() []routes.Service {
+		g, _ := groupOf(u.built(), rid)
+		list := slices.DeleteFunc(slices.Clone(g.Services), func(sv routes.Service) bool {
+			return sv.Mine && routes.Pointless(rid) && len(sv.Rules) == 0 // nothing can be added there
 		})
-		if st.pol {
-			ui.Row(c).Padding(2, 14, 10, 14).Children(func() { u.stratSeg(c, p, v.ID) })
-			picker := ui.Column(c.Key("picker")).Height(420).BorderWidth(1, 0, 0, 0).BorderColor(p.hair2)
-			w := picker.LayoutBounds().W
-			if w <= 0 {
-				w = max(0, pol.LayoutBounds().W-2) // pol's 1 DIP border on each side
-			}
-			if w <= 0 || winChanged {
-				c.Invalidate()
-			}
-			picker.Children(func() {
-				u.nodePicker(c, p, v.ID, w, nil)
-			})
-		}
+		slices.SortStableFunc(list, func(a, b routes.Service) int { return mineAt(a) - mineAt(b) })
+		return list
+	}
+	ui.Column().Children(func() {
+		ui.For(listed, func(sv routes.Service) string { return sv.ID }, func(sv routes.Service) { u.serviceRow(p, rid, sv) })
 	})
 }
 
-func (u *UI) servicesHead(c *ui.Context, p *pal, all []routes.Route, r routes.Route) {
-	st := &u.routes
+func (u *UI) servicesHead(p *pal, r routes.Route) {
+	if ui.Untrack(onPhone) { // a finger's buttons, and the menu in a sheet
+		u.servicesHeadPhone(p, r.ID)
+		return
+	}
+	rid := r.ID
+	head := ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Padding(4, 0, 8, 0))
+	head.Children(func() {
+		count := func() string {
+			g, _ := groupOf(u.built(), rid)
+			return fmt.Sprintf(i18n.T("服务 · %d", "Services · %d"), servicesListed(g))
+		}
+		ui.Text(count).Style(style.FontSize(11.5), style.FontWeight(700), style.TextColor(p.mute), style.NoWrap(true), style.NoShrink(true))
+		if routes.Pointless(rid) { // nothing put here would change anything
+			return
+		}
+		ui.Box().Style(style.Grow(1), style.Basis(0), style.MaxWidth(8)) // a little air after the count
+		// Short, so it is read whole in the detail's narrow column; the
+		// select's label says it in full. It gives way where the detail is
+		// narrow, so the buttons stay in view. The prompt shows on the
+		// button, not as a choice in the menu, which lists the services of
+		// the other groups as it opens.
+		sel := selectBtn(p, i18n.T("移入服务…", "Move here…"), ctlM, false).Key("move-in")
+		sel.Label(i18n.T("移入已有服务…", "Move a service here…")).Style(style.Grow(1), style.Basis(0), style.MinWidth(96), style.MaxWidth(200))
+		sel.Menu(func(m *ui.Menu) {
+			for _, g := range u.builtNow() {
+				if g.ID == rid {
+					continue
+				}
+				for _, s := range g.Services {
+					if !s.Mine {
+						m.Item(routes.Title(g) + " / " + routes.ServiceTitle(s)).OnClick(func() { u.pullService(rid, s.ID) })
+					}
+				}
+			}
+		})
+		// As tall as the menu beside them: one row of controls.
+		button(p, i18n.T("＋ 导入规则集", "＋ Import rule set"), ctlPlain, ctlM).Key("import-set").OnClick(u.openRuleSetImport)
+		button(p, i18n.T("＋ 新建服务", "＋ New service"), ctlPlain, ctlM).Key("new-service").OnClick(func() { u.newService(rid) })
+	})
+}
+
+// servicesListed is the count over a group's services: those it has, and
+// 我添加的 once it holds rules, which is then a row like them. Empty, that
+// row is only where a rule is added, and is not counted.
+func servicesListed(r routes.Route) int {
 	n := 0
 	for _, s := range r.Services {
-		if !s.Mine {
+		if !s.Mine || len(s.Rules) > 0 {
 			n++
 		}
 	}
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 8, 0).Children(func() {
-		ui.Text(c, fmt.Sprintf(i18n.T("服务 · %d", "Services · %d"), n)).FontSize(11.5).FontWeight(700).TextColor(p.mute).Grow(1)
-		if routes.Pointless(r.ID) { // nothing put here would change anything
+	return n
+}
+
+// ruleNames is how the first rules of a service read in its row. Two that
+// read alike, as GeoSite's private and GeoIP's, or cn and CN, say their
+// kind.
+func ruleNames(live []routes.Rule) []string {
+	shown := make([]string, 0, len(live))
+	for _, l := range live {
+		shown = append(shown, l.Shown())
+	}
+	for i, l := range live {
+		for j, o := range live {
+			if j != i && o.Kind != l.Kind && strings.EqualFold(o.Shown(), l.Shown()) {
+				shown[i] = fmt.Sprintf(i18n.T("%s（%s）", "%s (%s)"), l.Shown(), routes.KindName(l.Kind))
+				break
+			}
+		}
+	}
+	return shown
+}
+
+// serviceRow is service s of group rid in 分组规则's list, made anew as s
+// changes.
+func (u *UI) serviceRow(p *pal, rid string, s routes.Service) {
+	st := &u.routes
+	sub := func() (string, bool) {
+		live := s.Live()
+		switch {
+		case s.Source != "":
+			return u.ruleSetRowWord(s)
+		case s.Off:
+			return i18n.T("已停用，这些流量回到「其他流量」", "Off: its traffic goes back to Other"), false
+		case len(live) > 0:
+			shown := ruleNames(live[:min(2, len(live))])
+			w := fmt.Sprintf(i18n.T("%d 条规则 · %s", "%d rules · %s"), len(live), strings.Join(shown, i18n.T("、", ", ")))
+			if len(live) > 2 {
+				w += i18n.T(" 等", " and more")
+			}
+			return w, false
+		}
+		return i18n.T("还没有规则", "No rules yet"), false
+	}
+	// Edge to edge: out through the list's padding, its line and its
+	// hover the detail's width, its words where the padding had them.
+	row := ui.Column().Key(s.ID).Style(style.Margin(0, -paneX), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0))
+	u.revealOn(row, s.ID)
+	row.Children(func() {
+		if !tvMode() || s.Source == "" {
+			u.serviceHead(p, s, sub)
 			return
 		}
-		head := i18n.T("移入已有服务…", "Move a service here…")
-		labels := []string{head}
-		var ids []string
-		for _, g := range all {
-			if g.ID == r.ID {
-				continue
-			}
-			for _, s := range g.Services {
-				if !s.Mine {
-					labels = append(labels, routes.Title(g)+" / "+routes.ServiceTitle(s))
-					ids = append(ids, s.ID)
+		// On a TV, whose remote cannot drag a rule set, ↑ and ↓ beside it
+		// (tvMoves), among the group's rule sets as dragging moves it.
+		ui.Row().Key("tv").Style(style.Gap(4), style.Padding(0, paneX, 0, 0), style.Align(style.Center)).Children(func() {
+			u.serviceHead(p, s, sub).Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
+			sets := func() []string {
+				g, _ := groupOf(u.built(), rid)
+				var sets []string
+				for _, o := range g.Services {
+					if o.Source != "" {
+						sets = append(sets, o.ID)
+					}
 				}
+				return sets
 			}
-		}
-		cur := head
-		if ui.Select(c.Key("pull"), &cur, labels).Label(head).Width(170).Changed() {
-			if i := slices.Index(labels, cur) - 1; i >= 0 {
-				id := ids[i]
-				u.changeRouting(func(s *settings.Settings) { s.Routing.MoveService(s.Rules, id, r.ID) }, nil)
-				st.svc, st.reveal = id, id
-				u.clearRuleDraft()
-			}
-		}
-		btn(c.Key("import-set"), p, i18n.T("＋ 导入规则集", "＋ Import rule set")).OnClick(u.openRuleSetImport)
-		btn(c.Key("new-svc"), p, i18n.T("＋ 新建服务", "＋ New service")).OnClick(func() {
-			base := i18n.T("新服务", "New service")
-			s := u.shownSettings().Clone()
-			id := s.Routing.AddService(s.Rules, r.ID, base)
-			u.changeRouting(func(s *settings.Settings) { s.Routing.AddService(s.Rules, r.ID, base) }, nil)
-			st.svc, st.reveal = id, id // it is listed last, often out of view
-			u.clearRuleDraft()
+			ui.DynamicOn(func() string { return strings.Join(sets(), "\x00") }, func(string) {
+				sets := ui.Untrack(sets)
+				at := slices.Index(sets, s.ID)
+				move := func(to string) func() {
+					return func() {
+						u.changeRouting(func(st *settings.Settings) { st.Routing.MoveRuleSet(s.ID, to) }, nil)
+					}
+				}
+				var up, down func()
+				if at > 0 {
+					up = move(sets[at-1])
+				}
+				if at >= 0 && at < len(sets)-1 {
+					down = move(sets[at+1])
+				}
+				u.tvMoves(p, "set:"+s.ID, routes.ServiceTitle(s), up, down)
+			})
 		})
+	})
+	_ = st
+}
+
+// revealOn brings e, service id's, into view once reveal names it: as
+// little as shows it, gliding.
+func (u *UI) revealOn(e ui.Element, id string) {
+	st := &u.routes
+	c := ui.Current()
+	ui.Watch(func() bool { return st.reveal.Get() == id }, func(on, _ bool) {
+		if !on {
+			return
+		}
+		st.reveal.Set("")
+		c.Post(func() { e.ScrollIntoView(ui.ScrollIntoViewOptions{Animation: &ui.Smooth}) })
 	})
 }
 
-func (u *UI) serviceRow(c *ui.Context, p *pal, all []routes.Route, r routes.Route, s routes.Service) {
-	st := &u.routes
-	open := st.svc == s.ID
-	live := s.Live()
-	sub := i18n.T("还没有规则", "No rules yet")
-	subBad := false
-	switch {
-	case s.Source != "":
-		sub, subBad = u.ruleSetRowWord(s)
-	case s.Off:
-		sub = i18n.T("已停用，这些流量回到「其他流量」", "Off: its traffic goes back to Other")
-	case len(live) > 0:
-		shown := make([]string, 0, 2)
-		for _, l := range live[:min(2, len(live))] {
-			shown = append(shown, l.Shown())
-		}
-		sub = fmt.Sprintf(i18n.T("%d 条规则 · %s", "%d rules · %s"), len(live), strings.Join(shown, i18n.T("、", ", ")))
-		if len(live) > 2 {
-			sub += i18n.T(" 等", " and more")
-		}
-	}
-	row := ui.Column(c.Key(s.ID)).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2)
-	if st.reveal == s.ID { // as little as shows it, gliding
-		st.reveal = ""
-		row.ScrollIntoView(ui.ScrollIntoViewOptions{Animation: &ui.Smooth})
-	}
-	row.Children(func() {
-		b := ui.ButtonBase(c.Key("head")).Row().Gap(10).Padding(9, 4).AlignItems(ui.Center)
-		at := b.Bounds()
-		over := false
-		if s.Source != "" { // rule sets apply in the order they are listed in
-			b.Drag(setDrag(s.ID))
-			if id, ok := ui.Drop[setDrag](b); ok {
+// serviceHead is serviceRow's own: the service's row, which opens it; a
+// rule set's is dragged to reorder. sub is what goes under its name, and
+// whether that is bad news.
+func (u *UI) serviceHead(p *pal, s routes.Service, sub func() (string, bool)) ui.Element {
+	b := ui.ButtonBase().Key("head").Style(style.Direction(style.Horizontal), style.Gap(10), style.Padding(9, paneX), style.Align(style.Center), style.Hover(style.Background(p.hover)))
+	if s.Source != "" { // rule sets apply in the order they are listed in
+		over := ui.NewSignal(false)
+		b.Drag(setDrag(s.ID))
+		b.OnDrop(func(id setDrag, _ ui.Point) {
+			over.Set(false)
+			if string(id) != s.ID {
 				u.changeRouting(func(st *settings.Settings) { st.Routing.MoveRuleSet(string(id), s.ID) }, nil)
 			}
-			id, ok := ui.DragOver[setDrag](b)
-			over = ok && string(id) != s.ID
-		}
-		switch {
-		case over: // it would take this one's place
-			b.Background(p.hair)
-		case b.Hovered():
-			b.Background(p.hover)
-		}
-		if s.Off {
-			b.Opacity(.5)
-		}
-		b.Label(routes.ServiceTitle(s)).OnClick(func() {
-			if open {
-				st.svc = ""
-			} else {
-				// The editor open above this row closes as it opens: scroll
-				// up as far, so that the row stays under the pointer, then
-				// glide only as far as shows its editor. At the top of the
-				// list there is nothing to scroll up, and the row moves up.
-				if st.svc != "" && st.edit.H > 0 && st.edit.Y < at.Y && st.main != nil {
-					st.main.Y -= st.edit.H
-				}
-				st.svc, st.reveal = s.ID, s.ID
-			}
-			st.armed = ""
-			u.clearRuleDraft()
-		}).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				ui.Text(c, routes.ServiceTitle(s)).FontSize(13).FontWeight(600).TextColor(p.ink).SingleLine()
-				subCol := p.mute
-				if subBad {
-					subCol = p.signal
-				}
-				ui.Text(c, sub).FontSize(11.5).TextColor(subCol).SingleLine()
-			})
-			tag := ""
-			switch {
-			case s.Builtin:
-				tag = i18n.T("内置", "Built-in")
-			case s.Source != "":
-				tag = i18n.T("规则集", "Rule set")
-			case !s.Mine:
-				tag = i18n.T("自定义", "Custom")
-			}
-			if tag != "" {
-				ui.Text(c, tag).FontSize(11).TextColor(p.faint).NoWrap().Shrink(0)
-			}
-			chevron(c, p.mute, open)
 		})
-		if open {
-			u.serviceEditor(c, p, all, r, s)
-		}
+		b.OnDragOver(func(id setDrag, in bool) { over.Set(in && string(id) != s.ID) })
+		// It would take this one's place.
+		b.Style(style.When(over, style.Background(p.hair), style.Hover(style.Background(p.hair))))
+	}
+	if s.Off {
+		b.Style(style.Opacity(.5))
+	}
+	// A press goes on to the service's own page (servicePage), with a
+	// way back to this list.
+	b.Label(routes.ServiceTitle(s)).OnClick(func() { u.pushService(s.ID) }).Children(func() {
+		// Where its rules come from leads it, as a rule's kind does.
+		sourceMark(p.mute, s, 16)
+		ui.Column().Style(style.Gap(2), style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
+			ui.Text(routes.ServiceTitle(s)).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true))
+			ui.Text(func() string { w, _ := sub(); return w }).Style(style.FontSize(11.5), style.SingleLine(true), style.TextColor(func() style.Color {
+				if _, bad := sub(); bad {
+					return p.signal
+				}
+				return p.mute
+			}))
+		})
+		pageChevron(p.mute, false)
 	})
+	return b
 }
 
-func (u *UI) serviceEditor(c *ui.Context, p *pal, all []routes.Route, r routes.Route, s routes.Service) {
-	st := &u.routes
-	ed := ui.Column(c.Key("editor")).Gap(8).Padding(2, 4, 12, 4)
-	st.edit = ed.Bounds()
+// serviceEditor is service sid's page's body: its name, then adding a rule
+// over its rules, or a rule set's source and what it holds. s is the
+// service as the page was made; what it holds follows the settings.
+func (u *UI) serviceEditor(p *pal, s routes.Service) {
+	sid := s.ID
+	ed := ui.Column().Key("editor").Style(style.Gap(8), style.Padding(2, 4, 12, 4))
 	ed.Children(func() {
 		if !s.Builtin && !s.Mine {
-			u.serviceName(c, p, all, s)
+			u.serviceName(p, s)
 		}
 		if s.Source != "" {
-			u.ruleSetBody(c, p, s)
-		} else {
-			if s.Mine {
-				ui.Text(c, i18n.T("在「日志」里点「让它走…」加的规则放在这里。", "Rules made with Send via… in Log land here.")).FontSize(12).TextColor(p.mute)
-			}
-			if len(s.Rules) == 0 {
-				ui.Text(c, i18n.T("还没有规则，在下面加一条。", "No rules yet. Add one below.")).FontSize(12).TextColor(p.faint).Padding(6, 0)
-			}
-			ui.Column(c).Children(func() {
-				for _, l := range s.Rules {
-					u.ruleLine(c, p, all, s, l)
-				}
-			})
-			exceptNote(c, p, s)
-			if !routes.Pointless(s.Group) {
-				u.ruleInput(c, p, all, s)
-			}
-		}
-		if s.Mine {
+			u.ruleSetBody(p, s)
 			return
 		}
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(6, 0, 0, 0).Children(func() {
-			head := i18n.T("移到…", "Move to…")
-			labels := []string{head}
-			var ids []string
-			gl, gids := groupChoices(all, "")
-			for i, id := range gids {
-				if id != s.Group {
-					labels, ids = append(labels, gl[i]), append(ids, id)
-				}
-			}
-			cur := head
-			if ui.Select(c.Key("move"), &cur, labels).Label(head).Width(130).Changed() {
-				if i := slices.Index(labels, cur) - 1; i >= 0 {
-					to := ids[i]
-					u.changeRouting(func(st *settings.Settings) { st.Routing.MoveService(st.Rules, s.ID, to) }, nil)
-					u.selectGroup(to)
-					st.svc, st.reveal = s.ID, s.ID
-				}
-			}
-			n := 0
-			for _, o := range r.Services {
-				if !o.Mine {
-					n++
-				}
-			}
-			if !r.Direct && n >= 2 {
-				btn(c.Key("split"), p, i18n.T("单独成组", "Own group")).OnClick(func() {
-					next := u.shownSettings().Clone()
-					id := next.Routing.SplitService(next.Rules, s.ID)
-					u.changeRouting(func(st *settings.Settings) { st.Routing.SplitService(st.Rules, s.ID) }, nil)
-					u.selectGroup(id)
-					st.svc = s.ID
-				})
-			}
-			ui.Spacer(c)
-			if s.Builtin && s.Changed {
-				btn(c.Key("reset"), p, i18n.T("恢复默认", "Reset")).OnClick(func() {
-					u.changeRouting(func(st *settings.Settings) { st.Rules = st.Routing.RemoveService(st.Rules, s.ID) }, nil)
-				})
-			}
-			if s.Builtin || s.Source != "" {
-				label := i18n.T("停用", "Turn off")
-				if s.Off {
-					label = i18n.T("启用", "Turn on")
-				}
-				btn(c.Key("off"), p, label).OnClick(func() {
-					u.changeRouting(func(st *settings.Settings) { st.Routing.ToggleService(s.ID) }, nil)
-				})
-			}
-			if s.Builtin {
-				return
-			}
-			armed := st.armed == "s:"+s.ID
-			label := i18n.T("删除", "Delete")
-			if armed {
-				label = i18n.T("确定删除", "Really delete")
-			}
-			dangerBtn(c.Key("del"), p, label, armed).OnClick(func() {
-				if !armed {
-					st.armed = "s:" + s.ID
-					return
-				}
-				st.armed, st.svc = "", ""
-				var after func()
-				if s.Source != "" {
-					after = func() { u.app.ruleSets.Delete(s.ID) } // once the core no longer reads it
-				}
-				u.changeRouting(func(st *settings.Settings) { st.Rules = st.Routing.RemoveService(st.Rules, s.ID) }, after)
-			})
+		// Adding comes first, over the rules it adds to.
+		if !routes.Pointless(s.Group) {
+			u.ruleInput(p, s)
+		}
+		if s.Mine {
+			ui.Text(i18n.T("在「活动」里点「让它走…」加的规则放在这里。", "Rules made with Send via… in Activity land here.")).Style(style.FontSize(12), style.TextColor(p.mute))
+		}
+		now := func() routes.Service {
+			sv, _ := serviceOf(u.built(), sid)
+			return sv
+		}
+		ui.Show(func() bool { return len(now().Rules) == 0 }, func() {
+			ui.Text(i18n.T("还没有规则，在上面加一条。", "No rules yet. Add one above.")).Style(style.FontSize(12), style.TextColor(p.faint), style.Padding(6, 0))
 		})
+		ui.Column().Children(func() {
+			ui.For(func() []ruleItem {
+				sv := now()
+				head := sv
+				head.Rules = nil
+				out := make([]ruleItem, len(sv.Rules))
+				for i, l := range sv.Rules {
+					out[i] = ruleItem{head, l}
+				}
+				return out
+			}, func(it ruleItem) string { return it.l.Text }, func(it ruleItem) { u.ruleLine(p, it.s, it.l) })
+		})
+		exceptNote(p, s)
+		// Moving it, its own group, 停用 and deleting it are in the group's
+		// title (serviceToggle, groupMore).
 	})
 }
 
-func dangerBtn(c *ui.Context, p *pal, label string, armed bool) ui.Element {
-	b := ui.ButtonBase(c).Padding(5, 11).Radius(p.r(7)).Border(1, p.hair)
-	col := p.signal
-	if armed {
-		b.Background(p.signal).BorderColor(p.signal)
-		col = p.onAccent
-	} else if b.Hovered() {
-		b.BorderColor(p.signal)
-	}
-	return b.Children(func() { p.word(c, label).FontSize(12).FontWeight(500).TextColor(col).NoWrap() })
+// ruleItem is a rule of a service's list, with the service it is in, its
+// rules left out: a row is made anew as either changes.
+type ruleItem struct {
+	s routes.Service
+	l routes.Rule
 }
 
-func (u *UI) serviceName(c *ui.Context, p *pal, all []routes.Route, s routes.Service) {
+func (u *UI) serviceName(p *pal, s routes.Service) {
 	st := &u.routes
-	if st.snameOf != s.ID {
-		st.sname, st.snameOf, st.snameErr = s.Name, s.ID, ""
-	}
-	ui.Column(c).Gap(4).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, i18n.T("名字", "Name")).FontSize(12).TextColor(p.mute).NoWrap().Shrink(0)
-			in := ui.TextInput(c.Key("sname"), &st.sname).Label(i18n.T("服务名字", "Service name")).Padding(4, 8).Radius(p.r(6)).
-				Background(p.paper).Border(1, p.hair).FontSize(12.5).Width(220)
-			if st.snameErr != "" {
-				in.BorderColor(p.signal)
-			}
-			if in.Changed() {
-				st.snameErr = routes.ServiceNameError(all, s.ID, st.sname)
-				if st.snameErr == "" {
-					name := st.sname
-					u.changeRouting(func(st *settings.Settings) { st.Routing.RenameService(s.ID, name) }, nil)
-				}
-			}
-		})
-		if st.snameErr != "" {
-			ui.Text(c, st.snameErr).FontSize(11.5).TextColor(p.signal).Margin(0, 0, 0, 36)
+	sid := s.ID
+	ui.Watch(func() string {
+		sv, _ := serviceOf(u.built(), sid)
+		return sv.Name
+	}, func(name, _ string) {
+		if st.snameOf.Peek() != sid || st.snameErr.Peek() == "" {
+			st.sname.Set(name)
+			st.snameOf.Set(sid)
+			st.snameErr.Set("")
 		}
 	})
-}
-
-func (u *UI) ruleLine(c *ui.Context, p *pal, all []routes.Route, s routes.Service, l routes.Rule) {
-	st := &u.routes
-	if !l.Builtin && st.editing == l.Text {
-		u.ruleEdit(c, p, all, s, l)
-		return
+	refused := func() string {
+		if st.snameOf.Get() != sid {
+			return ""
+		}
+		return st.snameErr.Get()
 	}
-	_, hid := st.order.shadows[routes.ShadowKey(s.ID, l.Text)]
-	ui.Column(c.Key(l.Text)).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).Children(func() {
-		ui.Row(c).Gap(10).Padding(5, 0).AlignItems(ui.Center).Children(func() { u.ruleRow(c, p, s, l, hid) })
-		u.ruleOrderNote(c, p, all, s, l)
+	ui.Column().Style(style.Gap(4)).Children(func() {
+		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+			ui.Text(i18n.T("名字", "Name")).Style(style.FontSize(12), style.TextColor(p.mute), style.NoWrap(true), style.NoShrink(true))
+			in := ctlField(ui.TextInput(st.sname).Key("sname").Label(i18n.T("服务名字", "Service name")), p, ctlS).
+				Style(style.Width(220), style.When(func() bool { return refused() != "" }, style.BorderColor(p.signal)))
+			in.OnChange(func() {
+				name := st.sname.Peek()
+				st.snameOf.Set(sid)
+				st.snameErr.Set(routes.ServiceNameError(u.builtNow(), sid, name))
+				if st.snameErr.Peek() == "" {
+					u.changeRouting(func(st *settings.Settings) { st.Routing.RenameService(sid, name) }, nil)
+				}
+			})
+		})
+		ui.Show(func() bool { return refused() != "" }, func() {
+			ui.Text(refused).Style(style.FontSize(11.5), style.TextColor(p.signal), style.Margin(0, 0, 0, 36))
+		})
 	})
 }
+
+// ruleLine is rule l of service s in its list: its row, or, while it is
+// being edited, the row editing it.
+func (u *UI) ruleLine(p *pal, s routes.Service, l routes.Rule) {
+	st := &u.routes
+	edited := func() bool { return !l.Builtin && st.editing.Get() == l.Text }
+	ui.Show(edited, func() { u.ruleEdit(p, s, l) }, func() {
+		// Edge to edge, as 分组规则's rows: out through the page's padding
+		// and the editor's.
+		ui.Column().Key(l.Text).Style(style.Margin(0, -ruleEdge), style.Padding(0, ruleEdge), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+			ui.Row().Style(style.Gap(10), style.Padding(5, 0), style.Align(style.Center)).Children(func() { u.ruleRow(p, s, l) })
+			u.ruleOrderNote(p, s, l)
+		})
+	})
+}
+
+// ruleEdge is how far a service page's rows reach out past its editor's
+// content to the page's edges: the page's padding and the editor's.
+const ruleEdge = paneX + 4
 
 // ruleRow is a rule's line: what it matches, and what can be done to it. A
 // rule that never matches, a group above taking it all, reads as off.
-func (u *UI) ruleRow(c *ui.Context, p *pal, s routes.Service, l routes.Rule, hid bool) {
+func (u *UI) ruleRow(p *pal, s routes.Service, l routes.Rule) {
 	st := &u.routes
-	col := p.ink
-	if l.Off || s.Off || hid {
-		col = p.faint
+	off := func() bool {
+		if l.Off || s.Off {
+			return true
+		}
+		_, hid := u.routes.order.Get().shadows[routes.ShadowKey(s.ID, l.Text)]
+		return hid
 	}
-	ui.Text(c, l.Shown()).Font(actMono).FontSize(12.5).TextColor(col).SingleLine().Grow(1).Basis(0).MinWidth(0)
-	ui.Text(c, routes.KindName(l.Kind)).FontSize(11).TextColor(p.mute).NoWrap().Shrink(0)
+	col := func() style.Color {
+		if off() {
+			return p.faint
+		}
+		return p.ink
+	}
+	// Its kind leads it as a mark, so a long list reads at a glance; the
+	// kind in words is the mark's tooltip.
+	kindMark(func() style.Color {
+		if off() {
+			return p.faint
+		}
+		return p.mute
+	}, l.Kind)
+	// A long rule wraps rather than ends in "…": all of it is what it matches.
+	// Its actions come right after it, not at the far end of the row.
+	ui.Text(l.Shown()).Style(style.Font(actMono), style.FontSize(12.5), style.TextColor(col), style.Shrink(1), style.MinWidth(0))
 	if !l.Builtin && l.User(s).Unlisted() {
-		ui.Text(c, unlistedWord()).FontSize(11).TextColor(p.signal).NoWrap().Shrink(0)
+		ui.Text(unlistedWord()).Style(style.FontSize(11), style.TextColor(p.signal), style.NoWrap(true), style.NoShrink(true))
+	}
+	// Its app was put on the list of apps that skip Bowel after it (vpn_rules.go).
+	if !l.Builtin {
+		ui.Show(func() bool { return appSkipsBowel(l.User(s), excludedApps(u.shownSettings())) }, func() {
+			ui.Text(skipsBowelWord()).Style(style.FontSize(11), style.TextColor(p.signal), style.NoShrink(true))
+		})
 	}
 	if routes.Resolvable(l.Kind) {
-		on := l.Resolve
-		if ui.Checkbox(c.Key("r"), &on, resolveWord()).FontSize(11).Shrink(0).Changed() {
-			u.setResolve(s, l, on)
-		}
+		on := ui.NewSignal(l.Resolve)
+		ui.Checkbox(on, resolveWord()).Key("r").Style(style.FontSize(11), style.NoShrink(true)).OnChange(func() { u.setResolve(s, l, on.Peek()) })
 	}
 	if l.Builtin {
 		label := i18n.T("停用", "Turn off")
 		if l.Off {
 			label = i18n.T("启用", "Turn on")
 		}
-		btn(c.Key("t"), p, label).OnClick(func() {
+		btn(p, label).Key("toggle").OnClick(func() {
 			u.changeRouting(func(st *settings.Settings) { st.Routing.ToggleRule(s.ID, l.Text) }, nil)
 		})
 		return
 	}
 	if slices.Contains(routeKinds()[1:], l.Kind) {
-		btn(c.Key("e"), p, i18n.T("编辑", "Edit")).OnClick(func() {
-			st.editing, st.editVal, st.editKind, st.editRoute, st.editErr = l.Text, l.Value, l.Kind, s.Group, ""
+		btn(p, i18n.T("编辑", "Edit")).Key("edit").OnClick(func() {
+			st.editVal.Set(l.Value)
+			st.editKind.Set(l.Kind)
+			st.editRoute.Set(s.Group)
+			st.editErr.Set("")
+			st.editing.Set(l.Text)
 		})
 	}
-	btn(c.Key("d"), p, i18n.T("删除", "Delete")).OnClick(func() { u.setRule(l.User(s), true) })
+	btn(p, i18n.T("删除", "Delete")).Key("delete").OnClick(func() {
+		u.askDelete(itemDel{rule: l.User(s), text: l.Shown(), in: routes.ServiceTitle(s)})
+	})
 }
 
 // setResolve says whether rule l of service s, one of addresses, looks
@@ -1389,202 +1405,295 @@ func resolveNote() string {
 // ruleEdit is the row of a rule of the user's being edited: what it
 // matches, how, and the route group it goes by. Saving it refuses a rule
 // another service has; Escape leaves the rule as it was.
-func (u *UI) ruleEdit(c *ui.Context, p *pal, all []routes.Route, s routes.Service, l routes.Rule) {
+func (u *UI) ruleEdit(p *pal, s routes.Service, l routes.Rule) {
 	st := &u.routes
 	old := l.User(s)
-	typed := strings.TrimSpace(st.editVal) != ""
-	next, err := routes.ParseRule(st.editKind, st.editVal, st.editRoute)
-	next.Resolve = next.Resolve || old.Resolve && routes.Resolvable(next.Kind)
+	typed := func() bool { return strings.TrimSpace(st.editVal.Get()) != "" }
+	parsed := func() (routes.UserRule, error) {
+		next, err := routes.ParseRule(st.editKind.Get(), st.editVal.Get(), st.editRoute.Get())
+		next.Resolve = next.Resolve || old.Resolve && routes.Resolvable(next.Kind)
+		return next, err
+	}
+	ready := func() bool { _, err := parsed(); return typed() && err == nil }
+	stop := func() {
+		st.editing.Set("")
+		st.editErr.Set("")
+	}
 	save := func() {
-		if !typed || err != nil {
+		if !ui.Untrack(ready) {
 			return
 		}
-		st.editErr = ""
+		next := ui.Untrack(func() routes.UserRule { r, _ := parsed(); return r })
+		st.editErr.Set("")
+		if appSkipsBowel(next, excludedApps(u.settingsNow())) {
+			st.editErr.Set(skipsBowelErr(next.Value).Error())
+			return
+		}
 		if next.Mihomo() != old.Mihomo() {
-			if from, ok := routes.FindRule(all, next.Mihomo()); ok {
+			if from, ok := routes.FindRule(u.builtNow(), next.Mihomo()); ok {
 				if from.ID == s.ID && next.Route == s.Group {
-					st.editErr = i18n.T("这条规则已经在这个服务里了", "That rule is already in this service")
+					st.editErr.Set(i18n.T("这条规则已经在这个服务里了", "That rule is already in this service"))
 				} else {
-					path := u.route(from.Group).Name + " / " + routes.ServiceTitle(from)
-					st.editErr = fmt.Sprintf(i18n.T("%s 已经在 %s 里，一条规则只能属于一个服务。", "%s is already in %s; a rule belongs to one service."), next.Describe(), path)
+					path := u.routeNow(from.Group).Name + " / " + routes.ServiceTitle(from)
+					st.editErr.Set(fmt.Sprintf(i18n.T("%s 已经在 %s 里，一条规则只能属于一个服务。", "%s is already in %s; a rule belongs to one service."), next.Describe(), path))
 				}
 				return
 			}
 		}
-		st.editing = ""
+		st.editing.Set("")
 		u.changeRouting(func(set *settings.Settings) { set.Rules = routes.Edit(set.Rules, old, next) }, func() {
 			u.app.reroute(old, "")
 			u.app.reroute(next, next.Route)
 		})
 	}
-	c.OnWindowShortcut(0, ui.KeyEscape, func() { st.editing, st.editErr = "", "" })
-	ui.Column(c.Key(l.Text)).Gap(4).Padding(6, 0).BorderWidth(0, 0, 1, 0).BorderColor(p.hair2).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			in := ui.TextInput(c.Key("edit"), &st.editVal).Label(i18n.T("编辑规则", "Edit rule")).AutoFocus().
-				Padding(5, 9).Radius(p.r(7)).Background(p.paper).Border(1, p.hair).FontSize(12.5).Font(actMono).Grow(1).Basis(0).MinWidth(0)
-			if st.editErr != "" || typed && err != nil {
-				in.BorderColor(p.signal)
+	escAway(stop)
+	ui.Column().Key(l.Text).Style(style.Gap(4), style.Padding(6, 0), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0)).Children(func() {
+		ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			bad := func() bool {
+				_, err := parsed()
+				return st.editErr.Get() != "" || typed() && err != nil
 			}
-			if in.Changed() {
-				st.editErr = ""
-			}
-			if in.Submitted() {
-				save()
-			}
-			kl, kinds := routeKindLabels(), routeKinds()
-			cur := kl[max(0, slices.Index(kinds, st.editKind))]
-			if ui.Select(c.Key("kind"), &cur, kl).Label(i18n.T("匹配方式", "Match")).Width(128).Changed() {
-				st.editKind, st.editErr = kinds[max(0, slices.Index(kl, cur))], ""
-			}
-			ui.Text(c, i18n.T("走", "via")).FontSize(12).TextColor(p.mute).NoWrap().Shrink(0)
+			in := ui.TextInput(st.editVal).OnSubmit(save)
+			ctlField(in.Key("edit").Label(i18n.T("编辑规则", "Edit rule")).AutoFocus(), p, ctlM).
+				Style(style.Font(actMono), style.Grow(1), style.Basis(0), style.MinWidth(0), style.When(bad, style.BorderColor(p.signal))).
+				OnChange(func() { st.editErr.Set("") })
+			kindSelect(p, st.editKind, func() { st.editErr.Set("") })
+			ui.Text(i18n.T("走", "via")).Style(style.FontSize(12), style.TextColor(p.mute), style.NoWrap(true), style.NoShrink(true))
 			// In the sidebar's order; 其他流量 only for a rule already there.
-			gl, gids := groupChoices(all, old.Route)
-			gcur := gl[max(0, slices.Index(gids, st.editRoute))]
-			if ui.Select(c.Key("route"), &gcur, gl).Label(i18n.T("路由组", "Route group")).Width(130).Changed() {
-				st.editRoute, st.editErr = gids[max(0, slices.Index(gl, gcur))], ""
+			chosen := func() string {
+				gl, gids := groupChoices(u.built(), old.Route)
+				return gl[max(0, slices.Index(gids, st.editRoute.Get()))]
 			}
-			b := btn(c.Key("save"), p, i18n.T("保存", "Save"))
-			if typed && err == nil {
-				b.OnClick(save)
-			} else {
-				b.Opacity(.45)
-			}
-			btn(c.Key("cancel"), p, i18n.T("取消", "Cancel")).OnClick(func() { st.editing, st.editErr = "", "" })
+			sel := selectBtn(p, chosen, ctlM, false).Key("route")
+			sel.Label(i18n.T("路由组", "Route group")).Style(style.Width(130))
+			sel.Menu(func(m *ui.Menu) {
+				gl, gids := groupChoices(u.builtNow(), old.Route)
+				for i, id := range gids {
+					m.Item(gl[i]).Radio(id == st.editRoute.Peek()).OnClick(func() {
+						st.editRoute.Set(id)
+						st.editErr.Set("")
+					})
+				}
+			})
+			b := btn(p, i18n.T("保存", "Save")).Key("save")
+			b.Style(ui.LiveOpacity(func() float32 {
+				if ready() {
+					return 1
+				}
+				return .45
+			})).OnClick(save)
+			btn(p, i18n.T("取消", "Cancel")).Key("cancel").OnClick(stop)
 		})
-		switch {
-		case st.editErr != "":
-			ui.Text(c, st.editErr).FontSize(11.5).TextColor(p.signal)
-		case !typed:
-		case err != nil:
-			ui.Text(c, err.Error()).FontSize(11.5).TextColor(p.signal)
-		default:
-			ui.Text(c, fmt.Sprintf(i18n.T("保存后：%s · %s", "Will save: %s · %s"), next.Value, routes.KindName(next.Kind))).FontSize(11.5).TextColor(p.ink2)
+		note := func() (string, bool) {
+			next, err := parsed()
+			switch {
+			case st.editErr.Get() != "":
+				return st.editErr.Get(), true
+			case !typed():
+				return "", false
+			case err != nil:
+				return err.Error(), true
+			}
+			return fmt.Sprintf(i18n.T("保存后：%s · %s", "Will save: %s · %s"), next.Value, routes.KindName(next.Kind)), false
 		}
+		ui.Show(func() bool { w, _ := note(); return w != "" }, func() {
+			ui.Text(func() string { w, _ := note(); return w }).Style(style.FontSize(11.5), style.TextColor(func() style.Color {
+				if _, bad := note(); bad {
+					return p.signal
+				}
+				return p.ink2
+			}))
+		})
 	})
 }
 
-func (u *UI) ruleInput(c *ui.Context, p *pal, all []routes.Route, s routes.Service) {
+// ruleInput is where a rule is added to service s: its kind and what it
+// matches, or for 应用 the apps; what it would add, or why it can't.
+func (u *UI) ruleInput(p *pal, s routes.Service) {
 	st := &u.routes
-	if st.focusRule {
-		st.focusRule = false
-		st.ruleH.Focus(c)
+	typed := func() bool { return strings.TrimSpace(st.rule.Get()) != "" }
+	parsed := func() (routes.UserRule, error) {
+		r, err := routes.ParseRule(st.kind.Get(), st.rule.Get(), s.Group)
+		if !s.Mine {
+			r.Service = s.ID
+		}
+		r.Resolve = r.Resolve || st.resolve.Get() && routes.Resolvable(r.Kind)
+		return r, err
 	}
-	typed := strings.TrimSpace(st.rule) != ""
-	r, err := routes.ParseRule(st.kind, st.rule, s.Group)
-	if !s.Mine {
-		r.Service = s.ID
+	apps := func() bool { return st.kind.Get() == routes.KindApp }
+	ready := func() bool {
+		if apps() {
+			return len(st.apps.Get()) > 0
+		}
+		_, err := parsed()
+		return typed() && err == nil
 	}
-	r.Resolve = r.Resolve || st.resolve && routes.Resolvable(r.Kind)
+	clear := func() {
+		st.ruleErr.Set("")
+		st.conflict.Set(nil)
+		st.added.Set("")
+	}
 	add := func() {
-		if !typed || err != nil {
+		if !ui.Untrack(ready) {
 			return
 		}
-		st.ruleErr, st.conflict = "", nil
-		if from, ok := routes.FindRule(all, r.Mihomo()); ok {
+		if ui.Untrack(apps) {
+			u.addApps(s)
+			return
+		}
+		r := ui.Untrack(func() routes.UserRule { r, _ := parsed(); return r })
+		st.ruleErr.Set("")
+		st.conflict.Set(nil)
+		if from, ok := routes.FindRule(u.builtNow(), r.Mihomo()); ok {
 			if from.ID == s.ID {
-				st.ruleErr = i18n.T("这条规则已经在这个服务里了", "That rule is already in this service")
+				st.ruleErr.Set(i18n.T("这条规则已经在这个服务里了", "That rule is already in this service"))
 			} else {
-				st.conflict = &ruleConflict{r, from}
+				st.conflict.Set(&ruleConflict{r, from})
 			}
 			return
 		}
 		u.setRule(r, false)
-		st.rule, st.focusRule = "", true
-		st.added = routes.ShadowKey(s.ID, r.Mihomo())
+		st.rule.Set("")
+		st.added.Set(routes.ShadowKey(s.ID, r.Mihomo()))
+		u.focusRuleField()
 	}
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
-		hint := i18n.T("*.netflix.com、openai.com 或 10.0.0.0/8", "*.netflix.com, openai.com or 10.0.0.0/8")
-		switch st.kind {
-		case routes.KindApp:
-			hint = appExample()
-		case routes.KindGeo:
-			hint = i18n.T("youtube、netflix 或 google@cn", "youtube, netflix or google@cn")
-		case routes.KindGeoIP:
-			hint = i18n.T("CN、private 或 telegram", "CN, private or telegram")
-		case routes.KindPort:
-			hint = i18n.T("22、6881-6889 或 udp 3478-3481", "22, 6881-6889 or udp 3478-3481")
-		}
-		in := ui.TextInput(c.Key("rule"), &st.rule).Bind(&st.ruleH).Label(i18n.T("新规则", "New rule")).
-			Placeholder(hint).
-			Padding(5, 9).Radius(p.r(7)).Background(p.paper).Border(1, p.hair).FontSize(12.5).Font(actMono).Grow(1).Basis(0).MinWidth(0)
-		if in.Changed() {
-			st.ruleErr, st.conflict, st.added = "", nil, ""
-		}
-		if in.Submitted() {
-			add()
-		}
-		kl := routeKindLabels()
-		kinds := routeKinds()
-		cur := kl[max(0, slices.Index(kinds, st.kind))]
-		if ui.Select(c.Key("kind"), &cur, kl).Label(i18n.T("匹配方式", "Match")).Width(128).Changed() {
-			st.kind = kinds[max(0, slices.Index(kl, cur))]
-			st.ruleErr, st.conflict, st.added = "", nil, ""
-		}
-		b := btn(c.Key("add"), p, i18n.T("添加", "Add"))
-		if typed && err == nil {
-			b.OnClick(add)
-		} else {
-			b.Opacity(.45)
-		}
-	})
-	if routes.Resolvable(st.kind) || typed && err == nil && routes.Resolvable(r.Kind) {
-		ui.Column(c.Key("resolve")).Gap(2).Children(func() {
-			ui.Checkbox(c.Key("resolve-box"), &st.resolve, resolveWord()).FontSize(12)
-			if r.Resolve {
-				ui.Text(c, resolveNote()).FontSize(11.5).TextColor(p.faint)
-			}
+	// [kind | what] [添加]: the kind a label in the field, chosen there; for
+	// 应用 the field is a dropdown of the apps, several at once.
+	ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Padding(4, 0, 0, 0)).Children(func() {
+		box := ui.Row().Key("rule-box").Style(style.Align(style.Stretch), style.Height(controlH), style.Grow(1), style.Basis(0), style.MinWidth(0), style.Radius(p.r(ctlR)), style.Background(p.card), style.BorderWidth(1), style.BorderColor(p.hair), style.Overflow(style.Clip))
+		fieldState(box, p)
+		box.Children(func() {
+			kindLabel(p, st.kind, clear)
+			ui.Show(apps, func() { u.appsField(p, box) }, func() {
+				hint := func() string {
+					switch st.kind.Get() {
+					case routes.KindGeo:
+						return i18n.T("youtube、netflix 或 google@cn", "youtube, netflix or google@cn")
+					case routes.KindGeoIP:
+						return i18n.T("CN、private 或 telegram", "CN, private or telegram")
+					case routes.KindPort:
+						return i18n.T("22、6881-6889 或 udp 3478-3481", "22, 6881-6889 or udp 3478-3481")
+					}
+					return i18n.T("*.netflix.com、openai.com 或 10.0.0.0/8", "*.netflix.com, openai.com or 10.0.0.0/8")
+				}
+				ui.TextInput(st.rule).Placeholder(hint).OnSubmit(add).
+					Key("rule").Ref(&st.ruleEl).Label(i18n.T("新规则", "New rule")).
+					Style(style.Padding(0, 9), style.Background(p.card), style.FontSize(ctlFont), style.Font(actMono), style.Grow(1), style.Basis(0), style.MinWidth(0), style.BorderWidth(0)).FocusRing(false).
+					OnChange(clear)
+			})
 		})
-	}
-	switch {
-	case st.ruleErr != "":
-		ui.Text(c, st.ruleErr).FontSize(11.5).TextColor(p.signal)
-	case u.addedWord(all) != "" && !typed:
-		ui.Text(c, u.addedWord(all)).FontSize(11.5).TextColor(p.signal)
-	case st.kind == routes.KindApp && u.shownSettings().FindProcess == "off":
-		ui.Text(c, i18n.T("「进程匹配」已在设置里关闭，按应用的规则不会生效。", "Process matching is off in Settings, so a rule for an app won't match.")).FontSize(11.5).TextColor(p.signal)
-	case st.kind == routes.KindApp && u.tick.AppsUnknown:
-		ui.Text(c, appsUnknownNote()).FontSize(11.5).TextColor(p.signal)
-	case !typed && st.kind == routes.KindApp && st.picker.none():
-		ui.Text(c, i18n.T("写应用或进程的名字，或粘贴日志里「进程」一栏的路径。它的连接走这个路由组，上面路由组认得的网站除外：要它的全部连接都走这里，把这个路由组拖到最上面。只管这台电脑上的应用。", "Type the app's or the program's name, or paste the path from the Log's Process row. Its connections go by this group, but for the sites a group above knows: for all of them to, drag this group to the top. Only apps on this computer.")).FontSize(11.5).TextColor(p.faint)
-	case !typed && st.kind == routes.KindApp:
-		ui.Text(c, i18n.T("在下面点一个正在运行的应用，或写应用、进程的名字，也可以粘贴日志里「进程」一栏的路径。它的连接走这个路由组，上面路由组认得的网站除外：要它的全部连接都走这里，把这个路由组拖到最上面。只管这台电脑上的应用。", "Pick a running app below, or type the app's or the program's name, or paste the path from the Log's Process row. Its connections go by this group, but for the sites a group above knows: for all of them to, drag this group to the top. Only apps on this computer.")).FontSize(11.5).TextColor(p.faint)
-	case !typed && (st.kind == routes.KindGeo || st.kind == routes.KindGeoIP):
-		ui.Text(c, geoKindNote(st.kind)).FontSize(11.5).TextColor(p.faint)
-	case !typed && st.kind == routes.KindPort:
-		ui.Text(c, portKindNote()).FontSize(11.5).TextColor(p.faint)
-	case !typed:
-		ui.Text(c, i18n.T("粘贴链接也可以，会自动提取域名；mihomo 的规则写法也认，如 GEOSITE,youtube。", "A pasted link works too: the domain is taken from it. So does a rule as mihomo writes it, as GEOSITE,youtube.")).FontSize(11.5).TextColor(p.faint)
-	case err != nil:
-		ui.Text(c, err.Error()).FontSize(11.5).TextColor(p.signal)
-	default:
+		b := button(p, i18n.T("添加", "Add"), ctlPlain, ctlM).Key("add")
+		b.Style(ui.LiveOpacity(func() float32 {
+			if ready() {
+				return 1
+			}
+			return .45
+		})).OnClick(add)
+	})
+	ui.Show(func() bool {
+		if routes.Resolvable(st.kind.Get()) {
+			return true
+		}
+		r, err := parsed()
+		return typed() && err == nil && routes.Resolvable(r.Kind)
+	}, func() {
+		ui.Column().Key("resolve").Style(style.Gap(2)).Children(func() {
+			ui.Checkbox(st.resolve, resolveWord()).Key("resolve-box").Style(style.FontSize(12))
+			ui.Show(func() bool { r, _ := parsed(); return r.Resolve }, func() {
+				ui.Text(resolveNote()).Style(style.FontSize(11.5), style.TextColor(p.faint))
+			})
+		})
+	})
+	// What it would add, or why not: one line, in the signal color for bad
+	// news.
+	note := func() (string, bool) {
+		r, err := parsed()
+		kind := st.kind.Get()
+		picked := st.apps.Get()
+		switch {
+		case st.ruleErr.Get() != "":
+			return st.ruleErr.Get(), true
+		case u.addedWord() != "" && !typed():
+			return u.addedWord(), true
+		case kind == routes.KindApp && u.shownSettings().FindProcess == "off":
+			return i18n.T("「进程匹配」已在设置里关闭，按应用的规则不会生效。", "Process matching is off in Settings, so a rule for an app won't match."), true
+		case kind == routes.KindApp && u.tick.Get().AppsUnknown:
+			return appsUnknownNote(), true
+		case apps() && len(picked) > 0:
+			return fmt.Sprintf(i18n.T("添加后：%s · 应用", "Will add: %s · App"), strings.Join(picked, i18n.T("、", ", "))), false
+		case apps() && st.picker.none():
+			return i18n.T("在下拉的搜索框里写应用或进程的名字，或粘贴活动里「进程」一栏的路径。它的连接走这个路由组，上面路由组认得的网站除外：要它的全部连接都走这里，把这个路由组拖到最上面。只管这台电脑上的应用。", "In the dropdown's search box, type the app's or the program's name, or paste the path from Activity's Process row. Its connections go by this group, but for the sites a group above knows: for all of them to, drag this group to the top. Only apps on this computer."), false
+		case apps():
+			return i18n.T("在下拉里选一个或几个正在运行的应用，或在它的搜索框里写应用、进程的名字，也可以粘贴活动里「进程」一栏的路径。它的连接走这个路由组，上面路由组认得的网站除外：要它的全部连接都走这里，把这个路由组拖到最上面。只管这台电脑上的应用。", "Pick one or more running apps in the dropdown, or type the app's or the program's name in its search box, or paste the path from Activity's Process row. Its connections go by this group, but for the sites a group above knows: for all of them to, drag this group to the top. Only apps on this computer."), false
+		case !typed() && (kind == routes.KindGeo || kind == routes.KindGeoIP):
+			return geoKindNote(kind), false
+		case !typed() && kind == routes.KindPort:
+			return portKindNote(), false
+		case !typed():
+			return i18n.T("粘贴链接也可以，会自动提取域名；mihomo 的规则写法也认，如 GEOSITE,youtube。", "A pasted link works too: the domain is taken from it. So does a rule as mihomo writes it, as GEOSITE,youtube."), false
+		case err != nil:
+			return err.Error(), true
+		}
 		added := fmt.Sprintf(i18n.T("添加后：%s · %s", "Will add: %s · %s"), routes.Rule{Kind: r.Kind, Value: r.Value}.Shown(), routes.KindName(r.Kind))
 		if r.Resolve {
 			added += " · " + resolveWord()
 		}
-		ui.Text(c, added).FontSize(11.5).TextColor(p.ink2)
+		return added, false
 	}
-	if st.kind == routes.KindApp && typed && err == nil {
-		u.appNoteView(c, p, r.Value)
-	}
-	if st.kind == routes.KindApp {
-		u.appPickerView(c, p)
-	}
-	if cf := st.conflict; cf != nil {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Padding(7, 10).Radius(p.r(8)).Background(p.hair2).Children(func() {
-			path := u.route(cf.from.Group).Name + " / " + routes.ServiceTitle(cf.from)
-			ui.Text(c, fmt.Sprintf(i18n.T("%s 已经在 %s 里，一条规则只能属于一个服务。", "%s is already in %s; a rule belongs to one service."), cf.rule.Describe(), path)).
-				FontSize(12).TextColor(p.ink).Grow(1).Basis(0).MinWidth(0)
-			btn(c.Key("cf-move"), p, i18n.T("移过来", "Move it here")).OnClick(func() {
+	ui.Text(func() string { w, _ := note(); return w }).Style(style.FontSize(11.5), style.TextColor(func() style.Color {
+		w, bad := note()
+		switch {
+		case bad:
+			return p.signal
+		case strings.HasPrefix(w, i18n.T("添加后", "Will add")):
+			return p.ink2
+		}
+		return p.faint
+	}))
+	// What a rule for the first app with a note leaves out, or takes in.
+	ui.DynamicOn(func() string {
+		if !apps() {
+			return ""
+		}
+		for _, a := range st.apps.Get() {
+			if routes.AppNote(a) != "" {
+				return a
+			}
+		}
+		return ""
+	}, func(a string) {
+		if a != "" {
+			u.appNoteView(p, a)
+		}
+	})
+	ui.DynamicOn(st.conflict.Get, func(cf *ruleConflict) {
+		if cf == nil {
+			return
+		}
+		ui.Row().Style(style.Gap(10), style.Align(style.Center), style.Padding(7, 10), style.Radius(p.r(8)), style.Background(p.hair2)).Children(func() {
+			path := u.routeNow(cf.from.Group).Name + " / " + routes.ServiceTitle(cf.from)
+			ui.Textf(i18n.T("%s 已经在 %s 里，一条规则只能属于一个服务。", "%s is already in %s; a rule belongs to one service."), cf.rule.Describe(), path).
+				Style(style.FontSize(12), style.TextColor(p.ink), style.Grow(1), style.Basis(0), style.MinWidth(0))
+			btn(p, i18n.T("移过来", "Move it here")).Key("move-here").OnClick(func() {
 				u.setRule(cf.rule, false)
-				st.rule, st.conflict, st.focusRule = "", nil, true
-				st.added = routes.ShadowKey(s.ID, cf.rule.Mihomo())
+				st.rule.Set("")
+				st.conflict.Set(nil)
+				st.added.Set(routes.ShadowKey(s.ID, cf.rule.Mihomo()))
+				u.focusRuleField()
 			})
-			btn(c.Key("cf-x"), p, i18n.T("取消", "Cancel")).OnClick(func() { st.conflict = nil })
+			btn(p, i18n.T("取消", "Cancel")).Key("cancel-move").OnClick(func() { st.conflict.Set(nil) })
 		})
+	})
+}
+
+// focusRuleField gives the new rule's field the focus again, a rule just
+// added, where a field may take the focus unasked.
+func (u *UI) focusRuleField() {
+	if el := u.routes.ruleEl; focusUnasked() && el != (ui.Element{}) {
+		el.Focus()
 	}
 }
 
-// appExample is a program's name as this system writes one.
 // unlistedWord says a rule's GeoSite or GeoIP list is not in the data now.
 func unlistedWord() string {
 	return i18n.T("数据里没有这个列表，未生效", "Not in the data: not in use")
@@ -1604,6 +1713,7 @@ func portKindNote() string {
 	return i18n.T("写端口、范围，或用逗号隔开的几个；前面加 tcp 或 udp 只管一种，不加两种都管。去这些端口的连接，不管连哪个网站，都走这个路由组（上面路由组认得的网站除外）。53、80、443 所有网站都用，不能写。", "Type a port, a range, or several split by commas; put tcp or udp before them for that one alone, or neither for both. Connections to these ports go by this group whatever site they're to (but for the sites a group above knows). 53, 80 and 443 can't be used: every site uses them.")
 }
 
+// appExample is a program's name as this system writes one.
 func appExample() string {
 	switch runtime.GOOS {
 	case "windows":
@@ -1614,62 +1724,194 @@ func appExample() string {
 	return "telegram-desktop"
 }
 
-func (u *UI) groupDelete(c *ui.Context, p *pal, all []routes.Route, r routes.Route) {
+// groupDelete is 删除分组 at the end of the open group's title. It asks in
+// a dialog (groupDeleteDialog) before anything goes.
+func (u *UI) groupDelete(p *pal, all []routes.Route, r routes.Route) {
+	dangerBtn(p, i18n.T("删除分组", "Delete group"), false).Key("delete-group").Style(style.NoShrink(true)).OnClick(func() { u.askDeleteGroup(r.ID) })
+	u.groupDeleteDialog(p)
+}
+
+// askDeleteGroup opens 删除分组's dialog for group rid.
+func (u *UI) askDeleteGroup(rid string) {
 	st := &u.routes
-	armed := st.armed == "g:"+r.ID
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.End).Padding(14, 0, 4, 0).Children(func() {
+	st.delOf.Set(rid)
+	st.delDrop.Set(false)
+	st.delTo.Set(routes.Default)
+	st.delOpen.Set(true)
+}
+
+// groupDeleteDialog is 删除分组's question: who gets the group's services,
+// whether what the user made in it goes too, and the press that deletes.
+// It is made as it opens, for the group delOf names then.
+func (u *UI) groupDeleteDialog(p *pal) {
+	st := &u.routes
+	ui.Watch(st.delOpen.Get, func(open, _ bool) {
+		if !open {
+			st.delOf.Set("")
+		}
+	})
+	ui.Dialog(st.delOpen, func(panel ui.Element) {
+		panel.Key("del-dialog")
+		all := u.builtNow()
+		r, ok := groupOf(all, st.delOf.Peek())
+		if !ok {
+			return
+		}
 		var ids, names []string
 		for _, g := range all {
 			if g.ID != r.ID {
 				ids, names = append(ids, g.ID), append(names, routes.Title(g))
 			}
 		}
-		if !slices.Contains(ids, st.delTo) {
-			st.delTo = routes.Default
-		}
-		rules, services := routes.Own(r, u.shownSettings().Rules)
+		rules, services := routes.Own(r, u.settingsNow().Rules)
 		builtins := slices.ContainsFunc(r.Services, func(s routes.Service) bool { return s.Builtin })
-		drop := st.delDrop && rules+services > 0
-		if armed {
+		drop := func() bool { return st.delDrop.Get() && rules+services > 0 }
+		ui.Column().Style(style.Gap(12), style.Width(dialogW(400))).Children(func() {
+			ui.Textf(i18n.T("删除「%s」？", "Delete “%s”?"), routes.Title(r)).Style(style.FontSize(18), style.FontWeight(700), style.TextColor(p.ink), style.MaxLines(2))
+			text := i18n.T("分组的服务和规则会交给另一个分组，流量从那里出去。", "The group's services and rules go to another group, and their traffic leaves from there.")
+			if len(r.Services) == 0 {
+				text = i18n.T("这个分组里没有服务，删除不影响现在的流量。", "This group has no services; deleting it doesn't change current traffic.")
+			}
+			ui.Text(text).Style(style.FontSize(12.5), style.LineHeight(1.45), style.TextColor(p.ink2))
+			if len(r.Services) > 0 {
+				ui.Show(func() bool { return builtins || !drop() }, func() {
+					ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+						ui.Text(i18n.T("服务交给", "Hand services to")).Style(style.FontSize(12.5), style.TextColor(p.mute), style.NoWrap(true))
+						sel := selectBtn(p, func() string { return names[max(0, slices.Index(ids, st.delTo.Get()))] }, ctlM, false).Key("del-to")
+						sel.Label(i18n.T("服务交给", "Hand services to")).Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
+						sel.Menu(func(m *ui.Menu) {
+							for i, id := range ids {
+								m.Item(names[i]).Radio(id == st.delTo.Peek()).OnClick(func() { st.delTo.Set(id) })
+							}
+						})
+					})
+				})
+			}
 			if rules+services > 0 {
-				ui.Checkbox(c.Key("drop"), &st.delDrop, routes.OwnLabel(rules, services))
+				ui.Checkbox(st.delDrop, routes.OwnLabel(rules, services)).Key("drop")
 			}
-			if builtins || !drop {
-				ui.Text(c, i18n.T("服务交给", "Hand services to")).FontSize(12).TextColor(p.mute).NoWrap()
-				cur := names[max(0, slices.Index(ids, st.delTo))]
-				if ui.Select(c.Key("to"), &cur, names).Label(i18n.T("服务交给", "Hand services to")).Width(130).Changed() {
-					st.delTo = ids[max(0, slices.Index(names, cur))]
-				}
-			}
-			btn(c.Key("del-x"), p, i18n.T("取消", "Cancel")).OnClick(func() { st.armed = "" })
-		}
-		label := i18n.T("删除路由组", "Delete route group")
-		if armed {
-			label = i18n.T("确定删除", "Really delete")
-		}
-		dangerBtn(c.Key("del"), p, label, armed).OnClick(func() {
-			if !armed {
-				st.armed, st.delDrop = "g:"+r.ID, false
-				return
-			}
-			to := st.delTo
-			var gone []string
-			u.changeRouting(func(s *settings.Settings) {
-				ok := false
-				if drop {
-					s.Rules, gone, ok = s.Routing.DropGroup(s.Rules, r.ID, to)
-				} else {
-					ok = s.Routing.DeleteGroup(s.Rules, r.ID, to)
-				}
-				if ok {
-					delete(s.RouteTargets, r.ID)
-				}
-			}, func() {
-				for _, id := range gone {
-					u.app.ruleSets.Delete(id) // once the core no longer reads it
-				}
+			ui.Row().Style(style.Gap(8), style.Margin(4, 0, 0, 0)).Children(func() {
+				ui.Spacer()
+				button(p, i18n.T("取消", "Cancel"), ctlPlain, ctlM).Key("del-cancel").OnClick(func() { st.delOpen.Set(false) })
+				button(p, i18n.T("删除", "Delete"), ctlDangerArmed, ctlM).Key("del-yes").OnClick(func() {
+					st.delOpen.Set(false)
+					to, dropped := st.delTo.Peek(), ui.Untrack(drop)
+					var gone []string
+					u.changeRouting(func(s *settings.Settings) {
+						ok := false
+						if dropped {
+							s.Rules, gone, ok = s.Routing.DropGroup(s.Rules, r.ID, to)
+						} else {
+							ok = s.Routing.DeleteGroup(s.Rules, r.ID, to)
+						}
+						if ok {
+							delete(s.RouteTargets, r.ID)
+						}
+					}, func() {
+						for _, id := range gone {
+							u.app.ruleSets.Delete(id) // once the core no longer reads it
+						}
+					})
+					u.selectGroup(to)
+				})
 			})
-			u.selectGroup(to)
 		})
 	})
+}
+
+// itemDel is what itemDeleteDialog asks about: service svc, or, without
+// one, rule (text as its row shows it) in the service called in.
+type itemDel struct {
+	svc      string
+	rule     routes.UserRule
+	text, in string
+}
+
+// askDelete opens itemDeleteDialog for d.
+func (u *UI) askDelete(d itemDel) {
+	u.routes.itemDel.Set(d)
+	u.routes.itemOpen.Set(true)
+}
+
+// itemDeleteDialog asks before a service or a rule of the user's goes,
+// naming it and what goes with it. It is made as it opens.
+func (u *UI) itemDeleteDialog(p *pal) {
+	st := &u.routes
+	ui.Dialog(st.itemOpen, func(panel ui.Element) {
+		panel.Key("item-del")
+		d := st.itemDel.Peek()
+		var title, body, yes string
+		var del func()
+		if d.svc != "" {
+			s, ok := serviceOf(u.builtNow(), d.svc)
+			if !ok {
+				return
+			}
+			n := 0
+			for _, r := range u.settingsNow().Rules {
+				if r.Service == s.ID {
+					n++
+				}
+			}
+			if s.Source != "" {
+				n = u.snapNow().RuleSets[s.ID].Count
+			}
+			title = fmt.Sprintf(i18n.T("删除服务「%s」？", "Delete service “%s”?"), routes.ServiceTitle(s))
+			body = i18n.T("这个服务里没有规则，删除不影响现在的流量。", "This service has no rules; deleting it doesn't change current traffic.")
+			if n > 0 {
+				body = fmt.Sprintf(i18n.T("它的 %d 条规则会一起删除，匹配它们的连接改按其他规则走。", "Its %d rules go with it; what they matched follows the other rules."), n)
+			}
+			yes = i18n.T("删除服务", "Delete service")
+			del = func() {
+				u.popService()
+				var after func()
+				if s.Source != "" {
+					after = func() { u.app.ruleSets.Delete(s.ID) } // once the core no longer reads it
+				}
+				u.changeRouting(func(st *settings.Settings) { st.Rules = st.Routing.RemoveService(st.Rules, s.ID) }, after)
+			}
+		} else {
+			title = fmt.Sprintf(i18n.T("删除「%s」里的这条规则？", "Delete this rule of “%s”?"), d.in)
+			body = i18n.T("删除后，匹配它的连接改按其他规则走。", "What it matched follows the other rules.")
+			yes = i18n.T("删除规则", "Delete rule")
+			del = func() { u.setRule(d.rule, true) }
+		}
+		ui.Column().Style(style.Gap(12), style.Width(dialogW(400))).Children(func() {
+			ui.Text(title).Style(style.FontSize(18), style.FontWeight(700), style.TextColor(p.ink), style.MaxLines(2))
+			if d.svc == "" {
+				// All of it, wrapped: two rules can begin alike.
+				ui.Text(d.text).Style(style.Font(actMono), style.FontSize(12.5), style.TextColor(p.ink))
+			}
+			ui.Text(body).Style(style.FontSize(12.5), style.LineHeight(1.45), style.TextColor(p.ink2))
+			ui.Row().Style(style.Gap(8), style.Margin(4, 0, 0, 0)).Children(func() {
+				ui.Spacer()
+				button(p, i18n.T("取消", "Cancel"), ctlPlain, ctlM).Key("item-cancel").OnClick(func() { st.itemOpen.Set(false) })
+				button(p, yes, ctlDangerArmed, ctlM).Key("item-yes").OnClick(func() {
+					st.itemOpen.Set(false)
+					del()
+				})
+			})
+		})
+	})
+}
+
+// pullService moves service id of another group into group rid, and opens it.
+func (u *UI) pullService(rid, id string) {
+	st := &u.routes
+	u.changeRouting(func(s *settings.Settings) { s.Routing.MoveService(s.Rules, id, rid) }, nil)
+	st.svc.Set(id)
+	st.reveal.Set(id)
+	u.clearRuleDraft()
+}
+
+// newService adds a service to group rid, and opens it.
+func (u *UI) newService(rid string) {
+	st := &u.routes
+	base := i18n.T("新服务", "New service")
+	s := u.settingsNow().Clone()
+	id := s.Routing.AddService(s.Rules, rid, base)
+	u.changeRouting(func(s *settings.Settings) { s.Routing.AddService(s.Rules, rid, base) }, nil)
+	st.svc.Set(id)
+	st.reveal.Set(id) // it is listed last, often out of view
+	u.clearRuleDraft()
 }

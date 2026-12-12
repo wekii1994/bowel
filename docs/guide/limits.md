@@ -8,7 +8,7 @@ This page lists what Bowel can't do yet, what each platform lacks, and how far e
 | --- | --- |
 | Gateway mode | Windows, Android. On Windows forwarding has to be switched per adapter and the firewall needs rules, and each needs trying on Windows before it is written, so the interface doesn't offer it |
 | Developer tools (terminal, Git, Docker) | Windows, Android. On Windows, Download sources (npm, pip, Go, Cargo) work and the rest isn't shown. On Linux, Docker means Colima only; the system's own dockerd isn't supported yet |
-| Download test | Neither Android nor the command line has the download test you start yourself; see [Download test](routes.md#download-test) |
+| Download test | The command line has no download test you start yourself; see [Download test](routes.md#download-test) |
 | MCP server, command line and `bowel daemon` | Android |
 | Scanning QR codes with the camera | Windows, Linux. Scanning the screen and reading a picture file do the same meanwhile |
 | Scanning QR codes on the screen | Android. On Linux it needs one of grim, spectacle, gnome-screenshot, maim, scrot or ImageMagick |
@@ -28,7 +28,7 @@ If you run into a problem, [open an issue](https://github.com/21stware/bowel/iss
 
 ## The system proxy on Linux
 
-On Linux, Bowel can set only GNOME's system proxy (which Cinnamon, MATE, Budgie and others share) and KDE's. Other desktops (sway, Hyprland, Xfce without GSettings and the like) have no setting to write; Bowel says so and points at TUN. Applications can also connect to the mixed port themselves (7899 by default), or the terminal can get proxy environment variables from Developer tools.
+On Linux, Bowel picks the system-proxy backend by availability, not by desktop name: if `gsettings` exists and `org.gnome.system.proxy` is readable (GNOME, Cinnamon, MATE, Budgie share it, and **Hyprland sessions such as Omarchy usually carry it through an indirect dependency**), Bowel sets GNOME's; in a Plasma session it sets KDE's. Desktops with neither (sway, Xfce without GSettings and the like) have no setting to write; Bowel says so and points at TUN. Applications can also connect to the mixed port themselves (7899 by default), or the terminal can get proxy environment variables from Developer tools. A writable backend does not mean applications follow it: when only a few apps need the proxy, pointing them at the mixed port explicitly is often easier than turning on TUN.
 
 With TUN on, on a Linux without systemd-resolved, Bowel doesn't change the system's DNS: `/etc/resolv.conf` belongs to root and is often managed by another program. If it names a server TUN leaves out (such as the router), the system's lookups go around TUN, and rules by domain don't apply to traffic that doesn't use the proxy port; Bowel says so in its status.
 

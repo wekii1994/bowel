@@ -63,6 +63,7 @@ type Log struct {
 // Snapshot is the state of the core's traffic at the last poll.
 type Snapshot struct {
 	Down, Up int64            // total rates, bytes/s
+	Memory   int64            // mihomo's reported memory in bytes
 	ByGroup  map[string]int64 // download rate by chains[len-1] (the rule's target group, or "DIRECT")
 	// GroupBytes is the bytes downloaded by group since the monitor was
 	// made, as the polls saw them: what a share of the traffic adds up,
@@ -115,6 +116,7 @@ type Monitor struct {
 	seq      int64
 	lastPoll time.Time // zero before the first poll of a Run
 	down, up int64     // total rates at the last poll
+	memory   int64     // mihomo memory at the last poll
 	byGroup  map[string]int64
 	// groupBytes adds up the download by group, across Runs.
 	groupBytes map[string]int64
@@ -130,6 +132,7 @@ type Monitor struct {
 	failSeq    int64
 	paths      map[string]string // process name -> path, from polls
 	ticks      []func()
+	ledger     ledger // traffic by time, for ranges (ledger.go)
 	// Of this Run's connections from this computer, until one is named:
 	// whether the core named one, and how many it did not.
 	named   bool
@@ -155,6 +158,7 @@ func New(statsPath string) *Monitor {
 	}
 	m.stats = loadStats(statsPath)
 	m.stats.roll(time.Now())
+	m.ledger = newLedger(time.Now())
 	return m
 }
 
@@ -274,7 +278,7 @@ func (m *Monitor) Now() Snapshot {
 		g[k] = v
 	}
 	return Snapshot{
-		Down: m.down, Up: m.up, ByGroup: g, GroupBytes: maps.Clone(m.groupBytes), Active: len(m.active),
+		Down: m.down, Up: m.up, Memory: m.memory, ByGroup: g, GroupBytes: maps.Clone(m.groupBytes), Active: len(m.active),
 		TodayDown: m.stats.TodayDown, TodayUp: m.stats.TodayUp, MonthDown: m.stats.MonthDown,
 		Unnamed: !m.named && m.unnamed >= unnamedAfter,
 	}

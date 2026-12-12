@@ -1,19 +1,21 @@
 package main
 
-// Baked textures. A skin's texture is painted in every frame that paints
+// Baked layers. What a skin draws is painted in every frame that paints
 // the window whole: about once a second at rest, but in every frame of an
-// animation, as a cell of the board opening. The few that cost much to
-// paint, thousands of specks, strips or dots (pal.bake), are painted once
-// into a bitmap of the GPU (ui.Canvas), which those frames draw as one
-// image: painted again only when what they show changes, their skin, its
-// colors, the size of what they cover or the display's scale. While that
-// size keeps changing, as a window is resized, they are painted as they
-// were, and baked once it has stood still a moment.
+// animation, as a cell of the board opening. Its layers that hold still
+// (motion "static"), which may be thousands of specks, strips or dots,
+// are painted once into a bitmap of the GPU (ui.Canvas), which those
+// frames draw as one image: painted again only when what they show
+// changes, their skin, its colors, the size of what they cover or the
+// display's scale. While that size keeps changing, as a window is
+// resized, they are painted as they were, and baked once it has stood
+// still a moment.
 
 import (
 	"math"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -37,65 +39,81 @@ type baked struct {
 	// sized is the size last asked for, and since when.
 	sized bakeKey
 	since time.Time
+	// again says it is to be baked once more in the next paint: the masks
+	// of a bake's paths may find no room in the atlas, which the runtime
+	// makes room in for the frame it paints next (MyGo v0.11.1 says nothing
+	// of it to a canvas's painter), and a bake that missed some would show
+	// without them for as long as it is kept. It is how many more times,
+	// soon after, without waiting for a frame asked for otherwise: a TV
+	// bakes layers of more paths than others (paintLayers), whose masks
+	// may take the atlas more frames to find room for.
+	again int
 }
+
+// bakeAgainAfter is how soon a bake is baked again (baked.again).
+const bakeAgainAfter = 40 * time.Millisecond
 
 // bakes are the textures baked by place. Views are built and painted on
 // one goroutine.
 var bakes = map[string]*baked{}
 
-// bakeScale, while a texture is baked, is the pixels a DIP of the place it
-// is baked for: the canvas is painted in its own pixels, one a DIP.
-var bakeScale float32
-
-// pxScale is the pixels a DIP of what pt paints, also while it bakes.
-func pxScale(pt *ui.Painter) float32 {
-	if bakeScale > 0 {
-		return bakeScale
-	}
-	return pt.Scale()
+// clearBakes drops all cached baked skin canvases when the app sits hidden in
+// the system tray; they re-bake automatically on the next visible frame.
+// Must run on the UI thread.
+func clearBakes() {
+	clear(bakes)
 }
 
-// paintTexture paints p's texture over r, from a bitmap baked for place
-// when p's texture is one to bake.
-func paintTexture(pt *ui.Painter, r ui.Rect, p *pal, place string) {
-	// At one pixel a DIP a canvas loses the masks of its paths and
-	// gradients (MyGo v0.11.1): baked there, a texture keeps only its
-	// rectangles. It is painted live, which at that scale costs a quarter
-	// of the pixels.
-	if !p.bake || r.W <= 0 || r.H <= 0 || pt.Scale() == 1 {
-		// A skin that bakes nothing keeps no bitmap of the one before.
+// paintBaked paints, over r, what paint draws, from a bitmap baked for
+// place: painted again only when look, a print of what it shows, or the
+// size or scale of r changes. paint draws at r, and is given the scale
+// it is baked at, 0 when it paints live.
+func paintBaked(pt *ui.Painter, r ui.Rect, place string, look uint64, paint func(pt *ui.Painter, r ui.Rect, bake float32)) {
+	if r.W <= 0 || r.H <= 0 {
 		delete(bakes, place)
-		p.deco(pt, r, p)
+		paint(pt, r, 0)
 		return
 	}
 	s := pt.Scale()
-	key := bakeKey{look: p.look(), w: int(math.Ceil(float64(r.W * s))), h: int(math.Ceil(float64(r.H * s))), scale: s}
+	key := bakeKey{look: look, w: int(math.Ceil(float64(r.W * s))), h: int(math.Ceil(float64(r.H * s))), scale: s}
 	b := bakes[place]
 	if b == nil {
 		b = &baked{}
 		bakes[place] = b
 	}
+	now := pt.Now()
+	if b.again > 0 && b.cv != nil && b.key == key {
+		b.again--
+		b.cv.Draw(pt, func(cp *ui.Painter) {
+			cp.Transform(ui.Scaling(s, s).Around(0, 0), func() { paint(cp, ui.Rect{W: r.W, H: r.H}, s) })
+		})
+		if b.again > 0 {
+			pt.RepaintAfter(bakeAgainAfter)
+		}
+	}
 	if b.cv == nil || b.key != key {
-		now := pt.Now()
 		if b.sized != key {
 			b.sized, b.since = key, now
 		}
-		// Baked before at another size, and the size still changing: as
-		// it was, until it stands still.
-		if b.cv != nil && b.key.look == key.look && now.Sub(b.since) < bakeSettle {
-			p.deco(pt, r, p)
-			pt.After(bakeSettle - now.Sub(b.since))
+		// Baked before at another size (same look and scale), and the size still
+		// changing: as it was, until it stands still.
+		if b.cv != nil && b.key.look == key.look && b.key.scale == key.scale && now.Sub(b.since) < bakeSettle {
+			paint(pt, r, 0)
+			pt.RepaintAfter(bakeSettle - now.Sub(b.since))
 			return
 		}
 		cv := ui.NewCanvas(key.w, key.h)
 		cv.Draw(pt, func(cp *ui.Painter) {
-			bakeScale = s
-			defer func() { bakeScale = 0 }()
-			cp.Transform(ui.Scaling(s, s), 0, 0, func() {
-				p.deco(cp, ui.Rect{W: r.W, H: r.H}, p)
+			cp.Transform(ui.Scaling(s, s).Around(0, 0), func() {
+				paint(cp, ui.Rect{W: r.W, H: r.H}, s)
 			})
 		})
 		b.key, b.cv = key, cv
+		b.again = 1
+		if tvPlain() {
+			b.again = 3
+		}
+		pt.RepaintAfter(bakeAgainAfter)
 	}
 	pt.Image(b.cv.Bitmap(), ui.Rect{X: r.X, Y: r.Y, W: float32(key.w) / s, H: float32(key.h) / s}, ui.FillBox)
 }
@@ -103,12 +121,12 @@ func paintTexture(pt *ui.Painter, r ui.Rect, p *pal, place string) {
 // look is a print of the colors a texture is painted in.
 func (p *pal) look() uint64 {
 	h := uint64(14695981039346656037)
-	mix := func(c ui.Color) {
+	mix := func(c style.Color) {
 		for _, v := range [4]uint8{c.R, c.G, c.B, c.A} {
 			h = (h ^ uint64(v)) * 1099511628211
 		}
 	}
-	for _, c := range []ui.Color{p.paper, p.ink, p.accent, p.signal, p.good, p.warn} {
+	for _, c := range []style.Color{p.paper, p.ink, p.accent, p.signal, p.good, p.warn} {
 		mix(c)
 	}
 	for _, id := range []string{"default", "ai", "media", "dev", "direct"} {
@@ -118,42 +136,4 @@ func (p *pal) look() uint64 {
 		h ^= 1
 	}
 	return h
-}
-
-// fill is pt.Fill as a texture paints it. Baking, the canvas's painter
-// rounds rectangles to its own pixels, one a DIP, before the scale it is
-// drawn at, which would set a speck of a pixel on a grid of two and turn a
-// dot into a dash; so a rectangle is filled in pixels, as it is in a
-// window.
-func fill(pt *ui.Painter, r ui.Rect, c ui.Color, radius float32) {
-	if bakeScale <= 0 {
-		pt.Fill(r, c, radius)
-		return
-	}
-	s := bakeScale
-	pt.Transform(ui.Scaling(1/s, 1/s), 0, 0, func() { pt.Fill(scaleRect(r, s), c, radius*s) })
-}
-
-// fillGradient is pt.FillGradient as fill is pt.Fill.
-func fillGradient(pt *ui.Painter, r ui.Rect, g ui.LinearGradient, radius float32) {
-	if bakeScale <= 0 {
-		pt.FillGradient(r, g, radius)
-		return
-	}
-	s := bakeScale
-	pt.Transform(ui.Scaling(1/s, 1/s), 0, 0, func() { pt.FillGradient(scaleRect(r, s), g, radius*s) })
-}
-
-// line is pt.Line as fill is pt.Fill.
-func line(pt *ui.Painter, x0, y0, x1, y1, w float32, c ui.Color) {
-	if bakeScale <= 0 {
-		pt.Line(x0, y0, x1, y1, w, c)
-		return
-	}
-	s := bakeScale
-	pt.Transform(ui.Scaling(1/s, 1/s), 0, 0, func() { pt.Line(x0*s, y0*s, x1*s, y1*s, w*s, c) })
-}
-
-func scaleRect(r ui.Rect, s float32) ui.Rect {
-	return ui.Rect{X: r.X * s, Y: r.Y * s, W: r.W * s, H: r.H * s}
 }

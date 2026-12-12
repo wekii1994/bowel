@@ -27,7 +27,7 @@ var observedCases = []observedCase{
 		for i := 0; i < 30; i++ {
 			u.home.pushTick(now)
 		}
-		u.tick = now
+		u.tick.Set(now)
 		u.act.apply([]Conn{{ID: "m1", App: "curl", Host: "example.com", Port: 443, Network: "tcp", Route: "default", Node: "香港 03 IPLC",
 			Down: 1 << 20, DownRate: 48000, Start: time.Now().Add(-20 * time.Second), Status: "active"}}, nil)
 	}},
@@ -38,18 +38,18 @@ var observedCases = []observedCase{
 		}
 		// Now: no connection and no bytes; the event and the closed
 		// connection are what is left.
-		u.tick = Tick{ByRoute: map[string]int64{}, TodayDown: 9 << 20, TodayUp: 1 << 20,
-			Events: []Event{{Time: time.Now().Add(-40 * time.Second), Text: "curl → example.com", Route: "default", Node: "香港 03 IPLC"}}}
+		u.tick.Set(Tick{ByRoute: map[string]int64{}, TodayDown: 9 << 20, TodayUp: 1 << 20,
+			Events: []Event{{Time: time.Now().Add(-40 * time.Second), Text: "curl → example.com", Route: "default", Node: "香港 03 IPLC"}}})
 		for i := 0; i < 10; i++ {
-			u.home.pushTick(u.tick)
+			u.home.pushTick(u.tick.Peek())
 		}
 		u.act.apply([]Conn{{ID: "m1", App: "curl", Host: "example.com", Port: 443, Network: "tcp", Route: "default", Node: "香港 03 IPLC",
 			Down: 1 << 20, Start: time.Now().Add(-60 * time.Second), End: time.Now().Add(-40 * time.Second), Status: "closed"}}, nil)
 	}},
 	{"nothing", false, func(u *UI) {
-		u.tick = Tick{ByRoute: map[string]int64{}}
+		u.tick.Set(Tick{ByRoute: map[string]int64{}})
 		for i := 0; i < 30; i++ {
-			u.home.pushTick(u.tick)
+			u.home.pushTick(u.tick.Peek())
 		}
 		u.act.apply(nil, nil)
 	}},
@@ -58,8 +58,9 @@ var observedCases = []observedCase{
 // observedUI is the fixture not taken over, with nothing seen yet.
 func observedUI(c observedCase) *UI {
 	u := fixtureUI()
-	u.snap.Takeover.On, u.snap.State, u.snap.Issue = false, StateOff, nil
-	u.tick, u.home.hist = Tick{}, nil
+	u.editSnap(func(s *Snapshot) { s.Takeover.On, s.State, s.Issue = false, StateOff, nil })
+	u.tick.Set(Tick{})
+	u.home.hist.Set(nil)
 	c.set(u)
 	return u
 }
@@ -91,10 +92,11 @@ func TestHomeOffFollowsObserved(t *testing.T) {
 			tt.Advance(2 * time.Second)
 			shot(t, tt, "off-"+c.name)
 			// The status and its guidance stay, and say nothing false.
-			for _, s := range []string{"未接管", direct} {
-				if !hasTextPart(tt, s) {
-					t.Errorf("no %q: %q", s, tt.Texts())
-				}
+			if !hasTextPart(tt, "未接管") {
+				t.Errorf("no 未接管: %q", tt.Texts())
+			}
+			if hasTextPart(tt, direct) { // the headline says it
+				t.Errorf("the hero says again it isn't taken over: %q", tt.Texts())
 			}
 			if hasTextPart(tt, "流量不经过 Bowel") {
 				t.Errorf("the board says no traffic passes: %q", tt.Texts())
@@ -105,16 +107,15 @@ func TestHomeOffFollowsObserved(t *testing.T) {
 			if got := hasTextPart(tt, "curl → example.com"); got != c.seen {
 				t.Errorf("event shown = %v, want %v", got, c.seen)
 			}
-			if want := map[string]string{"active": "1 个连接", "history": "0 个连接", "nothing": "0 个连接"}[c.name]; !tt.HasText(want) {
+			if want := map[string]string{"active": "1 个连接", "history": "0 个连接", "nothing": "0 个连接"}[c.name]; !hasTextPart(tt, want) {
 				t.Errorf("no %q: %q", want, tt.Texts())
 			}
-			// The graph: the strip above the speed cell's last line.
-			foot, ok := tt.Find("颜色 = 路由")
-			head, ok2 := tt.Find("此刻速度")
-			if !ok || !ok2 {
-				t.Fatalf("no speed cell: %q", tt.Texts())
+			// The graph: the strip above 流量's last line.
+			foot, ok := tt.Find("最近 90 秒 · 颜色 = 路由")
+			if !ok {
+				t.Fatalf("no traffic in 流量: %q", tt.Texts())
 			}
-			bars := ui.Rect{X: head.X, Y: foot.Y - 46, W: foot.X + foot.W - head.X, H: 42}
+			bars := ui.Rect{X: foot.X + foot.W - 300, Y: foot.Y - 41, W: 300, H: 36}
 			n := inked(tt, bars)
 			// A flat line is one row of pixels; bars fill far more.
 			if line := int(bars.W) * 4; c.seen && n <= line || !c.seen && n > line {
@@ -129,7 +130,7 @@ func TestActivityOffFollowsObserved(t *testing.T) {
 	for _, c := range observedCases {
 		t.Run(c.name, func(t *testing.T) {
 			u := observedUI(c)
-			u.page = "activity"
+			u.page.Set("activity")
 			tt := ui.NewTester(u.view, 1060, 760)
 			tt.Advance(time.Second)
 			shot(t, tt, "activity-off-"+c.name)
@@ -154,7 +155,7 @@ func TestActivityOffFollowsObserved(t *testing.T) {
 			if c.seen && !hasTextPart(tt, "Bowel 现在没有接管流量，只有代理指向 Bowel 端口的应用会出现在这里。") {
 				t.Errorf("no note above the connections: %q", tt.Texts())
 			}
-			if want := map[string]string{"active": "1 个连接", "history": "0 个连接", "nothing": "0 个连接"}[c.name]; !tt.HasText(want) {
+			if want := map[string]string{"active": "1", "history": "0", "nothing": "0"}[c.name]; !tt.HasText(want) || !tt.HasText("个活跃连接") {
 				t.Errorf("no %q: %q", want, tt.Texts())
 			}
 		})
@@ -165,16 +166,17 @@ func TestActivityOffFollowsObserved(t *testing.T) {
 // count, taken over or not, and the page does not say nothing passes.
 func TestActivityOffBeforeFetch(t *testing.T) {
 	u := observedUI(observedCases[0])
-	u.page = "activity"
+	u.page.Set("activity")
 	u.act.apply(nil, nil)
 	tt := ui.NewTester(u.view, 1060, 760)
 	tt.Advance(time.Second)
-	if !tt.HasText("1 个连接") {
+	if !tt.HasText("1") || !tt.HasText("个活跃连接") {
 		t.Errorf("head ignores the monitor's count: %q", tt.Texts())
 	}
 	if hasTextPart(tt, "流量现在不经过 Bowel") {
 		t.Errorf("Log says no traffic passes with a connection active: %q", tt.Texts())
 	}
+	noUntracked(t, tt)
 }
 
 func TestPanelOffFollowsObserved(t *testing.T) {

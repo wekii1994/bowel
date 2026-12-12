@@ -57,7 +57,7 @@ func TestBuildConfigKnowsItsNameservers(t *testing.T) {
 	in := devInput("rule", devnet.Overlay{})
 	in.Tun = true
 	hosts, _ := build(t, in)["hosts"].(map[string]any)
-	for _, name := range []string{"dns.alidns.com", "doh.pub"} {
+	for _, name := range []string{"doh.pub", "dns.alidns.com"} {
 		got := strs(hosts[name])
 		if len(got) == 0 || !slices.Equal(got, NameserverHosts[name]) {
 			t.Fatalf("%s: %v in %v", name, got, hosts)
@@ -74,9 +74,9 @@ func TestBuildConfigKnowsItsNameservers(t *testing.T) {
 	}
 
 	// The user's own line for the name stays the user's.
-	in.Options.Hosts = []string{"doh.pub=10.0.0.53"}
-	if hosts, _ = build(t, in)["hosts"].(map[string]any); hosts["doh.pub"] != "10.0.0.53" {
-		t.Fatalf("the user's host was replaced: %v", hosts["doh.pub"])
+	in.Options.Hosts = []string{"dns.google=10.0.0.53"}
+	if hosts, _ = build(t, in)["hosts"].(map[string]any); hosts["dns.google"] != "10.0.0.53" {
+		t.Fatalf("the user's host was replaced: %v", hosts["dns.google"])
 	}
 
 	// Other servers get nothing: by address there is no name to look up,

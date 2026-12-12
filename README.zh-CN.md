@@ -22,13 +22,6 @@ Bowel 是 macOS、Windows、Linux 和 Android 上的 <a href="https://github.com
   <a href="https://github.com/21stware/bowel/releases"><img src="https://img.shields.io/github/downloads/21stware/bowel/total?label=downloads" alt="下载量"></a>
 </p>
 
-<!-- 赞助：一行文字，不放 logo 或图片。有赞助商后，把空位这一行换成赞助商的文字和链接。 -->
-<p align="center">
-  <sub>赞助</sub><br>
-  <a href="#赞助商">这一行文字广告位等待赞助商，同时显示在 bowel.dev 上。</a><br>
-  <sub>赞助用于支持 Bowel 的开发。Bowel 不审核、不背书赞助商，其可靠性请自行判断。</sub>
-</p>
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/shots/home-zh-dark.webp">
@@ -36,7 +29,7 @@ Bowel 是 macOS、Windows、Linux 和 Android 上的 <a href="https://github.com
   </picture>
 </p>
 
-桌面版界面使用 Go 开发并通过 GPU 渲染，不使用 WebView。Android 版使用 Flutter 开发，卡片和皮肤与桌面版相同。
+桌面版和 Android 版的界面都使用 Go 开发并通过 GPU 渲染，不使用 WebView。手机、平板和电视各有自己的布局，卡片和皮肤与桌面版相同。
 
 ## 有什么不同
 
@@ -151,7 +144,7 @@ docker run -d --name bowel --restart unless-stopped -p 7899:7899 -v bowel:/data 
 
 | 平台 | 文件 | 要求 |
 | --- | --- | --- |
-| macOS | `bowel-<版本>-arm64.dmg`，Intel 用 `-amd64.dmg` | macOS 12 或更新版本，Apple 芯片或 Intel |
+| macOS | `bowel-<版本>-arm64.dmg`，Intel 用 `-amd64.dmg` | macOS 13 或更新版本，Apple 芯片或 Intel |
 | Windows | `bowel-setup-<版本>-amd64.exe` 或 `-arm64.exe` | x64 或 Arm64 |
 | Linux | `bowel_<版本>_<架构>.deb`、`bowel-<版本>-1.<rpm 架构>.rpm` 或 `bowel-<版本>-linux-<架构>.tar.gz` | amd64 或 arm64 |
 | Android | `bowel-<版本>-android-arm64.apk`，32 位电视盒子用 `-armv7.apk` | Android 8.0 或更新版本，arm64 或 armv7 |
@@ -159,7 +152,7 @@ docker run -d --name bowel --restart unless-stopped -p 7899:7899 -v bowel:/data 
 - **macOS**：把 Bowel 拖进「应用程序」。安装包用 Developer ID 签名，并经过 Apple 公证。
 - **Windows**：运行安装程序。安装包没有代码签名，运行前 Windows 可能会弹出提示。
 - **Linux**：安装 `.deb` 或 `.rpm`。要安装到当前用户的 `~/.local`，从同一个 Release 下载 `install.sh` 和 `.tar.gz`，不用解压，运行 `sh install.sh bowel-<版本>-linux-<架构>.tar.gz`。这个脚本与上面添加软件源的脚本不同。
-- **Android**：安装 APK，如有提示请允许浏览器安装应用。首次连接时系统会请求 VPN 权限。
+- **Android**：安装 APK，如有提示请允许浏览器安装应用。它会覆盖安装旧版 Bowel，保留原来的设置和 Provider。首次连接时系统会请求 VPN 权限。
 - **iOS**：暂未发布。
 
 打开后添加一个 Provider（订阅链接、节点链接或扫码），打开接管：见[安装与开始使用](https://bowel.dev/docs/install/#开始使用)。
@@ -176,7 +169,7 @@ docker run -d --name bowel --restart unless-stopped -p 7899:7899 -v bowel:/data 
 | MCP 服务器 | 支持 | 支持 | 支持 | 不支持 |
 | 命令行和 `bowel daemon` | 支持 | 支持 | 支持 | 不支持 |
 | 按 App 分流（规则） | 支持 | 支持，我们未在真机上运行过 | 支持 | Android 10 及以上 |
-| 不走 Bowel 的 App（排除列表） | 没有 | 没有 | 没有 | 支持，重新连接后生效 |
+| 不走 Bowel 的 App（排除列表） | 没有 | 没有 | 没有 | 支持 |
 
 按 App 分流是路由组里的一种规则（「应用」）；Android 上的排除列表是另一回事：列表里的 App 完全不经过 VPN，规则也管不到它。两者见[路由组与节点](https://bowel.dev/docs/routes/#按-app-分流)。
 
@@ -237,16 +230,20 @@ GOOS=linux GOARCH=amd64 ./scripts/fetch-core.sh
 go tool mygo build -platform linux/amd64 .
 ```
 
-移动端代码在 `mobile/`，需要 Flutter 和 gomobile，Android 还需要 Android SDK 和 NDK：
+Android 版也用 MyGo 构建，和桌面版是同一份代码。需要 JDK 17 和 Android SDK，设好 `ANDROID_HOME`，并装好 `mobile/android/build.sh` 里指定版本的 NDK。APK 输出到 `build/android/`；`-platform android/arm` 构建 32 位版：
 
 ```bash
-./mobile/android/build.sh       # Android：mihomo、启动器和桥接层
-./mobile/bridge/build.sh        # iOS：桥接层和隧道
-go generate ./...               # 从桌面端生成 App 的翻译和皮肤
-cd mobile/flutter && flutter run
+JNI_DIR=$PWD/internal/droidvpn/kotlin/src/main/jniLibs ./mobile/android/build.sh mihomo  # VPN 用的内核
+GOOS=android ./scripts/fetch-core.sh            # 内核的许可声明和 Geo 数据
+go tool mygo build -platform android/arm64 .
 ```
 
-Flutter App 的翻译表和皮肤由桌面端的 Go 代码生成，过期时 `go test` 会失败。桌面端没有的、App 自己的文案在 `internal/i18n/flutter.go`。
+尚未发布的 iOS 版也用 MyGo 构建，是同一份代码，需要 Xcode。内核跑在用 gomobile 构建的 VPN 隧道里，模拟器跑不了；真机构建见发版工作流：
+
+```bash
+go tool mygo build -platform ios/simulator .   # App，模拟器用
+./mobile/ios/build-tunnel.sh device            # 内核所在的隧道，真机用
+```
 
 - 工作原理与代码结构：[docs/architecture.md](docs/architecture.md)
 - 产品信息架构：[docs/product-ia.md](docs/product-ia.md)
@@ -255,19 +252,10 @@ Flutter App 的翻译表和皮肤由桌面端的 Go 代码生成，过期时 `go
 
 Bowel 原名 Moho。Go 模块仍是 `github.com/oboo/moho`，Bundle ID 仍是 `dev.moho.app`（保留 macOS 已授予的摄像头和录屏权限）。首次启动时，`~/Library/Application Support/Moho` 里的数据会迁移到 `…/bowel`。
 
-## 赞助商
-
-赞助商会获得一行文字，显示在这份 README 的开头和 [bowel.dev](https://bowel.dev/#sponsors) 上，也可以附上给 Bowel 用户的专属优惠码。这是文字广告，不放 logo 或图片。
-
-赞助用于支持 Bowel 的开发，不影响 Bowel 的功能。Bowel 不审核、不测试、也不背书赞助商的产品或服务；使用前请自行判断其可靠性。
-
-想出现在这里？在 Telegram 上联系 [@marchovis](https://t.me/marchovis)。
-
 ## 致谢
 
 - [mihomo](https://github.com/MetaCubeX/mihomo)：代理内核，GPL-3.0。已发布的版本把它作为独立进程运行，不链接它的代码。iOS 必须链接它，因此 iOS 版暂未发布。
-- [MyGo](https://github.com/egoist/mygo)：原生 Go UI 框架。
-- [Flutter](https://flutter.dev)：移动端界面框架。
+- [MyGo](https://github.com/egoist/mygo)：原生 Go UI 框架，用于桌面版、Android 版和 iOS 版。
 - [Raise Sans](resources/windows/fonts/)：Windows 和 Linux 版的界面字体，由 [Figtree](https://github.com/erikdkennedy/figtree) 与[思源黑体](https://github.com/notofonts/noto-cjk)合成，SIL OFL 1.1。macOS 版和手机版用系统字体。
 
 ## 贡献者

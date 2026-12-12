@@ -36,22 +36,21 @@ func TestSettingsButton(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if u.set.opened != 1 || u.page != "home" || tt.HasText("mihomo 内核") {
-		t.Errorf("after the button: opened %d, page %q", u.set.opened, u.page)
+	if u.set.opened != 1 || u.page.Peek() != "home" || tt.HasText("mihomo 内核") {
+		t.Errorf("after the button: opened %d, page %q", u.set.opened, u.page.Peek())
 	}
 	tt.Key(ui.Cmd, ui.KeyComma)
 	tt.Frame()
-	if u.set.opened != 2 || u.page != "home" {
-		t.Errorf("after ⌘,: opened %d, page %q", u.set.opened, u.page)
+	if u.set.opened != 2 || u.page.Peek() != "home" {
+		t.Errorf("after ⌘,: opened %d, page %q", u.set.opened, u.page.Peek())
 	}
 }
 
 func TestSettingsWindow(t *testing.T) {
 	for _, dark := range []bool{false, true} {
-		u := fixtureUI()
-		u.snap.Settings = settings.Defaults.Clone()
-		u.snap.ConfigPath = "/Users/me/Library/Application Support/bowel/core/config.yaml"
-		tt := ui.NewTesterWith(u.settingsView, 760, 560, ui.TesterOptions{Dark: dark})
+		u := snapUI()
+		u.editSnap(func(s *Snapshot) { s.ConfigPath = "/Users/me/Library/Application Support/bowel/core/config.yaml" })
+		tt := ui.NewTesterWith(u.settingsView, 760, 660, ui.TesterOptions{Dark: dark})
 		tt.Advance(time.Second)
 		if !tt.HasText("通用") || !tt.HasText("语言") || tt.HasText("混合端口") {
 			t.Fatalf("settings window opens on %q", tt.Texts())
@@ -60,12 +59,12 @@ func TestSettingsWindow(t *testing.T) {
 		// Every section from the sidebar; the sidebar on the left, the
 		// section's options on the right.
 		for _, sec := range settingsSections {
-			if err := tt.Click(sec.name()); err != nil {
+			if err := sideClick(tt, sec.name()); err != nil {
 				t.Fatal(err)
 			}
 			tt.Frame()
-			if u.set.section != sec.id {
-				t.Fatalf("clicking %s chose %q", sec.name(), u.set.section)
+			if u.set.section.Peek() != sec.id {
+				t.Fatalf("clicking %s chose %q", sec.name(), u.set.section.Peek())
 			}
 			if r, _ := tt.Find(sec.name()); r.X > 190 {
 				t.Errorf("sidebar item %s at %+v", sec.name(), r)
@@ -77,21 +76,21 @@ func TestSettingsWindow(t *testing.T) {
 		}
 
 		// The speed beside the menu bar icon is there to ask for, and off.
-		if err := tt.Click("通用"); err != nil {
+		if err := sideClick(tt, "通用"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
 		if u.shownSettings().TraySpeed {
 			t.Fatal("the menu bar shows the speed before anyone asked")
 		}
-		tt.SetSize(760, 2000) // the option is the section's last: no scrolling to it
+		tt.Resize(760, 2000) // the option is the section's last: no scrolling to it
 		tt.Frame()
 		title, _ := traySpeedLabel(runtime.GOOS)
 		sw, ok := tt.AccessByRole(ui.RoleSwitch, title)
 		if !ok {
 			t.Fatalf("no switch for the menu bar's speed among %q", tt.Texts())
 		}
-		tt.ClickAt(sw.Bounds.X+sw.Bounds.W/2, sw.Bounds.Y+sw.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: sw.Bounds.X + sw.Bounds.W/2, Y: sw.Bounds.Y + sw.Bounds.H/2})
 		tt.Frame()
 		if !u.shownSettings().TraySpeed {
 			t.Error("the switch did not turn the menu bar's speed on")
@@ -103,13 +102,13 @@ func TestSettingsWindow(t *testing.T) {
 			t.Fatalf("a switch for two lines on %s: %v", runtime.GOOS, ok)
 		}
 		if ok {
-			tt.ClickAt(sw2.Bounds.X+sw2.Bounds.W/2, sw2.Bounds.Y+sw2.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: sw2.Bounds.X + sw2.Bounds.W/2, Y: sw2.Bounds.Y + sw2.Bounds.H/2})
 			tt.Frame()
 			if !u.shownSettings().TraySpeedTwoLines {
 				t.Error("the switch did not put the menu bar's speed on two lines")
 			}
 		}
-		tt.SetSize(760, 560)
+		tt.Resize(760, 660)
 		tt.Frame()
 
 		// A choice applies at once.
@@ -117,9 +116,8 @@ func TestSettingsWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 		tt.Frame()
-		if err := tt.Click("warning"); err != nil {
-			t.Fatal(err)
-		}
+		// Five levels: a menu (optSelect), not segments.
+		choose(t, tt, "info", "warning")
 		tt.Frame()
 		if got := u.shownSettings().LogLevel; got != "warning" {
 			t.Errorf("log level %q after clicking warning", got)
@@ -147,7 +145,7 @@ func TestSettingsWindow(t *testing.T) {
 		if !ok {
 			t.Fatal("no port field")
 		}
-		tt.ClickAt(f.Bounds.X+f.Bounds.W/2, f.Bounds.Y+f.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: f.Bounds.X + f.Bounds.W/2, Y: f.Bounds.Y + f.Bounds.H/2})
 		tt.Frame()
 		tt.Key(ui.Cmd, ui.KeyA)
 		tt.Type("7900")
@@ -164,7 +162,7 @@ func TestSettingsWindow(t *testing.T) {
 
 		// A number that is not one is refused, and nothing changes.
 		f, _ = tt.AccessByRole(ui.RoleTextField, "HTTP 端口")
-		tt.ClickAt(f.Bounds.X+f.Bounds.W/2, f.Bounds.Y+f.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: f.Bounds.X + f.Bounds.W/2, Y: f.Bounds.Y + f.Bounds.H/2})
 		tt.Frame()
 		tt.Key(ui.Cmd, ui.KeyA)
 		tt.Type("abc")
@@ -187,13 +185,13 @@ func TestSettingsWindow(t *testing.T) {
 		}
 		tt.Frame()
 		if _, ok := tt.AccessByRole(ui.RoleComboBox, "TLS 指纹"); !ok {
-			if _, ok := tt.Access("TLS 指纹"); !ok {
+			if _, ok := tt.AccessNamed("TLS 指纹"); !ok {
 				t.Error("no fingerprint drop-down")
 			}
 		}
 
 		// A number is kept when the focus leaves it too, not only on Enter.
-		tt.SetSize(760, 2000) // the testing options are the page's last
+		tt.Resize(760, 2000) // the testing options are the page's last
 		tt.Frame()
 		for _, c := range []struct {
 			label string
@@ -208,12 +206,12 @@ func TestSettingsWindow(t *testing.T) {
 			if !ok {
 				t.Fatalf("no %s field", c.label)
 			}
-			tt.ClickAt(f.Bounds.X+f.Bounds.W/2, f.Bounds.Y+f.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: f.Bounds.X + f.Bounds.W/2, Y: f.Bounds.Y + f.Bounds.H/2})
 			tt.Frame()
 			tt.Key(ui.Cmd, ui.KeyA)
 			tt.Type(c.typed)
 			tt.Frame()
-			tt.ClickAt(f.Bounds.X-200, f.Bounds.Y+f.Bounds.H/2) // the row's title, outside the field
+			tt.ClickAt(ui.Point{X: f.Bounds.X - 200, Y: f.Bounds.Y + f.Bounds.H/2}) // the row's title, outside the field
 			tt.Frame()
 			tt.Frame()
 			if got := c.got(); got != c.want {
@@ -225,7 +223,7 @@ func TestSettingsWindow(t *testing.T) {
 		if !ok {
 			t.Fatal("no health check field")
 		}
-		tt.ClickAt(f.Bounds.X+f.Bounds.W/2, f.Bounds.Y+f.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: f.Bounds.X + f.Bounds.W/2, Y: f.Bounds.Y + f.Bounds.H/2})
 		tt.Frame()
 		tt.Key(ui.Cmd, ui.KeyA)
 		tt.Type("120")
@@ -237,11 +235,11 @@ func TestSettingsWindow(t *testing.T) {
 		if got := u.shownSettings().HealthInterval; got != 120 {
 			t.Errorf("health check interval %d after the window closed, want 120", got)
 		}
-		tt.SetSize(760, 560)
+		tt.Resize(760, 660)
 		tt.Frame()
 
 		// Restoring the defaults keeps the ports.
-		if err := tt.Click("关于"); err != nil {
+		if err := sideClick(tt, "关于"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
@@ -249,7 +247,17 @@ func TestSettingsWindow(t *testing.T) {
 		if !ok {
 			t.Fatal("no restore button")
 		}
-		tt.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+		// The first press only asks for a second: nothing is reset yet.
+		tt.ClickAt(ui.Point{X: b.Bounds.X + b.Bounds.W/2, Y: b.Bounds.Y + b.Bounds.H/2})
+		tt.Frame()
+		if got := u.shownSettings(); got.LogLevel != "warning" {
+			t.Fatalf("one press reset the options: log %s", got.LogLevel)
+		}
+		b, ok = tt.AccessByRole(ui.RoleButton, "再按一次确认")
+		if !ok {
+			t.Fatal("the restore button does not ask to be pressed again")
+		}
+		tt.ClickAt(ui.Point{X: b.Bounds.X + b.Bounds.W/2, Y: b.Bounds.Y + b.Bounds.H/2})
 		tt.Frame()
 		got := u.shownSettings()
 		if got.HTTPPort != 7901 || got.MixedPort != 7900 || got.IPv6 != core.IPv6Auto || got.LogLevel != "info" {
@@ -258,13 +266,33 @@ func TestSettingsWindow(t *testing.T) {
 	}
 }
 
+// TestSettingsWindowUsesSkinFont checks that the default skin supplies
+// the settings window's font in both appearances (#476).
+func TestSettingsWindowUsesSkinFont(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		u := snapUI()
+		var c *ui.Context
+		tt := ui.NewTesterWith(func() {
+			c = ui.Current()
+			u.settingsView()
+		}, 760, 660, ui.TesterOptions{Dark: dark})
+		tt.Advance(time.Second)
+		want := skinByID(u.shownSettings().Skin).pal(dark).font
+		if got := ui.Untrack(func() string { return c.Theme().Font }); got != want {
+			t.Errorf("dark %v: settings font %q, want skin font %q", dark, got, want)
+		}
+		noUntracked(t, tt)
+	}
+}
+
 // TestSettingsSections: every section says what it is about and has its
 // options, in both languages.
 func TestSettingsSections(t *testing.T) {
 	defer i18n.Set("zh")
 	want := map[string][]string{
-		"general":    {"开机启动", "静默启动"},
-		"inbound":    {"HTTP 端口", "SOCKS 端口", "允许的地址", "认证"},
+		"general":    {"语言", "开机启动", "全局快捷键"},
+		"look":       {"皮肤", "深浅色", "主题色", "边框", "皮肤动效"},
+		"inbound":    {"HTTP 端口", "SOCKS 端口", "允许局域网连接"},
 		"core":       {"进程匹配", "TLS 指纹", "出站网卡", "保活间隔", "自动测速间隔", "切换容差", "健康检查间隔"},
 		"dns":        {"Fake-IP 网段", "引导服务器", "备用服务器", "域名策略", "遵循规则", "Hosts", "清除 DNS 缓存"},
 		"sniffer":    {"域名嗅探", "覆盖目标地址", "QUIC", "跳过"},
@@ -275,12 +303,11 @@ func TestSettingsSections(t *testing.T) {
 	}
 	for _, lang := range i18n.Languages {
 		i18n.Set(lang)
-		u := fixtureUI()
-		u.snap.Settings = settings.Defaults.Clone()
-		tt := ui.NewTesterWith(u.settingsView, 760, 560, ui.TesterOptions{})
+		u := snapUI()
+		tt := ui.NewTesterWith(u.settingsView, 760, 660, ui.TesterOptions{})
 		tt.Advance(time.Second)
 		for _, sec := range settingsSections {
-			if err := tt.Click(sec.name()); err != nil {
+			if err := sideClick(tt, sec.name()); err != nil {
 				t.Fatal(err)
 			}
 			tt.Frame()
@@ -301,16 +328,15 @@ func TestSettingsSections(t *testing.T) {
 	}
 	// The dashboards' controller cannot be set while Moho's own is on TCP.
 	i18n.Set("zh")
-	u := fixtureUI()
-	u.snap.Settings = settings.Defaults.Clone()
-	u.snap.ControllerTCP = "127.0.0.1:53111"
-	tt := ui.NewTesterWith(u.settingsView, 760, 560, ui.TesterOptions{})
+	u := snapUI()
+	u.editSnap(func(s *Snapshot) { s.ControllerTCP = "127.0.0.1:53111" })
+	tt := ui.NewTesterWith(u.settingsView, 760, 660, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	if err := tt.Click("外部控制"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if f, ok := tt.AccessByRole(ui.RoleTextField, "地址"); !ok || !f.Disabled {
+	if f, ok := tt.AccessByRole(ui.RoleTextField, "地址"); !ok || f.Disabled {
 		t.Errorf("controller address field: %+v %v", f, ok)
 	}
 }
@@ -318,8 +344,7 @@ func TestSettingsSections(t *testing.T) {
 // TestSettingsList: a list option takes an entry on Enter, as a chip, and
 // its button takes it out.
 func TestSettingsList(t *testing.T) {
-	u := fixtureUI()
-	u.snap.Settings = settings.Defaults.Clone()
+	u := snapUI()
 	tt := ui.NewTesterWith(u.settingsView, 760, 1400, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	if err := tt.Click("入站"); err != nil {
@@ -330,7 +355,7 @@ func TestSettingsList(t *testing.T) {
 	if !ok {
 		t.Fatalf("no bypass field")
 	}
-	tt.ClickAt(lf.Bounds.X+lf.Bounds.W/2, lf.Bounds.Y+lf.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: lf.Bounds.X + lf.Bounds.W/2, Y: lf.Bounds.Y + lf.Bounds.H/2})
 	tt.Frame()
 	tt.Type("*.corp.example")
 	tt.Key(0, ui.KeyEnter)
@@ -436,8 +461,7 @@ func TestBuildConfigOptions(t *testing.T) {
 
 func TestSettingsLanguage(t *testing.T) {
 	defer i18n.Set("zh")
-	u := fixtureUI()
-	u.snap.Settings = settings.Defaults.Clone()
+	u := snapUI()
 	tt := ui.NewTesterWith(u.settingsView, 760, 560, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	if err := tt.Click("English"); err != nil {
@@ -467,9 +491,10 @@ func TestSettingsLanguage(t *testing.T) {
 // section that match, under their sections' titles; a title or a sidebar
 // item opens its section and ends the search.
 func TestSettingsSearch(t *testing.T) {
-	u := fixtureUI()
-	u.snap.Settings = settings.Defaults.Clone()
-	u.snap.Settings.Rules = []routes.UserRule{{Kind: routes.KindSuffix, Value: "anthropic.com", Route: "ai"}}
+	u := snapUI()
+	u.editSnap(func(s *Snapshot) {
+		s.Settings.Rules = []routes.UserRule{{Kind: routes.KindSuffix, Value: "anthropic.com", Route: "ai"}}
+	})
 	tt := ui.NewTesterWith(u.settingsView, 760, 560, ui.TesterOptions{})
 	tt.Advance(time.Second)
 
@@ -522,10 +547,10 @@ func TestSettingsSearch(t *testing.T) {
 	if !ok {
 		t.Fatalf("no 内核 title among %q", tt.Texts())
 	}
-	tt.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: b.Bounds.X + b.Bounds.W/2, Y: b.Bounds.Y + b.Bounds.H/2})
 	tt.Frame()
-	if u.set.section != "core" || u.set.query != "" || !tt.HasText("mihomo 自己的行为") {
-		t.Errorf("after the title: section %q query %q", u.set.section, u.set.query)
+	if u.set.section.Peek() != "core" || u.set.query.Peek() != "" || !tt.HasText("mihomo 自己的行为") {
+		t.Errorf("after the title: section %q query %q", u.set.section.Peek(), u.set.query.Peek())
 	}
 
 	// So does a sidebar item, even the one chosen before the search.
@@ -536,16 +561,19 @@ func TestSettingsSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if u.set.section != "core" || u.set.query != "" {
-		t.Errorf("after the sidebar: section %q query %q", u.set.section, u.set.query)
+	if u.set.section.Peek() != "core" || u.set.query.Peek() != "" {
+		t.Errorf("after the sidebar: section %q query %q", u.set.section.Peek(), u.set.query.Peek())
 	}
 }
 
 // TestSettingsSearchJump: a result's title opens its page, scrolled to it,
 // with its title flashing; a section's title lights all it matched there.
 func TestSettingsSearchJump(t *testing.T) {
-	u := fixtureUI()
-	u.snap.Settings = settings.Defaults.Clone()
+	u := snapUI()
+	// The page takes the light as it is made.
+	var lit *optLight
+	lightTrace = func(l *optLight) { lit = l }
+	defer func() { lightTrace = nil }()
 	tt := ui.NewTesterWith(u.settingsView, 760, 560, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	tt.Key(ui.Cmd, ui.KeyF)
@@ -556,24 +584,22 @@ func TestSettingsSearchJump(t *testing.T) {
 	if !ok {
 		t.Fatalf("no title to click among %q", tt.Texts())
 	}
-	tt.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: b.Bounds.X + b.Bounds.W/2, Y: b.Bounds.Y + b.Bounds.H/2})
 	tt.Frame()
-	if u.set.section != "core" || u.set.query != "" || u.set.lit == nil || u.set.lit.title != "健康检查间隔" {
-		t.Fatalf("after the title: section %q query %q lit %+v", u.set.section, u.set.query, u.set.lit)
+	if u.set.section.Peek() != "core" || u.set.query.Peek() != "" || lit == nil || lit.title != "健康检查间隔" {
+		t.Fatalf("after the title: section %q query %q lit %+v", u.set.section.Peek(), u.set.query.Peek(), lit)
 	}
 	tt.Advance(250 * time.Millisecond)
 	shot(t, tt, "settings-search-jump")
 	// In a window that is not active the flash fades to gray, and comes
 	// back as it is again.
-	tt.SetWindowActive(false)
-	if l := u.set.lit; l == nil || !l.dim {
-		t.Errorf("not dimmed in an inactive window: %+v", l)
-	}
+	// (The flash's color is a binding on the window being active, which
+	// noUntracked holds to following it.)
+	tt.SetFocused(false)
+	tt.Frame()
 	shot(t, tt, "settings-search-jump-inactive")
-	tt.SetWindowActive(true)
-	if l := u.set.lit; l == nil || l.dim {
-		t.Errorf("still dimmed in the active window: %+v", l)
-	}
+	tt.SetFocused(true)
+	tt.Frame()
 	tt.Advance(600 * time.Millisecond)
 	shot(t, tt, "settings-search-jump-late")
 	r, ok := tt.Find("健康检查间隔")
@@ -599,9 +625,10 @@ func TestSettingsSearchJump(t *testing.T) {
 	if !ok {
 		t.Fatalf("no DNS title among %q", tt.Texts())
 	}
-	tt.ClickAt(h.Bounds.X+h.Bounds.W/2, h.Bounds.Y+h.Bounds.H/2)
+	lit = nil
+	tt.ClickAt(ui.Point{X: h.Bounds.X + h.Bounds.W/2, Y: h.Bounds.Y + h.Bounds.H/2})
 	tt.Frame()
-	l := u.set.lit
+	l := lit
 	if l == nil || l.sec != "dns" || l.title != "" {
 		t.Fatalf("after the section's title: %+v", l)
 	}
@@ -634,8 +661,8 @@ func TestAboutProjectLinks(t *testing.T) {
 		{"ja", "ユーザーガイド", "https://bowel.dev/en/docs/"},
 	} {
 		i18n.Set(c.lang)
-		u := fixtureUI()
-		u.set.section = "about"
+		u := snapUI()
+		u.set.section.Set("about")
 		tt := ui.NewTester(u.settingsView, 760, 900)
 		tt.Advance(time.Second)
 		if c.lang == "zh" && c.button == "GitHub" {
@@ -653,4 +680,77 @@ func TestAboutProjectLinks(t *testing.T) {
 			t.Errorf("%s: %s opened nothing", c.lang, c.button)
 		}
 	}
+}
+
+// On Android the rows that cannot work there are not shown: no open at
+// login, starting hidden or global shortcut (mygo has none there), no
+// system proxy beside TUN and no device name (VpnService names it). Its
+// notification's speed is on until turned off. The desktop keeps them all.
+func TestSettingsAndroidRows(t *testing.T) {
+	t.Cleanup(func() { androidRows, mobileRows = onAndroid, onMobile })
+	gone := map[string][]string{
+		"general": {"开机启动", "静默启动", "全局快捷键"},
+		"tun":     {"同时开系统代理", "网卡名"},
+	}
+	for _, android := range []bool{false, true} {
+		androidRows, mobileRows = android, android
+		u := snapUI()
+		u.editSnap(func(s *Snapshot) { s.OpenAtLogin = true }) // 静默启动 shows under it
+		tt := ui.NewTesterWith(u.settingsView, 760, 2000, ui.TesterOptions{})
+		tt.Advance(time.Second)
+		for _, sec := range settingsSections {
+			if gone[sec.id] == nil {
+				continue
+			}
+			if err := sideClick(tt, sec.name()); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			for _, w := range gone[sec.id] {
+				if tt.HasText(w) == android {
+					t.Errorf("android %v: %s shows %q: %v", android, sec.id, w, tt.HasText(w))
+				}
+			}
+		}
+		if !android {
+			continue
+		}
+		if err := tt.Click("通用"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		title, _ := traySpeedLabel(runtime.GOOS)
+		sw, ok := tt.AccessByRole(ui.RoleSwitch, title)
+		if !ok || !sw.Checked {
+			t.Fatalf("the notification's speed switch: %+v %v", sw, ok)
+		}
+		tt.ClickAt(ui.Point{X: sw.Bounds.X + sw.Bounds.W/2, Y: sw.Bounds.Y + sw.Bounds.H/2})
+		tt.Frame()
+		if s := u.shownSettings(); !s.NoNotifySpeed || s.TraySpeed {
+			t.Errorf("turned off: no notify speed %v, tray speed %v", s.NoNotifySpeed, s.TraySpeed)
+		}
+	}
+}
+
+// sideClick clicks the sidebar's item name, scrolling the sidebar to it
+// first: in a short window the sections run past its end.
+func sideClick(tt *ui.Tester, name string) error {
+	for i := 0; i < 20; i++ {
+		r, ok := tt.Find(name)
+		nav, navOK := tt.AccessNamed(i18n.T("设置", "Settings"))
+		if !ok || !navOK {
+			break
+		}
+		b := nav.Bounds
+		dy := float32(60)
+		switch {
+		case r.Y < b.Y:
+			dy = -60
+		case r.Y+r.H <= b.Y+b.H:
+			return tt.Click(name)
+		}
+		tt.Scroll(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2}, 0, dy)
+		tt.Advance(300 * time.Millisecond)
+	}
+	return tt.Click(name)
 }

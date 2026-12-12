@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +34,12 @@ type Settings struct {
 	// Skin is the interface's look as a whole: its paper and ink, faces,
 	// corners and texture (Skins). "" is the first, paper.
 	Skin string `json:"skin"`
+	// LargeText enlarges this machine's text: to 125% on a desktop, to 大字
+	// on a TV.
+	LargeText bool `json:"largeText"`
+	// PageScale scales the mobile interface proportionally as a percentage
+	// between 60 and 120; 0 means 100 (unscaled).
+	PageScale int `json:"pageScale,omitempty"`
 	// SkinStill holds what moves in a skin still: falling snow, lights
 	// that twinkle, a cursor that blinks. Moving, a skin paints the window
 	// again many times a second while it is in use, which some machines
@@ -79,6 +86,10 @@ type Settings struct {
 	// DownloadURL is the file a download test fetches through each node:
 	// a big one, since a test reads for a few seconds.
 	DownloadURL string `json:"downloadUrl,omitempty"`
+	// WebDAVKeepBackups is how many timestamped copies a WebDAV backup
+	// leaves in its folder, the newest: nil is the 20 every version before
+	// it kept, 0 keeps them all.
+	WebDAVKeepBackups *int `json:"webdavKeepBackups"`
 
 	// RouteTargets are the sites a route is tested against, where the user
 	// changed them from its defaults (TargetsOf).
@@ -108,21 +119,53 @@ type Settings struct {
 	TraySpeedTwoLines bool `json:"traySpeedTwoLines,omitempty"`
 	// ToggleShortcut is the system-wide key that shows the main window, or
 	// hides it when it is in front (#338), as an accelerator such as
-	// "Ctrl+Alt+B" or "Super+Shift+Space". "" for none, the default: the
-	// user records one in 设置.
-	ToggleShortcut string `json:"toggleShortcut,omitempty"`
+	// "Ctrl+Alt+B" or "Super+Shift+Space". On the Mac ⌘⇧B by default
+	// (DefaultToggleShortcut); "" for none, which is saved as such, so that
+	// one taken away in 设置 stays away.
+	ToggleShortcut string `json:"toggleShortcut"`
 
 	// MCPPolicy is what happens when an agent asks, over MCP, to change
 	// something: "ask" the user each time, "allow" it, or "deny" it.
 	// Reading is always allowed. "" is ask.
 	MCPPolicy string `json:"mcpPolicy"`
 
+	// SubscriptionUserAgent identifies the client when downloading providers.
+	SubscriptionUserAgent string `json:"subscriptionUserAgent,omitempty"`
+
 	// Tailnet is a tailnet the core joins itself, where the Tailscale app
 	// can't run beside bowel: Android lets one app at a time be the VPN.
 	Tailnet Tailnet `json:"tailnet,omitzero"`
 
+	// Nearby is this machine as the other Bowels on its network see it
+	// (internal/nearby): its own, never exported.
+	Nearby Nearby `json:"nearby,omitzero"`
+
+	// Android. VPNExcluded is the packages whose traffic stays out of the
+	// VPN (不走 Bowel 的 App). HideFromRecents keeps the app out of the
+	// recent apps. NoBootStart leaves the VPN off after a restart, where it
+	// otherwise comes back if it was on. NoNotifySpeed keeps the rates out
+	// of the VPN's notification, which has always shown them: TraySpeed's
+	// default, off, would have taken them away on an update.
+	VPNExcluded     []string `json:"vpnExcluded,omitempty"`
+	HideFromRecents bool     `json:"hideFromRecents,omitempty"`
+	NoBootStart     bool     `json:"noBootStart,omitempty"`
+	NoNotifySpeed   bool     `json:"noNotifySpeed,omitempty"`
+
+	// iOS. VPNOnDemand has the system bring the VPN back by itself when the
+	// network returns or changes (断线后自动接管), from the next time the
+	// VPN is turned on.
+	VPNOnDemand bool `json:"vpnOnDemand,omitempty"`
+
 	// The core's options, the 设置 window's; their keys sit at this level.
 	core.Options
+}
+
+// Nearby is how this Bowel shows itself to the others nearby.
+type Nearby struct {
+	// ID tells this install apart, random and kept; made on first start.
+	ID string `json:"id,omitempty"`
+	// Name is what the others list; "" is the computer's own name.
+	Name string `json:"name,omitempty"`
 }
 
 // Tailnet is the core's own Tailscale: a node of the tailnet that lives in
@@ -203,12 +246,56 @@ func (s Settings) Hero(ids []string) string {
 // Appearances are the choices of Appearance.
 var Appearances = []string{"system", "light", "dark"}
 
-// Skins are the choices of Skin; the interface (skins.go) draws each.
-var Skins = []string{"paper", "broadsheet", "phosphor", "neon", "blueprint", "sakura",
+// BuiltinSkins are the skin packs built into the app (skins/<id>/skin.json),
+// in the order they are offered: the choices of Skin for what has no packs
+// of its own, as the phone's bridge.
+var BuiltinSkins = []string{"paper", "broadsheet", "phosphor", "neon", "blueprint", "sakura",
 	"shanshui", "celadon", "dunhuang", "dusk", "aurora", "obsidian", "riso", "mrrobot", "machine", "samaritan", "christmas"}
+
+// Skins are the choices of Skin: the built-in packs and those installed.
+// The desktop sets them from its packs (SetSkins).
+var Skins = slices.Clone(BuiltinSkins)
+
+var skinsMu sync.RWMutex
+
+// SetSkins sets the choices of Skin.
+func SetSkins(ids []string) {
+	skinsMu.Lock()
+	Skins = slices.Clone(ids)
+	skinsMu.Unlock()
+}
+
+// SkinIDs are the choices of Skin, now.
+func SkinIDs() []string {
+	skinsMu.RLock()
+	defer skinsMu.RUnlock()
+	return slices.Clone(Skins)
+}
+
+// KnownSkin says whether id is one of the choices of Skin.
+func KnownSkin(id string) bool {
+	skinsMu.RLock()
+	defer skinsMu.RUnlock()
+	return slices.Contains(Skins, id)
+}
 
 // BorderStyles are the choices of Borders.
 var BorderStyles = []string{"straight", "twisted"}
+
+const (
+	MinPageScale     = 60
+	MaxPageScale     = 120
+	DefaultPageScale = 100
+)
+
+// NormalizedPageScale clamps a page scale percentage into [60, 120],
+// treating 0 or negative values as the default 100%.
+func NormalizedPageScale(v int) int {
+	if v <= 0 {
+		return DefaultPageScale
+	}
+	return min(max(v, MinPageScale), MaxPageScale)
+}
 
 // MCPPolicies are the choices of MCPPolicy.
 var MCPPolicies = []string{"ask", "allow", "deny"}
@@ -236,21 +323,33 @@ func PolicyLooser(from, to string) bool {
 var LogLevels = []string{"debug", "info", "warning", "error", "silent"}
 
 var Defaults = Settings{
-	Language:    "zh",
-	Accent:      "#DDFB4C",
-	Appearance:  "system",
-	Borders:     "straight",
-	Skin:        "paper",
-	MCPPolicy:   "ask",
-	SystemProxy: true,
-	Paused:      true,
-	Mode:        "rule",
-	MixedPort:   7899,
-	Bypass:      []string{"localhost", "127.0.0.1", "*.local", "169.254/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "timestamp.apple.com"},
-	LogLevel:    "info",
-	TestURL:     "http://cp.cloudflare.com/generate_204",
-	DownloadURL: "https://speed.cloudflare.com/__down?bytes=50000000",
-	Options:     core.DefaultOptions,
+	Language:              "zh",
+	Accent:                "#DDFB4C",
+	Appearance:            "system",
+	Borders:               "straight",
+	Skin:                  "paper",
+	MCPPolicy:             "ask",
+	SubscriptionUserAgent: "clash.meta/v1.19.34",
+	ToggleShortcut:        DefaultToggleShortcut(runtime.GOOS),
+	SystemProxy:           true,
+	Paused:                true,
+	Mode:                  "rule",
+	MixedPort:             7899,
+	Bypass:                []string{"localhost", "127.0.0.1", "*.local", "169.254/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "timestamp.apple.com"},
+	LogLevel:              "info",
+	TestURL:               "http://cp.cloudflare.com/generate_204",
+	DownloadURL:           "https://speed.cloudflare.com/__down?bytes=50000000",
+	Options:               core.DefaultOptions,
+}
+
+// DefaultToggleShortcut is the shortcut that shows the window until one
+// is recorded: ⌘⇧B on the Mac. Elsewhere none, as Ctrl and Win with
+// Shift+B are taken there by browsers and the system.
+func DefaultToggleShortcut(goos string) string {
+	if goos == "darwin" {
+		return "Shift+Super+B"
+	}
+	return ""
 }
 
 type Store struct {
@@ -306,6 +405,9 @@ func Decode(b []byte) (Settings, error) {
 	if s.Skin == "" {
 		s.Skin = Defaults.Skin
 	}
+	if s.PageScale != 0 {
+		s.PageScale = NormalizedPageScale(s.PageScale)
+	}
 	if s.MixedPort == 0 {
 		s.MixedPort = Defaults.MixedPort
 	}
@@ -317,6 +419,12 @@ func Decode(b []byte) (Settings, error) {
 	}
 	if s.DownloadURL == "" {
 		s.DownloadURL = Defaults.DownloadURL
+	}
+	if slices.Equal(s.Nameservers, []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"}) {
+		s.Nameservers = slices.Clone(core.DefaultNameservers)
+	}
+	if slices.Equal(s.DefaultNameservers, []string{"1.1.1.1", "8.8.8.8"}) {
+		s.DefaultNameservers = slices.Clone(core.DefaultOptions.DefaultNameservers)
 	}
 	if s.LogLevel == "" {
 		s.LogLevel = Defaults.LogLevel
@@ -337,6 +445,7 @@ func (s *Settings) takeMachine(from Settings) {
 	from = from.Clone()
 	s.SystemProxy, s.Tun, s.Paused, s.Gateway = from.SystemProxy, from.Tun, from.Paused, from.Gateway
 	s.GatewayAuto, s.GatewayAutoLAN, s.GatewayDevices = from.GatewayAuto, from.GatewayAutoLAN, from.GatewayDevices
+	s.WebDAVKeepBackups = from.WebDAVKeepBackups // goes with webdav.json, which stays on this machine
 	s.MixedPort, s.AllowLan = from.MixedPort, from.AllowLan
 	s.MCPPolicy = from.MCPPolicy
 	s.HTTPPort, s.SocksPort, s.ExtraPorts = from.HTTPPort, from.SocksPort, from.ExtraPorts
@@ -345,8 +454,15 @@ func (s *Settings) takeMachine(from Settings) {
 	s.DevOff, s.DevOffScenarios, s.DevExtra = from.DevOff, from.DevOffScenarios, from.DevExtra
 	s.ExtController, s.ExtSecret = from.ExtController, from.ExtSecret
 	s.Tailnet = from.Tailnet
+	s.Nearby = from.Nearby
 	s.ToggleShortcut = from.ToggleShortcut // the keyboard's and the system's: ⌘ is Win elsewhere
-	s.SkinStill = from.SkinStill           // what this machine's GPU and the user's patience bear
+	s.LargeText = from.LargeText
+	s.PageScale = from.PageScale
+	s.SkinStill = from.SkinStill // what this machine's GPU and the user's patience bear
+	// This phone's apps and its own choices.
+	s.VPNExcluded, s.HideFromRecents, s.NoBootStart = from.VPNExcluded, from.HideFromRecents, from.NoBootStart
+	s.NoNotifySpeed = from.NoNotifySpeed
+	s.VPNOnDemand = from.VPNOnDemand
 }
 
 // Portable is s as it is exported: the settings of the machine are the
@@ -392,13 +508,22 @@ func (st *Store) Get() Settings {
 	return st.s.Clone()
 }
 
-// Clone is a copy that shares no lists with s.
+// Clone is a copy that shares nothing with s.
 func (s Settings) Clone() Settings {
 	s.Bypass = slices.Clone(s.Bypass)
 	s.Rules = slices.Clone(s.Rules)
 	s.Routing = s.Routing.Clone()
 	s.CommonRegions = slices.Clone(s.CommonRegions)
 	s.GatewayDevices = slices.Clone(s.GatewayDevices)
+	s.VPNExcluded = slices.Clone(s.VPNExcluded)
+	if s.WebDAVKeepBackups != nil {
+		n := *s.WebDAVKeepBackups
+		s.WebDAVKeepBackups = &n
+	}
+	if s.Tailnet.AutoLogin != nil {
+		on := *s.Tailnet.AutoLogin
+		s.Tailnet.AutoLogin = &on
+	}
 	s.Options = s.Options.Clone()
 	if s.RouteTargets != nil {
 		m := make(map[string][]routes.Target, len(s.RouteTargets))
@@ -472,7 +597,7 @@ func (s Settings) Validate() error {
 	if !slices.Contains(Appearances, s.Appearance) {
 		return fmt.Errorf(i18n.T("未知外观: %s", "Unknown appearance: %s"), s.Appearance)
 	}
-	if s.Skin != "" && !slices.Contains(Skins, s.Skin) { // "" is paper
+	if s.Skin != "" && !KnownSkin(s.Skin) { // "" is paper
 		return fmt.Errorf(i18n.T("未知皮肤: %s", "Unknown skin: %s"), s.Skin)
 	}
 	if s.Borders != "" && !slices.Contains(BorderStyles, s.Borders) { // "" is straight
@@ -492,6 +617,9 @@ func (s Settings) Validate() error {
 	}
 	if u, err := url.Parse(s.DownloadURL); s.DownloadURL != "" && (err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "") {
 		return errors.New(i18n.T("下载测速文件要是 http 或 https 链接", "The download test file must be an http or https link"))
+	}
+	if s.WebDAVKeepBackups != nil && *s.WebDAVKeepBackups < 0 {
+		return errors.New(i18n.T("保留备份数量需为 0 或更大", "Backups to keep must be 0 or more"))
 	}
 	if strings.ContainsAny(s.Tailnet.Hostname, " \t./\\:") {
 		return errors.New(i18n.T("设备名只能用字母、数字和连字符", "The device name may only have letters, digits and hyphens"))

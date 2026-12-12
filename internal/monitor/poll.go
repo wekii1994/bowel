@@ -23,6 +23,7 @@ func unknownApp() string { return i18n.T("未知", "Unknown") }
 func (m *Monitor) apply(s mihomo.Snapshot, now time.Time) {
 	procs := m.findProcesses(s)
 	m.mu.Lock()
+	m.memory = s.Memory
 	defer m.mu.Unlock()
 
 	first := m.lastPoll.IsZero()
@@ -97,6 +98,7 @@ func (m *Monitor) apply(s mihomo.Snapshot, now time.Time) {
 		sumUp += dUp
 		groups[group(t.Chains)] += t.DownRate
 		m.groupBytes[group(t.Chains)] += dDown
+		m.ledger.addBytes(now, HostKey{Host: t.Host, App: t.App, Group: group(t.Chains)}, dDown)
 	}
 	for id, t := range m.active {
 		if !seen[id] {

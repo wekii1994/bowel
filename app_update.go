@@ -54,6 +54,11 @@ type foundUpdate struct {
 	Notes   string
 	Date    time.Time
 	install func(ctx context.Context, progress func(done, total int64)) error
+	// open, when set, gets the update in place of install: on Android, the
+	// APK in the browser (app_update_apk.go).
+	open func()
+	// On a TV install stages the APK; Android confirms it separately.
+	confirmAPK func() error
 }
 
 // osUpdate is what installs updates. Tests replace it, so that they can
@@ -112,6 +117,9 @@ func (a *App) updateView() *UpdateView {
 // updateLoop looks for new versions for as long as the app runs. Builds
 // that cannot update themselves, as those of a package manager, never look.
 func (a *App) updateLoop() {
+	if platformUpdate != nil {
+		platformUpdate(a)
+	}
 	if !osUpdate.enabled() {
 		return
 	}
@@ -143,7 +151,7 @@ func (a *App) checkUpdate() error {
 	u := &a.upd
 	u.mu.Lock()
 	switch {
-	case u.status == updateDownloading || u.status == updateReady || u.status == updateRestarting:
+	case u.status == updateDownloading || u.status == updateReady || u.status == updateAPKReady || u.status == updateRestarting:
 	case up == nil:
 		u.found, u.status, u.errText = nil, "", ""
 	case u.status == updateFailed && u.found != nil && u.found.Version == up.Version:
@@ -170,6 +178,19 @@ func (a *App) startUpdate() {
 		return
 	}
 	found := u.found
+	if found.open != nil {
+		u.mu.Unlock()
+		found.open()
+		return
+	}
+	// Not installed where it could not start (app_update_system.go): the
+	// files stay, and 更新失败 says what the system lacks.
+	if why := updateBlocked(); why != "" {
+		u.status, u.percent, u.errText = updateFailed, 0, why
+		u.mu.Unlock()
+		u.changed()
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	u.status, u.percent, u.errText, u.cancel, u.done = updateDownloading, 0, "", cancel, done
@@ -180,7 +201,7 @@ func (a *App) startUpdate() {
 		defer close(done)
 		defer cancel()
 		err := found.install(ctx, a.updateProgress)
-		if err == nil {
+		if err == nil && found.confirmAPK == nil {
 			// The next launch runs the new version, whenever it comes.
 			if err := a.writeUpdateMarker(updateRestart{From: mygo.App.Version(), To: found.Version}); err != nil {
 				log.Println("update:", err) // only the message after the restart is lost
@@ -188,6 +209,8 @@ func (a *App) startUpdate() {
 		}
 		u.mu.Lock()
 		switch {
+		case err == nil && found.confirmAPK != nil:
+			u.status = updateAPKReady
 		case err == nil:
 			u.status = updateReady
 		case errors.Is(err, context.Canceled) || ctx.Err() != nil:

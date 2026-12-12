@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -219,10 +218,15 @@ func (a *App) quitSystemDNS(ctx context.Context) {
 // what the copy on disk or the network's lease says. fresh reads the lease
 // again.
 func (a *App) localDNS(s settings.Settings, env devnet.Env, fresh bool) []string {
+	if !osDNS.supported && a.tunOn(s) {
+		// Android supplies the underlying network’s servers through its native
+		// module. The other platforms without DNS takeover return none.
+		return sysdns.Usable(osDNS.dhcp(context.Background(), env.PrimaryIface))
+	}
 	if !a.dnsWanted(s) {
 		return nil
 	}
-	if !slices.Equal(env.DefaultDNS, sysdns.Placeholder) {
+	if !sysdns.Is(env.DefaultDNS) {
 		return sysdns.Usable(env.DefaultDNS)
 	}
 	a.dev.mu.Lock()
@@ -291,7 +295,7 @@ func (a *App) dnsIssue(s settings.Settings, cs core.Status) *Issue {
 	server := env.DefaultDNS[0]
 	switch {
 	case !osDNS.supported && !osDNS.firewall:
-		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("系统的 DNS 服务器 %s 是局域网地址，查询不进 TUN。把它改成公网地址（如 223.5.5.5），或启用 systemd-resolved。", "The system's DNS server %s is on the LAN, so queries don't enter TUN. Set it to a public address (as 223.5.5.5), or turn on systemd-resolved."), server)}
+		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("系统的 DNS 服务器 %s 是局域网地址，查询不进 TUN。把它改成公网地址（如 1.0.0.1），或启用 systemd-resolved。", "The system's DNS server %s is on the LAN, so queries don't enter TUN. Set it to a public address (as 1.0.0.1), or turn on systemd-resolved."), server)}
 	case s.TunKeepDNS:
 		return &Issue{Level: "warn", Text: text, Detail: fmt.Sprintf(i18n.T("系统的 DNS 服务器 %s 是局域网地址，查询不进 TUN，而「接管系统 DNS」关着。", "The system's DNS server %s is on the LAN, so queries don't enter TUN, and “Take over system DNS” is off."), server), Action: "take-dns", Label: i18n.T("接管", "Take over")}
 	}

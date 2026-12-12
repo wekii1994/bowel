@@ -1,0 +1,129 @@
+package main
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/oboo/moho/internal/settings"
+)
+
+func TestNormalizedPageScale(t *testing.T) {
+	for _, tc := range []struct {
+		in, want int
+	}{
+		{0, 100},
+		{-10, 100},
+		{20, 60},
+		{60, 60},
+		{85, 85},
+		{100, 100},
+		{120, 120},
+		{180, 120},
+	} {
+		if got := settings.NormalizedPageScale(tc.in); got != tc.want {
+			t.Errorf("NormalizedPageScale(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFlutterPrefsPageScaleMigration(t *testing.T) {
+	var s settings.Settings
+	flutterPrefs{values: map[string]string{"pageScale": "0.75"}}.applyLook(&s)
+	if s.PageScale != 75 {
+		t.Fatalf("PageScale = %d, want 75", s.PageScale)
+	}
+	flutterPrefs{values: map[string]string{"pageScale": "1.5"}}.applyLook(&s)
+	if s.PageScale != 120 {
+		t.Fatalf("clamped PageScale = %d, want 120", s.PageScale)
+	}
+}
+
+func TestMobilePageScalePreservesPhoneShellAt60Percent(t *testing.T) {
+	was := onMobile
+	onMobile = true
+	defer func() { onMobile = was }()
+
+	u := fixtureUI()
+	u.editSnap(func(s *Snapshot) { s.Settings.PageScale = 60 })
+	var c *ui.Context
+	tt := ui.NewTester(func() { c = ui.Current(); u.view() }, 390, 844)
+	defer tt.Close()
+	tt.SetInsets(32, 0, 16, 0)
+	phoneSettle(tt)
+
+	if z := c.Zoom(); math.Abs(float64(z-0.6)) > 0.001 {
+		t.Fatalf("Zoom() = %v, want 0.6", z)
+	}
+	if u.shell != "phone" {
+		t.Fatalf("shell at 390x844 with 60%% scale = %q, want phone", u.shell)
+	}
+	if got := c.Size().Get().Width; math.Abs(float64(got-650)) > 0.1 {
+		t.Fatalf("content width = %v, want 650", got)
+	}
+}
+
+func TestMobilePageScaleFitsCompactPhoneAt120Percent(t *testing.T) {
+	was := onMobile
+	onMobile = true
+	defer func() { onMobile = was }()
+
+	u := fixtureUI()
+	u.editSnap(func(s *Snapshot) { s.Settings.PageScale = 120 })
+	var c *ui.Context
+	tt := ui.NewTester(func() { c = ui.Current(); u.view() }, 360, 640)
+	defer tt.Close()
+	tt.SetInsets(24, 0, 16, 0)
+	phoneSettle(tt)
+
+	if z := c.Zoom(); math.Abs(float64(z-1.2)) > 0.001 {
+		t.Fatalf("Zoom() = %v, want 1.2", z)
+	}
+	if u.shell != "phone" {
+		t.Fatalf("shell at 360x640 with 120%% scale = %q, want phone", u.shell)
+	}
+	noUntracked(t, tt)
+}
+
+func TestMobilePageScaleSettingsControl(t *testing.T) {
+	was := onMobile
+	onMobile = true
+	defer func() { onMobile = was }()
+
+	u := fixtureUI()
+	tt := ui.NewTester(u.view, 390, 844)
+	defer tt.Close()
+	phoneSettle(tt)
+
+	u.page.Set("settings")
+	phoneSettle(tt)
+	if err := tt.Click("外观"); err != nil {
+		t.Fatal(err)
+	}
+	phoneSettle(tt)
+
+	if !tt.HasText("页面缩放") {
+		t.Fatalf("appearance page missing 页面缩放: %q", tt.Texts())
+	}
+	if tt.HasText("重置") {
+		t.Fatal("reset button should be hidden at default 100%")
+	}
+
+	// Changing scale via settings shows Reset and updates Zoom, then Reset restores 100%.
+	u.setOpt(func(s *settings.Settings) { s.PageScale = 80 })
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("重置") {
+		t.Fatal("reset button did not appear at 80%")
+	}
+	if err := tt.Click("重置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
+	if got := settings.NormalizedPageScale(u.shownSettings().PageScale); got != 100 {
+		t.Fatalf("after reset PageScale = %d, want 100", got)
+	}
+}

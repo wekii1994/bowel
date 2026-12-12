@@ -142,7 +142,7 @@
         <button class="copy-btn" type="button" data-copy="brew install --cask 21stware/tap/bowel"><span class="zh">复制</span><span class="en">Copy</span></button>
         <pre><code><span class="p">$</span> brew install --cask 21stware/tap/bowel</code></pre>
       </div>
-      <p class="note"><span class="zh">macOS 12 或更新版本，Apple 芯片或 Intel。安装包用 Developer ID 签名，并经过 Apple 公证。</span><span class="en">macOS 12 or later, Apple silicon or Intel. Signed with a Developer ID and notarized by Apple.</span></p>
+      <p class="note"><span class="zh">macOS 13 或更新版本，Apple 芯片或 Intel。安装包用 Developer ID 签名，并经过 Apple 公证。</span><span class="en">macOS 13 or later, Apple silicon or Intel. Signed with a Developer ID and notarized by Apple.</span></p>
     </div>
     <div class="get-panel" role="tabpanel" data-os="windows" hidden>
       <div class="get-btns">
@@ -230,6 +230,7 @@
   <figure class="window skin-window">
     <img id="skin-img" src="shots/skin-paper-zh.webp" width="1060" height="760" loading="lazy" alt="Bowel 的皮肤预览" en:alt="A preview of Bowel's skins">
   </figure>
+  <p class="skin-more"><a href="skins/" en:href="en/skins/"><span class="zh">皮肤库：下载更多皮肤，或自己做一款 →</span><span class="en">Skin gallery: more skins, or make your own →</span></a></p>
 </section>
 
 <!-- Features -->
@@ -345,7 +346,7 @@
   </div>
   <div class="cell">
     <h3><span class="zh">原生绘制</span><span class="en">Native rendering</span></h3>
-    <p><span class="zh">桌面版界面由 Go 编写，GPU 直接渲染，没有 WebView。Android 版使用 Flutter，卡片和皮肤与桌面版相同。</span><span class="en">The desktop interface is written in Go and rendered directly by the GPU, with no WebViews. The Android app uses Flutter and has the same cards and skins.</span></p>
+    <p><span class="zh">桌面版和 Android 版的界面都由 Go 编写，GPU 直接渲染，没有 WebView。手机、平板和电视各有自己的布局，卡片和皮肤与桌面版相同。</span><span class="en">The interface is written in Go and rendered directly by the GPU, with no WebViews, on the desktop and on Android alike. Phones, tablets and TVs get layouts of their own, with the same cards and skins.</span></p>
   </div>
   <div class="cell">
     <h3><span class="zh">可搜索的设置</span><span class="en">Searchable settings</span></h3>
@@ -387,13 +388,6 @@
   </div>
 </section>
 
-<section id="sponsors" class="sponsors">
-  <p class="tag"><span class="zh">赞助商</span><span class="en">Sponsors</span></p>
-  <h2><span class="zh">赞助 Bowel</span><span class="en">Sponsor Bowel</span></h2>
-  <p class="sub"><span class="zh">Bowel 的用户大多是开发者。赞助商的 logo 和介绍会放在这里和 GitHub 的 README 里，也可以给 Bowel 用户一个专属优惠码。</span><span class="en">Most of Bowel's users are developers. Sponsors get their logo and a line about them here and in the README on GitHub, and can offer Bowel users a promo code of their own.</span></p>
-  <p class="sponsor-ask"><a class="btn ghost" href="https://t.me/marchovis"><span class="zh">在 Telegram 上联系 @marchovis</span><span class="en">Contact @marchovis on Telegram</span></a></p>
-</section>
-
 </main>
 
 <footer class="foot">
@@ -401,8 +395,8 @@
     <a class="brand" href="#top"><img src="icon.png" alt="" width="22" height="22"><span>Bowel</span></a>
   </div>
   <p>
-    <span class="zh">代理内核基于 <a href="https://github.com/MetaCubeX/mihomo">mihomo</a>（GPL-3.0），作为独立进程运行。桌面版界面基于 <a href="https://github.com/egoist/mygo">MyGo</a>，Android 版基于 <a href="https://flutter.dev">Flutter</a>。</span>
-    <span class="en">Proxy core powered by <a href="https://github.com/MetaCubeX/mihomo">mihomo</a> (GPL-3.0), running as a separate process. The desktop interface is built with <a href="https://github.com/egoist/mygo">MyGo</a>, and the Android app with <a href="https://flutter.dev">Flutter</a>.</span>
+    <span class="zh">代理内核基于 <a href="https://github.com/MetaCubeX/mihomo">mihomo</a>（GPL-3.0），作为独立进程运行。桌面版和 Android 版的界面基于 <a href="https://github.com/egoist/mygo">MyGo</a>。</span>
+    <span class="en">Proxy core powered by <a href="https://github.com/MetaCubeX/mihomo">mihomo</a> (GPL-3.0), running as a separate process. The desktop and Android interfaces are built with <a href="https://github.com/egoist/mygo">MyGo</a>.</span>
   </p>
   <p><a href="https://github.com/21stware/bowel">GitHub</a> · <a href="https://t.me/+BI3KVgBn7SE3YjVh">Telegram</a> · <a href="https://github.com/21stware/bowel/releases">Releases</a> · <a href="docs/" en:href="en/docs/"><span class="zh">文档</span><span class="en">Docs</span></a> · <a href="https://github.com/21stware/bowel/blob/main/docs/architecture.md"><span class="zh">工作原理</span><span class="en">How it works</span></a></p>
 </footer>

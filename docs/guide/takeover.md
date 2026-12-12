@@ -4,10 +4,12 @@ Takeover is how traffic gets into Bowel. On the desktop there are two ways, swit
 
 ## System proxy or TUN
 
-- **System proxy**: Bowel points the system's proxy settings at itself. Browsers and most apps follow it. Command-line tools, SDKs, Docker and many games don't.
+- **System proxy**: Bowel points the system's proxy settings at itself. Browsers and most apps follow it. Command-line tools, SDKs, Docker and many games don't. On Linux the backend is picked by availability (GNOME's `org.gnome.system.proxy` or KDE's), not by desktop name — Hyprland and other WM sessions that carry the GNOME proxy schema (such as Omarchy) work too; see [Known limits](limits.md).
 - **TUN**: a virtual network device that catches traffic from programs that ignore the system proxy. Use it when something still goes direct with the system proxy on.
 
 On macOS and Linux, Developer tools also sets up Docker, the terminal and Git one by one: Bowel lists which aren't connected, writes their own config in one click, and removes it cleanly when you undo.
+
+On the home page this card is called Modes and takeover: the two ways and the rule, global and direct modes on top; LAN, gateway, developer tools, download sources and developer networks folded under Developer setup below it, one click to unfold. Folded, it says which of them are on, and when a developer tool isn't connected or a download source can't be reached. Folded, the card is only as tall as what it shows, and the main panel above it gets the rest.
 
 TUN's stack, strict route, MTU and DNS takeover are set in Settings › TUN; see the [settings reference](settings.md#tun).
 
@@ -54,7 +56,7 @@ With only TUN on and TUN not working, the system proxy points at Bowel for the t
 
 In the Docker image there is no system proxy. There the lock holds what comes in by Bowel's ports and by TUN, whether takeover is on or off, and the rest isn't sent direct. A port of a locked group holds everything that uses it: see [Egress for other containers](../docker.md#egress-for-other-containers).
 
-On Android the switch is on the group's page too. With the VPN off the phone can't refuse anything, so the first lock points you to Android's own VPN settings: Always-on VPN and Block connections without VPN, for Bowel. That holds every app on the phone, not only the locked group, whenever the VPN is down.
+On Android the switch is in the group's detail too. With the VPN off the phone can't refuse anything. To hold traffic while the VPN is down, turn on Always-on VPN and Block connections without VPN for Bowel in Android's own VPN settings (Settings › Background & VPN › Always-on VPN opens them). That holds every app on the phone, not only the locked group, whenever the VPN is down.
 
 ## Gateway mode
 

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -11,32 +12,38 @@ import (
 // names' column is as wide as the longest name, up to a cap past which a
 // name ends in "…". A fixed column let longer names run into the nodes.
 func TestRouteNamesClearOfNodes(t *testing.T) {
-	u := fixtureUI()
+	u := windowFixture(t)
 	long := map[string]string{"ai": "JP-Osaka-Relay-AnyTLS", "media": "Global-Media", "dev": "Duolingo"}
-	for i, r := range u.snap.Routes {
+	for i, r := range u.snap.Peek().Routes {
 		if n, ok := long[r.ID]; ok {
-			u.snap.Routes[i].Name = n
+			u.snap.Update(func(s *Snapshot) { s.Routes[i].Name = n })
 		}
 	}
 	const cellW = 340
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := windowPal(c, palette(c))
-		ui.Column(c).Width(cellW).Children(func() { u.routesNormal(c, p, cellW) })
-	}, cellW, 300)
+	tt := ui.NewTester(func() {
+		p := windowPal(palette())
+		// Tall enough for every group, 拦截 included.
+		ui.Column().Style(style.Width(cellW)).Children(func() { u.routesNormal(p, cellW, 400) })
+	}, cellW, 400)
 	tt.Advance(time.Second)
 	shot(t, tt, "routes-cell-long-names")
+	for _, want := range []string{"拦截", "已拦截"} {
+		if !tt.HasText(want) {
+			t.Errorf("the collapsed cell lacks %q: %q", want, tt.Texts())
+		}
+	}
 	capW := float32((cellW - 32) * routeNameShare) // the cell's padding is 16
 
 	// What each name needs on one line, laid out on its own.
 	natural := func(name string) float32 {
-		m := ui.NewTester(func(c *ui.Context) {
-			ui.Row(c).Children(func() { ui.Text(c, name).FontSize(12.5).FontWeight(600).NoWrap() })
+		m := ui.NewTester(func() {
+			ui.Row().Children(func() { ui.Text(name).Style(style.FontSize(12.5), style.FontWeight(600), style.NoWrap(true)) })
 		}, 600, 40)
 		r, _ := m.Find(name)
 		return r.W
 	}
 	var col float32
-	for _, r := range u.snap.Routes {
+	for _, r := range u.snap.Peek().Routes {
 		if r.ID == "default" || r.Reject {
 			continue
 		}
@@ -82,12 +89,12 @@ func TestRouteNamesClearOfNodes(t *testing.T) {
 	}
 	for name, tip := range map[string]bool{"JP-Osaka-Relay-AnyTLS": true, "Global-Media": false} {
 		box, _ := tt.Find(name)
-		tt.Move(box.X+box.W/2, box.Y+box.H/2)
+		tt.MoveTo(ui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2})
 		tt.Advance(2 * time.Second)
 		if got := count(name) == 2; got != tip {
 			t.Errorf("hovering %q: tooltip %v, want %v (%q)", name, got, tip, tt.Texts())
 		}
-		tt.Move(0, 290)
+		tt.MoveTo(ui.Point{X: 0, Y: 290})
 		tt.Advance(2 * time.Second)
 	}
 }

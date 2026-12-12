@@ -17,9 +17,6 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  FLUTTER_VERSION: 3.47.9
-
 permissions:
   contents: write
 
@@ -38,93 +35,102 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version-file: mobile/bridge/go.mod
-          cache-dependency-path: mobile/bridge/go.sum
+          go-version-file: go.mod
 
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+      - name: Run Go unit and UI tests
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test ./internal/settings/... ./internal/i18n/... ./internal/routes/...
+          go test -run 'Test.*PageScale|TestMobileHasNoDesktopFontSize|TestDesktopFontSize|TestLargeText|TestPhone' .
 
       - name: Install NDK
         run: |
           ndk="$(sed -n 's/^NDK_VERSION=//p' mobile/android/build.sh)"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" >/dev/null
 
-      - name: Fetch geo data
+      - name: Build mihomo for the VPN module (arm64-v8a)
         env:
+          ANDROID_ARM64_ONLY: "1"
+          JNI_DIR: ${{ github.workspace }}/internal/droidvpn/kotlin/src/main/jniLibs
+        run: ./mobile/android/build.sh mihomo
+
+      - name: Fetch core notices and geo data
+        env:
+          GOOS: android
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-core.sh
 
-      - name: Install gomobile
-        working-directory: mobile/bridge
-        run: |
-          version="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
-          go install "golang.org/x/mobile/cmd/gomobile@$version" "golang.org/x/mobile/cmd/gobind@$version"
-          gomobile init
-
-      - name: Build mihomo, launcher and bridge (arm64)
+      - name: Configure release Android package, versionCode and signing key
         env:
-          ANDROID_ARM64_ONLY: "1"
-        run: ./mobile/android/build.sh
-
-      - name: Setup signing key if provided
-        working-directory: mobile/flutter/android
-        env:
+          VERSION: ${{ steps.version.outputs.version }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
         run: |
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
-          {
-            echo "storeFile=$RUNNER_TEMP/release.keystore"
-            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
-            echo "keyAlias=$ANDROID_KEY_ALIAS"
-            echo "keyPassword=$ANDROID_KEY_PASSWORD"
-          } > key.properties
-
-      - name: Run Flutter analyze and tests
-        working-directory: mobile/flutter
-        run: |
-          flutter pub get
-          flutter analyze --no-fatal-infos
-          flutter test
+          IFS=. read -r major minor patch <<<"${VERSION%%-*}"
+          code=$((major * 1000000 + minor * 10000 + patch * 100))
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode >"$RUNNER_TEMP/release.keystore"
+            ks="$RUNNER_TEMP/release.keystore"
+            alias="$ANDROID_KEY_ALIAS"
+          else
+            ks="mobile/android/bowel.jks"
+            alias="bowel"
+          fi
+          jq --argjson code "$code" --arg ks "$ks" --arg alias "$alias" \
+            '.android += {identifier: "com.oboo.bowel", versionCode: $code, abis: ["arm64"], keystore: $ks, keyAlias: $alias}' \
+            mygo.json >"$RUNNER_TEMP/mygo.json"
+          mv "$RUNNER_TEMP/mygo.json" mygo.json
 
       - name: Build arm64-v8a APK
-        working-directory: mobile/flutter
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          flutter build apk --release --target-platform android-arm64 --build-name="$VERSION" --build-number="$GITHUB_RUN_NUMBER"
-          cp build/app/outputs/flutter-apk/app-release.apk "bowel-$VERSION-android-arm64.apk"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            export MYGO_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            export MYGO_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+          else
+            export MYGO_ANDROID_KEYSTORE_PASSWORD="android"
+            export MYGO_ANDROID_KEY_PASSWORD="android"
+          fi
+          mkdir -p dist
+          go tool mygo build -platform android/arm64 .
+          mv "build/android/bowel-$VERSION.apk" "dist/bowel-$VERSION-android-arm64.apk"
 
-      - name: Verify APK signature
-        working-directory: mobile/flutter
+      - name: Verify APK package, assets and signature
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          latest_apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          "$latest_apksigner" verify --verbose --print-certs "bowel-$VERSION-android-arm64.apk"
+          apk="dist/bowel-$VERSION-android-arm64.apk"
+          aapt="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
+          "$aapt" dump badging "$apk" | head -1 | tee /dev/stderr |
+            grep -q "package: name='com.oboo.bowel' versionCode='[0-9]\{5,\}'"
+          for f in licenses/mihomo/LICENSE licenses/mihomo/SOURCE.txt geo/GeoSite.dat geo/GeoIP.dat; do
+            unzip -l "$apk" | grep -q "assets/resources/$f" || { echo "$apk has no $f" >&2; exit 1; }
+          done
+          apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          "$apksigner" verify --verbose --print-certs "$apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: bowel-android-arm64
           if-no-files-found: error
-          path: mobile/flutter/bowel-*-android-arm64.apk
+          path: dist/bowel-*-android-arm64.apk
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         with:
-          files: mobile/flutter/bowel-*-android-arm64.apk
+          files: dist/bowel-*-android-arm64.apk
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.version.outputs.version) }}
           name: bowel ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.version.outputs.version) }} (Android arm64-v8a)
           draft: false

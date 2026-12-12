@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/oboo/moho/internal/i18n"
@@ -23,8 +24,11 @@ func TestSkins(t *testing.T) {
 	for i, k := range skins {
 		ids[i] = k.id
 	}
-	if !slices.Equal(ids, settings.Skins) {
-		t.Fatalf("skins %v, settings %v", ids, settings.Skins)
+	if !slices.Equal(ids, settings.SkinIDs()) {
+		t.Fatalf("skins %v, settings %v", ids, settings.SkinIDs())
+	}
+	if !slices.Equal(builtinSkins, settings.BuiltinSkins) {
+		t.Fatalf("built-in packs %v, settings' built-in skins %v", builtinSkins, settings.BuiltinSkins)
 	}
 	if skins[0].id != settings.Defaults.Skin || skinByID("").id != settings.Defaults.Skin || skinByID("nope").id != settings.Defaults.Skin {
 		t.Error("the default skin is not the first, or an unknown one is not it")
@@ -52,7 +56,7 @@ func TestSkins(t *testing.T) {
 			if c := contrast(p.mute, p.paper); c < 2.4 {
 				t.Errorf("%s: muted text on paper is %.2f:1", name, c)
 			}
-			if c := contrast(p.onAccent, p.accent); c < 3 {
+			if c := contrast(p.onAccent, p.accent); c < 4.45 {
 				t.Errorf("%s: text on its theme color is %.2f:1", name, c)
 			}
 			for _, id := range []string{"default", "ai", "media", "dev", "direct"} {
@@ -84,8 +88,9 @@ func TestSkins(t *testing.T) {
 // color, and the windows draw in it at once.
 func TestSkinPick(t *testing.T) {
 	u := fixtureUI()
-	u.snap.Settings = settings.Defaults.Clone()
-	tt := ui.NewTesterWith(u.settingsView, 760, 900, ui.TesterOptions{})
+	u.editSnap(func(s *Snapshot) { s.Settings = settings.Defaults.Clone() })
+	u.set.section.Set("look") // the skins are under 外观
+	tt := ui.NewTesterWith(u.settingsView, 760, 1300, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	if err := tt.Click("霓虹"); err != nil {
 		t.Fatalf("%v: %q", err, tt.Texts())
@@ -100,10 +105,11 @@ func TestSkinPick(t *testing.T) {
 	}
 	home := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{})
 	home.Frame()
-	r, g, b, _ := home.Image().At(530, 400).RGBA()
-	if q := neonPal.paper; r>>8 > uint32(q.R)+24 || g>>8 > uint32(q.G)+24 || b>>8 > uint32(q.B)+24 {
+	r, g, b, _ := home.Image().At(200, 370).RGBA()
+	if q := skinByID("neon").dark.paper; r>>8 > uint32(q.R)+24 || g>>8 > uint32(q.G)+24 || b>>8 > uint32(q.B)+24 {
 		t.Errorf("the main window draws %d %d %d, not on neon's paper", r>>8, g>>8, b>>8)
 	}
+	noUntracked(t, tt)
 }
 
 // TestMrRobotSkin: 黑客军团 keeps the dark and brings its red, with white
@@ -112,6 +118,8 @@ func TestSkinPick(t *testing.T) {
 // texture leaves dark.
 func TestMrRobotSkin(t *testing.T) {
 	k := skinByID("mrrobot")
+	cursorBlink := time.Duration(k.pack.Twinkle) * time.Millisecond
+	cursorBlinkAt := cursorBlink*1000 + cursorBlink/4 // a quarter into a step
 	if k.id != "mrrobot" || k.fixed() != "dark" {
 		t.Fatalf("skin %q keeps %q", k.id, k.fixed())
 	}
@@ -126,26 +134,27 @@ func TestMrRobotSkin(t *testing.T) {
 	}
 	p := *k.dark
 	p.setAccent(k.accent)
-	if p.onAccent != ui.Hex("#ffffff") || p.accentLine != p.accent {
+	if p.onAccent != mygostyle.Hex("#ffffff") || p.accentLine != p.accent {
 		t.Errorf("on its red: text %v, line %v", p.onAccent, p.accentLine)
 	}
 	if p.font != faceMono || p.display != faceMono || p.round != 0 {
 		t.Errorf("face %q, display %q, round %v", p.font, p.display, p.round)
 	}
-	if p.deco == nil {
+	if p.pack.Surface("window") == nil {
 		t.Fatal("no texture")
 	}
-	for _, col := range []ui.Color{p.ink2, p.signal, p.good, p.warn, p.route["default"], p.route["ai"], p.route["media"], p.route["dev"]} {
+	for _, col := range []mygostyle.Color{p.ink2, p.signal, p.good, p.warn, p.route["default"], p.route["ai"], p.route["media"], p.route["dev"]} {
 		if c := contrast(col, p.paper); c < 4.5 {
 			t.Errorf("%v on its paper is %.2f:1", col, c)
 		}
 	}
 	u := fixtureUI()
-	u.snap.Settings = s
-	tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: true})
+	u.editSnap(func(v *Snapshot) { v.Settings = s })
+	// The clock starts on a step of the blink, the same in every run.
+	tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: true, Now: time.Unix(0, 0).Add(cursorBlinkAt)})
 	tt.Frame()
 	// Between the scan lines, in the middle, where the texture is lightest.
-	r, g, b, _ := tt.Image().At(530, 401).RGBA()
+	r, g, b, _ := tt.Image().At(200, 370).RGBA()
 	if q := p.paper; r>>8 > uint32(q.R)+24 || g>>8 > uint32(q.G)+24 || b>>8 > uint32(q.B)+24 {
 		t.Errorf("the main window draws %d %d %d, not on its paper", r>>8, g>>8, b>>8)
 	}
@@ -165,7 +174,7 @@ func TestMrRobotSkin(t *testing.T) {
 	if on != 2 {
 		t.Errorf("the cursor shows in %d of 4 half blinks", on)
 	}
-	still := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: true, Preferences: ui.Preferences{ReduceMotion: true}})
+	still := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: true, ReduceMotion: true})
 	for i := 0; i < 4; i++ {
 		still.Advance(cursorBlink)
 		if !lit(still) {
@@ -173,7 +182,7 @@ func TestMrRobotSkin(t *testing.T) {
 		}
 	}
 	// Nor when the user asked skins to hold still.
-	u.snap.Settings.SkinStill = true
+	u.editSnap(func(v *Snapshot) { v.Settings.SkinStill = true })
 	held := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: true})
 	for i := 0; i < 4; i++ {
 		held.Advance(cursorBlink)
@@ -181,6 +190,7 @@ func TestMrRobotSkin(t *testing.T) {
 			t.Fatal("the cursor blinks with skins held still")
 		}
 	}
+	noUntracked(t, tt)
 }
 
 // TestSkinMotionSwitch: the settings' skin page has a switch for skins'
@@ -188,6 +198,7 @@ func TestMrRobotSkin(t *testing.T) {
 // leaves the core alone.
 func TestSkinMotionSwitch(t *testing.T) {
 	u, dark := skinned(fixtureUI(), "christmas")
+	u.set.section.Set("look")
 	tt := ui.NewTesterWith(u.settingsView, 760, 2000, ui.TesterOptions{Dark: dark})
 	tt.Advance(time.Second)
 	sw, ok := tt.AccessByRole(ui.RoleSwitch, "皮肤动效")
@@ -198,7 +209,7 @@ func TestSkinMotionSwitch(t *testing.T) {
 		t.Error("skins' motion is off by default")
 	}
 	b := sw.Bounds
-	tt.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
 	tt.Advance(time.Second)
 	if !u.shownSettings().SkinStill {
 		t.Fatal("turning the switch off does not hold skins still")
@@ -212,6 +223,7 @@ func TestSkinMotionSwitch(t *testing.T) {
 	if !appOnly(old, next) {
 		t.Error("holding skins still reloads the core")
 	}
+	noUntracked(t, tt)
 }
 
 // TestSkinAbilitiesDefault: what a skin may change beyond its colors,
@@ -226,8 +238,8 @@ func TestSkinAbilitiesDefault(t *testing.T) {
 			if p == nil {
 				continue
 			}
-			if p.snow != (k.id == "christmas") {
-				t.Errorf("%s: snow %v", k.id, p.snow)
+			if snow := p.pack.HasAdorn("tab-track"); snow != (k.id == "christmas") {
+				t.Errorf("%s: snow %v", k.id, snow)
 			}
 			if p.pick != "" || p.tags != "" || p.marker != "" || p.label != "" || p.caps || p.console {
 				t.Errorf("%s: pick %q, tags %q, marker %q, label %q, caps %v, console %v", k.id, p.pick, p.tags, p.marker, p.label, p.caps, p.console)
@@ -238,13 +250,13 @@ func TestSkinAbilitiesDefault(t *testing.T) {
 
 // near says whether the pixel of tt's frame at x, y is within d of col in
 // each channel.
-func near(tt *ui.Tester, x, y int, col ui.Color, d int) bool {
+func near(tt *ui.Tester, x, y int, col mygostyle.Color, d int) bool {
 	return nearIn(tt.Image(), x, y, col, d)
 }
 
 // nearIn is near in a picture already taken: taking one for each pixel
 // of an area is slow.
-func nearIn(img image.Image, x, y int, col ui.Color, d int) bool {
+func nearIn(img image.Image, x, y int, col mygostyle.Color, d int) bool {
 	r, g, b, _ := img.At(x, y).RGBA()
 	diff := func(a uint32, b uint8) bool { return int(a>>8)-int(b) <= d && int(b)-int(a>>8) <= d }
 	return diff(r, col.R) && diff(g, col.G) && diff(b, col.B)
@@ -252,7 +264,7 @@ func nearIn(img image.Image, x, y int, col ui.Color, d int) bool {
 
 // dimmed says whether the pixel at x, y is col darkened, by no more than
 // half: each channel the same share of col's.
-func dimmed(tt *ui.Tester, x, y int, col ui.Color) bool {
+func dimmed(tt *ui.Tester, x, y int, col mygostyle.Color) bool {
 	r, g, b, _ := tt.Image().At(x, y).RGBA()
 	k := float64(r>>8) / float64(col.R)
 	if k < .5 || k > 1.05 {
@@ -263,7 +275,7 @@ func dimmed(tt *ui.Tester, x, y int, col ui.Color) bool {
 }
 
 // lighter says whether the pixel at x, y is lighter than col by at least d.
-func lighter(tt *ui.Tester, x, y int, col ui.Color, d int) bool {
+func lighter(tt *ui.Tester, x, y int, col mygostyle.Color, d int) bool {
 	r, g, b, _ := tt.Image().At(x, y).RGBA()
 	return int(r>>8)+int(g>>8)+int(b>>8) >= int(col.R)+int(col.G)+int(col.B)+3*d
 }
@@ -290,7 +302,7 @@ func TestMachineSkin(t *testing.T) {
 	}
 	p := *k.dark
 	p.setAccent(k.accent)
-	if p.onAccent != ui.Hex("#171615") || p.accentLine != p.accent {
+	if !darkOfHue(p.onAccent, p.accent) || p.accentLine != p.accent {
 		t.Errorf("on its yellow: text %v, line %v", p.onAccent, p.accentLine)
 	}
 	if p.good != p.ink || p.warn != p.accent {
@@ -302,17 +314,17 @@ func TestMachineSkin(t *testing.T) {
 	if p.pick != "bracket" || p.tags != "solid" || p.marker != "box" || !p.caps || !p.console {
 		t.Errorf("pick %q, tags %q, marker %q, caps %v, console %v", p.pick, p.tags, p.marker, p.caps, p.console)
 	}
-	for _, col := range []ui.Color{p.ink2, p.mute, p.signal, p.warn, p.route["default"], p.route["ai"], p.route["media"], p.route["dev"]} {
+	for _, col := range []mygostyle.Color{p.ink2, p.mute, p.signal, p.warn, p.route["default"], p.route["ai"], p.route["media"], p.route["dev"]} {
 		if c := contrast(col, p.paper); c < 4.5 {
 			t.Errorf("%v on its paper is %.2f:1", col, c)
 		}
 	}
 	u := fixtureUI()
-	u.snap.Settings = s
+	u.editSnap(func(v *Snapshot) { v.Settings = s })
 	tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: true})
 	tt.Frame()
-	if !near(tt, 530, 401, p.paper, 24) {
-		t.Errorf("the main window does not draw on its paper at 530, 401: %v", tt.Image().At(530, 401))
+	if !near(tt, 200, 370, p.paper, 24) {
+		t.Errorf("the main window does not draw on its paper at 200, 370: %v", tt.Image().At(200, 370))
 	}
 	// A bracket's upright arm, top left, and a tick on the top edge.
 	if !lighter(tt, 6, 14, p.paper, 60) {
@@ -321,6 +333,7 @@ func TestMachineSkin(t *testing.T) {
 	if !lighter(tt, 125, 1, p.paper, 40) {
 		t.Errorf("no tick on the window's edge: %v", tt.Image().At(125, 1))
 	}
+	noUntracked(t, tt)
 }
 
 // TestSamaritanSkin: Samaritan follows the appearance, white or dark,
@@ -350,7 +363,7 @@ func TestSamaritanSkin(t *testing.T) {
 		if p.dark != dark {
 			t.Fatalf("the %s palette is not", app)
 		}
-		if p.onAccent != ui.Hex("#ffffff") || p.accentLine != p.accent {
+		if p.onAccent != mygostyle.Hex("#ffffff") || p.accentLine != p.accent {
 			t.Errorf("%s, on its red: text %v, line %v", app, p.onAccent, p.accentLine)
 		}
 		if p.font != facePlex || p.display != facePlex || p.label != facePlex || p.round != 0 || p.glow.A != 0 {
@@ -359,7 +372,7 @@ func TestSamaritanSkin(t *testing.T) {
 		if p.pick != "block" || p.tags != "outline" || p.marker != "cross" || !p.caps || !p.console {
 			t.Errorf("%s: pick %q, tags %q, marker %q, caps %v, console %v", app, p.pick, p.tags, p.marker, p.caps, p.console)
 		}
-		for _, col := range []ui.Color{p.ink2, p.mute, p.signal, p.warn, p.route["default"], p.route["media"], p.route["dev"]} {
+		for _, col := range []mygostyle.Color{p.ink2, p.mute, p.signal, p.warn, p.route["default"], p.route["media"], p.route["dev"]} {
 			if c := contrast(col, p.paper); c < 4.5 {
 				t.Errorf("%s: %v on its paper is %.2f:1", app, col, c)
 			}
@@ -369,11 +382,11 @@ func TestSamaritanSkin(t *testing.T) {
 			t.Errorf("%s: its red on its paper is %.2f:1", app, c)
 		}
 		u := fixtureUI()
-		u.snap.Settings = s
+		u.editSnap(func(v *Snapshot) { v.Settings = s })
 		tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 		tt.Frame()
-		if !near(tt, 530, 401, p.paper, 24) {
-			t.Errorf("%s: the main window does not draw on its paper at 530, 401: %v", app, tt.Image().At(530, 401))
+		if !near(tt, 200, 370, p.paper, 24) {
+			t.Errorf("%s: the main window does not draw on its paper at 200, 370: %v", app, tt.Image().At(200, 370))
 		}
 		if near(tt, 6, 14, p.paper, 30) {
 			t.Errorf("%s: no bracket in the window's corner: %v", app, tt.Image().At(6, 14))
@@ -384,8 +397,7 @@ func TestSamaritanSkin(t *testing.T) {
 // skinned is the fixture in skin id, and whether that skin draws in the dark
 // here.
 func skinned(u *UI, id string) (*UI, bool) {
-	u.snap.Settings = settings.Defaults.Clone()
-	skinPick(&u.snap.Settings, id)
+	u.editSnap(func(s *Snapshot) { s.Settings = settings.Defaults.Clone(); skinPick(&s.Settings, id) })
 	return u, skinByID(id).fixed() == "dark"
 }
 
@@ -425,7 +437,7 @@ func TestSquareSwitch(t *testing.T) {
 		if square != p.console {
 			t.Errorf("%s: the switch's corner is %v, square %v", id, tt.Image().At(int(b.X), int(b.Y)+1), square)
 		}
-		tt.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+		tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
 		tt.Advance(time.Second)
 		if !u.shownSettings().TraySpeed {
 			t.Fatalf("%s: the switch did not switch", id)
@@ -442,6 +454,7 @@ func TestSquareSwitch(t *testing.T) {
 		if p.console && !dimmed(tt, x, y, p.accent) && !dimmed(tt, x, y+1, p.accent) {
 			t.Errorf("%s: no knob in the theme color at the switch's end: %v, and %v a row down", id, tt.Image().At(x, y), tt.Image().At(x, y+1))
 		}
+		noUntracked(t, tt)
 	}
 }
 
@@ -449,8 +462,8 @@ func TestSquareSwitch(t *testing.T) {
 // in a solid block of the signal color; the others keep the word in it.
 func TestFailTag(t *testing.T) {
 	for _, id := range []string{"paper", "mrrobot"} {
-		u, dark := skinned(actUI(), id)
-		u.act.status = slices.Index(actStatuses, "failed")
+		u, dark := skinned(actUI(t), id)
+		u.act.status.Set(slices.Index(actStatuses, "failed"))
 		p := palOf(id, dark)
 		tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 		tt.Advance(time.Second)
@@ -458,9 +471,10 @@ func TestFailTag(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: no failed connection among %q", id, tt.Texts())
 		}
-		// Beside the word, inside a tag's padding.
+		// Beside the word, inside a tag's padding; on two rows, since a
+		// console skin's scanlines dim every other one.
 		x, y := int(r.X)-3, int(r.Y+r.H/2)
-		if block := near(tt, x, y, p.signal, 45); block != p.console {
+		if block := near(tt, x, y, p.signal, 45) || near(tt, x, y+1, p.signal, 45); block != p.console {
 			t.Errorf("%s: beside 失败 is %v, a block %v", id, tt.Image().At(x, y), block)
 		}
 	}
@@ -468,8 +482,8 @@ func TestFailTag(t *testing.T) {
 	defer i18n.Set("zh")
 	i18n.Set("en")
 	failed := func() *UI {
-		u := actUI()
-		u.act.status = slices.Index(actStatuses, "failed")
+		u := actUI(t)
+		u.act.status.Set(slices.Index(actStatuses, "failed"))
 		return u
 	}
 	if with, without := capWidths(failed, "Failed"); without[0] == 0 || with[0]-without[0] < capsWiden("Failed") {
@@ -541,16 +555,17 @@ func TestConsoleSidebar(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if u.set.section != "inbound" {
+	if u.set.section.Peek() != "inbound" {
 		t.Errorf("clicking 入站 chose %q", u.set.section)
 	}
+	noUntracked(t, tt)
 }
 
 // TestConsoleQuiet: a skin with a terminal's manners puts no halo around
 // what is filled with its theme color, and 添加 with nothing to add is an
 // outline, not a dim block of a red that reads as an error.
 func TestConsoleQuiet(t *testing.T) {
-	u, dark := skinned(providersUIFixture(), "mrrobot")
+	u, dark := skinned(providersUIFixture(t), "mrrobot")
 	tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 	tt.Advance(time.Second)
 	r, ok := tt.Find("提供商")
@@ -559,7 +574,7 @@ func TestConsoleQuiet(t *testing.T) {
 	}
 	// Just above the chosen tab, where a halo would spill, against the
 	// same height above a tab that is not chosen.
-	other, _ := tt.Find("日志")
+	other, _ := tt.Find("活动")
 	y := int(r.Y) - 6
 	warm := func(x int) int {
 		r, g, _, _ := tt.Image().At(x, y).RGBA()
@@ -578,6 +593,7 @@ func TestConsoleQuiet(t *testing.T) {
 	if skinByID("mrrobot").dark.console != true || skinByID("phosphor").dark.console {
 		t.Error("黑客军团 has a terminal's manners, 荧光屏 keeps its glow")
 	}
+	noUntracked(t, tt)
 }
 
 // TestCap: a skin that sets capitals says a short label in them when all
@@ -608,7 +624,7 @@ func TestMachineCaps(t *testing.T) {
 	u, dark := skinned(fixtureUI(), "machine")
 	tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 	tt.Advance(time.Second)
-	for _, s := range []string{"代理", "日志", "提供商", "路由组"} {
+	for _, s := range []string{"代理", "活动", "提供商", "路由组"} {
 		if !tt.HasText(s) {
 			t.Errorf("no %s among %q", s, tt.Texts())
 		}
@@ -629,7 +645,7 @@ func TestMachineCaps(t *testing.T) {
 			}
 		}
 	}
-	caps(fixtureUI, []string{"Proxy", "Log", "Provider", "Routes", "Settings"}, nil)
+	caps(fixtureUI, []string{"Proxy", "Activity", "Provider", "Settings"}, nil)
 	tt = ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 	tt.Advance(time.Second)
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Proxy"); !ok {
@@ -640,8 +656,9 @@ func TestMachineCaps(t *testing.T) {
 	}
 	// The Provider page's small buttons are buttons like the others.
 	// Add is as wide as it is made, whatever it says.
-	caps(providersUIFixture, []string{"Update all", "Scan QR", "Update"}, nil)
-	u, _ = skinned(providersUIFixture(), "machine")
+	// 扫码 is an icon now, and 全部更新 fills the list's width.
+	caps(func() *UI { return providersUIFixture(t) }, []string{"Create composite node…", "Update", "More"}, nil)
+	u, _ = skinned(providersUIFixture(t), "machine")
 	tt = ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 	tt.Advance(time.Second)
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Update all"); !ok {
@@ -649,18 +666,18 @@ func TestMachineCaps(t *testing.T) {
 	}
 	// A route and an app are named by the user, not by the skin.
 	caps(func() *UI {
-		u := actUI()
-		u.snap.Routes = slices.Clone(u.snap.Routes)
-		u.snap.Routes[1].Name = "Netflix"
-		u.act.app = "curl"
+		u := actUI(t)
+		u.editSnap(func(s *Snapshot) { s.Routes = slices.Clone(s.Routes); s.Routes[1].Name = "Netflix" })
+		u.act.conds.Set([]actCond{{Field: "route", Values: []string{u.snap.Peek().Routes[1].ID}}, {Field: "app", Values: []string{"curl"}}})
 		return u
-	}, []string{"All routes"}, []string{"Netflix", "curl"})
+	}, []string{"Clear filter"}, []string{"Netflix", "curl"})
 	u, dark = skinned(fixtureUI(), "paper")
 	tt = ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 	tt.Advance(time.Second)
 	if !slices.Contains(tt.Texts(), "Proxy") || slices.Contains(tt.Texts(), "PROXY") {
 		t.Errorf("纸墨 has no capitals: %q", tt.Texts())
 	}
+	noUntracked(t, tt)
 }
 
 // TestTagStyles: a small tag is tinted with its color, or as the skin
@@ -671,8 +688,8 @@ func TestTagStyles(t *testing.T) {
 		p := *palOf("paper", false)
 		p.tags = style
 		col := p.signal
-		tt := ui.NewTesterWith(func(c *ui.Context) {
-			ui.Row(c).Padding(40).AlignItems(ui.Start).Background(p.paper).Children(func() { tag(c, &p, "实测", col) })
+		tt := ui.NewTesterWith(func() {
+			ui.Row().Style(mygostyle.Padding(40), mygostyle.Align(mygostyle.Start), mygostyle.Background(p.paper)).Children(func() { tag(&p, "实测", col) })
 		}, 200, 120, ui.TesterOptions{})
 		tt.Frame()
 		r, ok := tt.Find("实测")
@@ -701,12 +718,13 @@ func TestTagStyles(t *testing.T) {
 				t.Errorf("outline: inside is %v, a line %v", tt.Image().At(in, y), edged)
 			}
 		}
+		noUntracked(t, tt)
 	}
 }
 
 // anyNear says whether a pixel of the rectangle from x0, y0 to x1, y1 is
 // within d of col.
-func anyNear(tt *ui.Tester, x0, y0, x1, y1 int, col ui.Color, d int) bool {
+func anyNear(tt *ui.Tester, x0, y0, x1, y1 int, col mygostyle.Color, d int) bool {
 	img := tt.Image()
 	for x := x0; x < x1; x++ {
 		for y := y0; y < y1; y++ {
@@ -743,14 +761,6 @@ func TestBracketPick(t *testing.T) {
 		if corner := anyNear(tt, int(r.X)-18, int(r.Y)-6, int(r.X)-12, int(r.Y), p.accentLine, 40); brackets && !corner {
 			t.Errorf("%s: no bracket at the chosen tab's corner", id)
 		}
-		r, ok = tt.Find("规则")
-		if !ok {
-			t.Fatalf("%s: no mode among %q", id, tt.Texts())
-		}
-		// Before the chosen mode's word, where its box begins.
-		if box := anyNear(tt, int(r.X)-12, int(r.Y)-8, int(r.X), int(r.Y+r.H/2), p.accentLine, 40); box != brackets {
-			t.Errorf("%s: a box round the chosen mode %v", id, box)
-		}
 		r, ok = tt.Find("香港 03 IPLC")
 		if !ok {
 			t.Fatalf("%s: no exit among %q", id, tt.Texts())
@@ -774,6 +784,7 @@ func TestBracketPick(t *testing.T) {
 	if !anyNear(tt, int(r.X)-26, int(r.Y)-2, int(r.X)-6, int(r.Y+r.H)+2, p.accentLine, 60) {
 		t.Error("the chosen page's icon is not in the theme color")
 	}
+	noUntracked(t, tt)
 }
 
 // TestBlockHero: Samaritan stands the exit's name on a block of its red,
@@ -805,6 +816,7 @@ func TestBlockHero(t *testing.T) {
 		if x, y := int(r.X)-8, int(r.Y+r.H/2); !near(tt, x, y, p.accent, 30) {
 			t.Errorf("%s: the chosen tab is not filled: %v", id, tt.Image().At(x, y))
 		}
+		noUntracked(t, tt)
 	}
 }
 
@@ -818,12 +830,12 @@ func TestMapMarkers(t *testing.T) {
 	render := func(marker string) image.Image {
 		k.light.marker = marker
 		u, _ := skinned(fixtureUI(), "paper")
-		tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+		tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{ReduceMotion: true})
 		tt.Advance(time.Second)
 		return tt.Image()
 	}
 	// count is how much of the map in img is col and is not in but.
-	count := func(img, but image.Image, col ui.Color) int {
+	count := func(img, but image.Image, col mygostyle.Color) int {
 		n := 0
 		for x := 402; x < 1058; x++ {
 			for y := 52; y < 376; y++ {
@@ -871,12 +883,12 @@ func TestMonoSkinsFit(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: no Developer networks among %q", id, tt.Texts())
 		}
-		if need, _ := ui.ShapeText("Developer networks", ui.Font{Family: p.font, Size: 13, Weight: 400}, 0).Size(); need > r.W+1 {
+		if need := ui.ShapeText("Developer networks", mygostyle.Of(mygostyle.Font(p.font), mygostyle.FontSize(13), mygostyle.FontWeight(400)), 0).Width; need > r.W+1 {
 			t.Errorf("%s: Developer networks needs %.0f and the sidebar gives it %.0f", id, need, r.W)
 		}
 
-		u, _ = skinned(providersUIFixture(), id)
-		u.snap.Providers, u.snap.Nodes = nil, nil
+		u, _ = skinned(providersUIFixture(t), id)
+		u.editSnap(func(s *Snapshot) { s.Providers, s.Nodes = nil, nil })
 		tt = ui.NewTesterWith(u.view, 1060, 760, opts)
 		tt.Advance(time.Second)
 		if r, ok = tt.Find("Subscription"); !ok {
@@ -908,18 +920,24 @@ func TestMonoSkinsFit(t *testing.T) {
 			}
 		}
 
-		// English has the longer words before the filters; the routes'
-		// names are the fixture's in either.
+		// English has the longer words around the filter; the routes'
+		// names are the fixture's in either. They are the route field's
+		// values, in the filter's popover.
 		for _, lang := range []string{"en", "zh"} {
 			i18n.Set(lang)
-			u, _ = skinned(actUI(), id)
+			u, _ = skinned(actUI(t), id)
+			u.act.pop.Set(true)
+			u.act.popField.Set("route")
 			tt = ui.NewTesterWith(u.view, 1060, 760, opts)
 			tt.Advance(time.Second)
 			// Find gives what shows of a text: two characters at 12 are
-			// 24 wide, and less is a filter cut off.
+			// 24 wide, and less is a value cut off.
 			for _, name := range []string{"直连", "拦截"} {
-				if chip, ok := tt.Find(name); !ok || chip.W < 23 {
-					t.Errorf("%s, %s: the route filter %s shows %.0f wide", id, lang, name, chip.W)
+				// The table shows the names too: the value's row is the
+				// button named by it alone, and its text is all of it.
+				v, ok := tt.AccessByRole(ui.RoleButton, name)
+				if !ok || v.Bounds.W < 100 {
+					t.Errorf("%s, %s: the route value %s is %.0f wide (found %v)", id, lang, name, v.Bounds.W, ok)
 				}
 			}
 		}
@@ -937,12 +955,11 @@ func TestSkinShots(t *testing.T) {
 			}
 			suffix := map[bool]string{false: "", true: "-dark"}[dark]
 			u := fixtureUI()
-			u.snap.Settings = settings.Defaults.Clone()
-			skinPick(&u.snap.Settings, k.id)
+			u.editSnap(func(s *Snapshot) { s.Settings = settings.Defaults.Clone(); skinPick(&s.Settings, k.id) })
 			tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
 			tt.Advance(time.Second)
 			shot(t, tt, "skin-"+k.id+suffix)
-			u.home.x = "routes"
+			u.home.x.Set("routes")
 			tt.Frame()
 			tt.Advance(2 * time.Second)
 			shot(t, tt, "skin-"+k.id+"-routes"+suffix)
@@ -959,25 +976,25 @@ func TestSkinShots(t *testing.T) {
 func TestCapsKeepNames(t *testing.T) {
 	defer i18n.Set("zh")
 	i18n.Set("en")
-	main := func(u *UI) func(*ui.Context) { return u.view }
+	main := func(u *UI) func() { return u.view }
 	views := []struct {
 		name string
 		ui   func() *UI
-		view func(*UI) func(*ui.Context)
-		w, h int
+		view func(*UI) func()
+		w, h float32
 	}{
 		{"home", fixtureUI, main, 1060, 760},
-		{"log", actUI, main, 1060, 760},
-		{"log, failed", func() *UI { u := actUI(); u.act.status = slices.Index(actStatuses, "failed"); return u }, main, 1060, 760},
-		{"provider", providersUIFixture, main, 1060, 760},
-		{"routes", func() *UI { u := fixtureUI(); u.page = "routes"; return u }, main, 1060, 760},
-		{"settings", fixtureUI, func(u *UI) func(*ui.Context) { return u.settingsView }, 760, 1500},
-		{"panel", fixtureUI, func(u *UI) func(*ui.Context) { return u.panelView }, 320, 640},
+		{"log", func() *UI { return actUI(t) }, main, 1060, 760},
+		{"log, failed", func() *UI { u := actUI(t); u.act.status.Set(slices.Index(actStatuses, "failed")); return u }, main, 1060, 760},
+		{"provider", func() *UI { return providersUIFixture(t) }, main, 1060, 760},
+		{"routes", func() *UI { u := fixtureUI(); u.openRoutes("", ""); return u }, main, 1060, 760},
+		{"settings", fixtureUI, func(u *UI) func() { return u.settingsView }, 760, 1500},
+		{"panel", fixtureUI, func(u *UI) func() { return u.panelView }, 320, 640},
 	}
 	for _, v := range views {
 		names := func(id string) map[string]bool {
 			u, dark := skinned(v.ui(), id)
-			tt := ui.NewTesterWith(v.view(u), v.w, v.h, ui.TesterOptions{Dark: dark, Preferences: ui.Preferences{ReduceMotion: true}})
+			tt := ui.NewTesterWith(v.view(u), v.w, v.h, ui.TesterOptions{Dark: dark, ReduceMotion: true})
 			tt.Advance(time.Second)
 			got := map[string]bool{}
 			for _, a := range tt.AccessAll() {

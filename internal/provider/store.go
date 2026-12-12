@@ -5,6 +5,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -55,10 +56,16 @@ type Provider struct {
 	Kind    Kind   `json:"kind"`
 	Source  string `json:"source,omitempty"` // the URL, or the file it came from
 	Enabled bool   `json:"enabled"`
-	// AutoUpdate is hours between updates of a subscription; 0 never.
-	AutoUpdate int       `json:"autoUpdate"`
-	UpdatedAt  time.Time `json:"updatedAt"`
-	Usage      *Usage    `json:"usage,omitempty"`
+	// AutoUpdate is hours between updates of a subscription; 0 never. It
+	// is what builds before AutoUpdateMinutes read, so it stays written:
+	// the interval in whole hours, rounded up.
+	AutoUpdate int `json:"autoUpdate"`
+	// AutoUpdateMinutes is the same interval in minutes, and the one that
+	// counts when it is set; 0 leaves it to AutoUpdate, as in a file an
+	// older build saved. Read both through Interval.
+	AutoUpdateMinutes int       `json:"autoUpdateMinutes,omitempty"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+	Usage             *Usage    `json:"usage,omitempty"`
 	// Error is the last update's failure, "" after a success.
 	Error string `json:"error,omitempty"`
 	// Hidden are the names of nodes the user removed, as the provider's
@@ -75,23 +82,52 @@ type Provider struct {
 }
 
 // Store keeps providers in a directory: index.json and one file each.
+// MinInterval is the shortest auto-update interval: a shorter one asks a
+// subscription's server more often than its content changes.
+const MinInterval = 15 * time.Minute
+
+// retryAfter is how long a subscription whose update failed waits before
+// Due lists it again, however often Due is asked.
+const retryAfter = 10 * time.Minute
+
+// Interval is how often a subscription updates by itself, 0 for never:
+// AutoUpdateMinutes when set, else AutoUpdate's hours, and no less than
+// MinInterval.
+func (p Provider) Interval() time.Duration {
+	d := time.Duration(p.AutoUpdate) * time.Hour
+	if p.AutoUpdateMinutes > 0 {
+		d = time.Duration(p.AutoUpdateMinutes) * time.Minute
+	}
+	if d <= 0 {
+		return 0
+	}
+	return max(d, MinInterval)
+}
+
+// IntervalMinutes is Interval in minutes, as the views give it.
+func (p Provider) IntervalMinutes() int { return int(p.Interval() / time.Minute) }
+
 type Store struct {
-	dir   string
-	mu    sync.Mutex
-	items []Provider
+	dir       string
+	mu        sync.Mutex
+	userAgent string
+	items     []Provider
 	// Vet, if set, sees what an update downloaded before it replaces the
 	// provider's file. An error keeps the last good file and is the
 	// update's failure.
 	Vet func(id string, data []byte) error
 	// sites remembers namedSite's answers, under mu.
 	sites map[string]siteSeen
+	// failed is when each subscription's update last failed, under mu;
+	// a success forgets it. It is not saved.
+	failed map[string]time.Time
 }
 
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir}
+	s := &Store{dir: dir, userAgent: DefaultUserAgent}
 	if b, err := os.ReadFile(s.index()); err == nil {
 		_ = json.Unmarshal(b, &s.items)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -101,6 +137,25 @@ func Open(dir string) (*Store, error) {
 }
 
 func (s *Store) index() string { return filepath.Join(s.dir, "index.json") }
+
+const DefaultUserAgent = "clash.meta/v1.19.34"
+
+// SetUserAgent changes the User-Agent used by future subscription downloads.
+func (s *Store) SetUserAgent(userAgent string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(userAgent) == "" {
+		s.userAgent = DefaultUserAgent
+		return
+	}
+	s.userAgent = userAgent
+}
+
+func (s *Store) userAgentValue() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.userAgent
+}
 
 // Path is the file mihomo reads for a provider.
 func (s *Store) Path(id string) string { return filepath.Join(s.dir, id+".txt") }
@@ -176,7 +231,7 @@ func (s *Store) Add(ctx context.Context, client *http.Client, input string) (Pro
 	var data []byte
 	switch kind {
 	case Subscription:
-		f, err := fetch(ctx, client, t)
+		f, err := fetch(ctx, client, t, s.userAgentValue())
 		if err != nil {
 			return Provider{}, err
 		}
@@ -240,30 +295,110 @@ func (s *Store) Content(id string) ([]byte, error) { return os.ReadFile(s.Path(i
 
 // Update downloads a subscription again. Other kinds are left as they are.
 func (s *Store) Update(ctx context.Context, client *http.Client, id string) (Provider, error) {
+	p, _, err := s.UpdateChanged(ctx, client, id)
+	return p, err
+}
+
+// UpdateChanged is Update, and reports whether the provider's content is
+// now different from what it was: an update that downloaded the same
+// bytes leaves nothing for the core to load again. The time of the update
+// and the usage are recorded either way.
+func (s *Store) UpdateChanged(ctx context.Context, client *http.Client, id string) (Provider, bool, error) {
+	p, ok := s.Get(id)
+	if !ok {
+		return p, false, fmt.Errorf(i18n.T("没有这个 Provider: %s", "No such Provider: %s"), id)
+	}
+	if p.Kind != Subscription {
+		return p, false, nil
+	}
+	f, err := s.fetchVetted(ctx, client, id, p.Source)
+	if err != nil {
+		s.setFailed(id, time.Now())
+		p, _ = s.update(id, func(p *Provider) { p.Error = err.Error() })
+		return p, false, err
+	}
+	changed, err := s.replace(id, f.data)
+	if err != nil {
+		return p, false, err
+	}
+	s.setFailed(id, time.Time{})
+	p, err = s.update(id, func(p *Provider) {
+		p.UpdatedAt, p.Usage, p.Site, p.Error = time.Now(), f.usage, f.site, ""
+	})
+	return p, changed, err
+}
+
+// SetSource points subscription id at another address. What the new one
+// downloads is checked as an update is; only if it will do does it replace
+// the content, and the address, usage and site with it. The id, name,
+// hidden nodes and every other setting stay, so what refers to the
+// subscription by id still does. If the new address won't do, nothing
+// changes: the old address and content go on being used.
+func (s *Store) SetSource(ctx context.Context, client *http.Client, id, src string) (Provider, error) {
 	p, ok := s.Get(id)
 	if !ok {
 		return p, fmt.Errorf(i18n.T("没有这个 Provider: %s", "No such Provider: %s"), id)
 	}
 	if p.Kind != Subscription {
-		return p, nil
+		return p, errors.New(i18n.T("只有订阅可以修改链接", "Only a subscription's link can be changed"))
 	}
-	f, err := fetch(ctx, client, p.Source)
+	t := Unwrap(strings.TrimSpace(src))
+	if kind, err := Detect(t); err != nil || kind != Subscription {
+		return p, errors.New(i18n.T("请输入订阅链接（http:// 或 https://）", "Enter a subscription link (http:// or https://)"))
+	}
+	f, err := s.fetchVetted(ctx, client, id, t)
+	if err != nil {
+		return p, err
+	}
+	if _, err := s.replace(id, f.data); err != nil {
+		return p, err
+	}
+	s.setFailed(id, time.Time{})
+	return s.update(id, func(p *Provider) {
+		p.Source, p.UpdatedAt, p.Usage, p.Site, p.Error = t, time.Now(), f.usage, f.site, ""
+	})
+}
+
+// fetchVetted downloads src for provider id and checks that it is nodes,
+// and that Vet takes it.
+func (s *Store) fetchVetted(ctx context.Context, client *http.Client, id, src string) (fetched, error) {
+	f, err := fetch(ctx, client, src, s.userAgentValue())
 	if err == nil {
 		err = looksLikeNodes(f.data)
 	}
 	if err == nil && s.Vet != nil {
 		err = s.Vet(id, f.data)
 	}
-	if err != nil {
-		p, _ = s.update(id, func(p *Provider) { p.Error = err.Error() })
-		return p, err
+	return f, err
+}
+
+// replace makes data provider id's content, written beside the old file
+// and swapped in; it reports whether the content changed.
+func (s *Store) replace(id string, data []byte) (bool, error) {
+	old, rerr := os.ReadFile(s.Path(id))
+	if rerr == nil && bytes.Equal(old, data) {
+		return false, nil
 	}
-	if err := os.WriteFile(s.Path(id), f.data, 0o600); err != nil {
-		return p, err
+	tmp := s.Path(id) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return false, err
 	}
-	return s.update(id, func(p *Provider) {
-		p.UpdatedAt, p.Usage, p.Site, p.Error = time.Now(), f.usage, f.site, ""
-	})
+	return true, robustio.Rename(tmp, s.Path(id))
+}
+
+// setFailed notes that id's update failed at t, or with the zero time that
+// it has succeeded since.
+func (s *Store) setFailed(id string, t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.IsZero() {
+		delete(s.failed, id)
+		return
+	}
+	if s.failed == nil {
+		s.failed = map[string]time.Time{}
+	}
+	s.failed[id] = t
 }
 
 // Reload reads a local file's provider again: from path, or from the file
@@ -304,13 +439,23 @@ func (s *Store) Reload(id, path string) (Provider, error) {
 	return s.update(id, func(p *Provider) { p.Source, p.UpdatedAt, p.Error = path, time.Now(), "" })
 }
 
-// Due lists subscriptions whose auto-update interval has passed.
+// Due lists subscriptions whose auto-update interval has passed. One whose
+// update just failed is left out for retryAfter, so that asking often does
+// not ask its server as often.
 func (s *Store) Due(now time.Time) []string {
 	var ids []string
 	for _, p := range s.List() {
-		if p.Kind == Subscription && p.Enabled && p.AutoUpdate > 0 && now.Sub(p.UpdatedAt) >= time.Duration(p.AutoUpdate)*time.Hour {
-			ids = append(ids, p.ID)
+		d := p.Interval()
+		if p.Kind != Subscription || !p.Enabled || d <= 0 || now.Sub(p.UpdatedAt) < d {
+			continue
 		}
+		s.mu.Lock()
+		at, failed := s.failed[p.ID]
+		s.mu.Unlock()
+		if failed && now.Sub(at) < retryAfter && !now.Before(at) {
+			continue
+		}
+		ids = append(ids, p.ID)
 	}
 	return ids
 }
@@ -348,8 +493,23 @@ func (s *Store) Move(id, to string) (bool, error) {
 	return true, nil
 }
 
+// SetAutoUpdate sets how often a subscription updates by itself, in hours;
+// 0 never.
 func (s *Store) SetAutoUpdate(id string, hours int) (Provider, error) {
-	return s.update(id, func(p *Provider) { p.AutoUpdate = max(0, hours) })
+	return s.SetAutoUpdateMinutes(id, max(0, hours)*60)
+}
+
+// SetAutoUpdateMinutes is SetAutoUpdate in minutes, no fewer than
+// MinInterval's. The hours a build before it reads are written too,
+// rounded up: there half an hour updates each hour, not never.
+func (s *Store) SetAutoUpdateMinutes(id string, minutes int) (Provider, error) {
+	if minutes > 0 {
+		minutes = max(minutes, int(MinInterval/time.Minute))
+	}
+	minutes = max(0, minutes)
+	return s.update(id, func(p *Provider) {
+		p.AutoUpdateMinutes, p.AutoUpdate = minutes, (minutes+59)/60
+	})
 }
 
 // Hide removes node name (as the content has it) from provider id, or with
@@ -518,15 +678,21 @@ type fetched struct {
 	site     string // from profile-web-page-url, as SiteURL accepts it
 }
 
-func fetch(ctx context.Context, client *http.Client, u string) (fetched, error) {
+func fetch(ctx context.Context, client *http.Client, u, userAgent string) (fetched, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return fetched{}, withoutLink(err)
 	}
-	// Providers answer Clash Meta clients with a Clash profile.
-	req.Header.Set("User-Agent", "clash.meta/moho")
+	// Providers answer Clash Meta clients with a Clash profile, and some
+	// answer one without a version, or below 1.19, with a single node that
+	// says to upgrade (#519). The version is the core bowel ships
+	// (scripts/fetch-core.sh), as the core itself would send it.
+	if userAgent == "" {
+		userAgent = DefaultUserAgent
+	}
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return fetched{}, fmt.Errorf(i18n.T("下载订阅失败: %w", "Downloading the subscription failed: %w"), withoutLink(err))
