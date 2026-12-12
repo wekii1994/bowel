@@ -1253,8 +1253,7 @@ func (u *UI) pageScaleRow(p *pal) {
 				ctlFieldBox(box, p, ctlTouchFace).Style(style.Radius(p.r(8)), style.Background(p.paper2))
 				box.Children(func() {
 					f := u.set.field("pageScale")
-					in := ui.TextInput(inputText).Key("pageScale-input").Label(i18n.T("输入缩放百分比", "Input scale percentage"))
-					ctlBareInput(in).Style(style.Font("SF Mono, Menlo"), style.FontSize(13.5), style.FontWeight(600), style.TextColor(p.accentLine), style.TextAlign(style.End))
+					in := ui.TextInput(inputText)
 					applyInput := func() {
 						f.keep = nil
 						raw := strings.TrimSpace(strings.TrimSuffix(inputText.Peek(), "%"))
@@ -1277,6 +1276,8 @@ func (u *UI) pageScaleRow(p *pal) {
 							inputText.Set(strconv.Itoa(int(math.Round(v))))
 						}
 					})
+					ctlBareInput(in.Key("pageScale-input").Label(i18n.T("输入缩放百分比", "Input scale percentage"))).
+						Style(style.Font("SF Mono, Menlo"), style.FontSize(13.5), style.FontWeight(600), style.TextColor(p.accentLine), style.TextAlign(style.End))
 					ui.Text("%").Style(style.FontSize(13), style.FontWeight(600), style.TextColor(p.mute), style.NoShrink(true))
 				})
 			})
