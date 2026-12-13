@@ -142,11 +142,13 @@ func TestMobilePageScalePhoneNodeRows(t *testing.T) {
 				if page == "provider" {
 					u.page.Set("providers")
 				}
+				const windowW = float32(360)
+				const windowH = float32(2400)
 				var c *ui.Context
 				tt := ui.NewTester(func() {
 					c = ui.Current()
 					u.view()
-				}, 360, 2400)
+				}, windowW, windowH)
 				defer tt.Close()
 				tt.SetInsets(24, 0, 16, 0)
 				phoneSettle(tt)
@@ -170,7 +172,6 @@ func TestMobilePageScalePhoneNodeRows(t *testing.T) {
 					t.Fatalf("shell = %q, want phone", u.shell)
 				}
 
-				contentW := c.Size().Get().Width
 				right := float32(0)
 				for _, n := range u.snap.Peek().Nodes {
 					nr, ok := tt.Find(n.Display)
@@ -192,8 +193,8 @@ func TestMobilePageScalePhoneNodeRows(t *testing.T) {
 						if abs32(b.X+b.W-right) > 0.5 {
 							t.Errorf("%q %s right edge = %v, want %v", n.Display, num, b.X+b.W, right)
 						}
-						if b.X < 0 || b.X+b.W > contentW {
-							t.Errorf("%q %s off screen (%v > %v)", n.Display, num, b, contentW)
+						if b.X < 0 || b.X+b.W > windowW {
+							t.Errorf("%q %s off screen (%v > %v)", n.Display, num, b, windowW)
 						}
 						if !b.Intersect(nr).Empty() {
 							t.Errorf("%q %s overlaps name %v vs %v", n.Display, num, b, nr)
