@@ -46,7 +46,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go test ./internal/settings/... ./internal/i18n/... ./internal/routes/...
+          go test ./internal/settings/... ./internal/i18n/... ./internal/routes/... ./internal/mihomo/...
           go test -run 'Test.*PageScale|TestMobileHasNoDesktopFontSize|TestDesktopFontSize|TestLargeText|TestPhone' .
 
       - name: Install NDK

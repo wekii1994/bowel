@@ -48,10 +48,10 @@ Bowel runs on Android TVs and TV boxes: it has an entry on the TV's launcher, an
 
 Under **Settings › About**, check for updates with the remote. Download the release for this TV, then choose Install to open Android’s confirmation screen. If Android asks whether Bowel may install apps, allow that source, return to Bowel and choose Install again. Backing out of the installer keeps the download. Do not uninstall the old version: installing over it keeps subscriptions and route groups.
 
-- Four pages along the top: **Home** (one control card with the takeover, where traffic leaves and the mode, today's numbers beside it, and the route groups as cards under them; OK on a card opens its nodes, OK on a node picks it, Back closes them), **Activity** (who is using Bowel, and what just went out), **Providers** (each source of nodes, OK updates it) and **Settings**.
+- Four pages along the top: **Home** (one control card with the takeover, where traffic leaves and the mode, today's numbers beside it, and the route groups as cards under them; OK on a card opens its nodes, OK on a node picks it, Back closes them), **Activity** (who is using Bowel, and what just went out), **Providers** (each source of nodes, OK updates it; while a subscription is on, Update all at the top right updates every enabled one) and **Settings**.
 - The arrows move the focus from row to row, and the focused element lifts: a lighter surface with a rim in the theme color, and a shadow. OK presses it, Back goes back.
 - Each page ends with a way to the full page behind it (All connections and the log, All groups and rules, Manage providers, All settings), so everything the app can do stays in reach of the remote.
-- Settings has Set up from a phone, TUN, Share with LAN, Appearance (skin, light and dark, text size, theme color), Nearby Bowels and All settings.
+- Settings has Set up from a phone, VPN (the same switch as the takeover on Home), Share with LAN, Appearance (skin, light and dark, text size, theme color), Nearby Bowels and All settings.
 - Text size is Standard or Large. Standard, the default, fits more route groups and nodes on a screen; Large is the size every TV had before. It changes at once and stays on this TV after a restart. The desktop pages behind "All groups and rules", "All connections and the log" and "Manage providers" keep their own size.
 
 Typing with a remote is slow, so links and settings for the TV can be sent from a phone. The phone must be on the same network as the TV, and the TV on Wi-Fi or a wired network.

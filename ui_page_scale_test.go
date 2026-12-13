@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -125,5 +126,82 @@ func TestMobilePageScaleSettingsControl(t *testing.T) {
 	tt.Frame()
 	if got := settings.NormalizedPageScale(u.shownSettings().PageScale); got != 100 {
 		t.Fatalf("after reset PageScale = %d, want 100", got)
+	}
+}
+
+func TestMobilePageScalePhoneNodeRows(t *testing.T) {
+	was := onMobile
+	onMobile = true
+	defer func() { onMobile = was }()
+
+	for _, scalePct := range []int{60, 120} {
+		for _, page := range []string{"provider", "auto"} {
+			t.Run(fmt.Sprintf("%s-%d", page, scalePct), func(t *testing.T) {
+				u := phoneRowsUI(t, false)
+				u.editSnap(func(s *Snapshot) { s.Settings.PageScale = scalePct })
+				if page == "provider" {
+					u.page.Set("providers")
+				}
+				var c *ui.Context
+				tt := ui.NewTester(func() {
+					c = ui.Current()
+					u.view()
+				}, 360, 2400)
+				defer tt.Close()
+				tt.SetInsets(24, 0, 16, 0)
+				phoneSettle(tt)
+
+				switch page {
+				case "provider":
+					if err := tt.Click("服务商 A"); err != nil {
+						t.Fatal(err)
+					}
+				case "auto":
+					u.phoneOpenCell("routes", "media")
+				}
+				u.cellTab().Set("")
+				phoneSettle(tt)
+
+				wantZoom := float32(scalePct) / 100
+				if z := c.Zoom(); math.Abs(float64(z-wantZoom)) > 0.001 {
+					t.Fatalf("Zoom() = %v, want %v", z, wantZoom)
+				}
+				if u.shell != "phone" {
+					t.Fatalf("shell = %q, want phone", u.shell)
+				}
+
+				contentW := c.Size().Get().Width
+				right := float32(0)
+				for _, n := range u.snap.Peek().Nodes {
+					nr, ok := tt.Find(n.Display)
+					if !ok {
+						t.Fatalf("missing node %q: %q", n.Display, tt.Texts())
+					}
+					via, ping := phoneNumbers(n)
+					for _, num := range []string{via, ping} {
+						if num == "" {
+							continue
+						}
+						b, ok := tt.Find(num)
+						if !ok {
+							t.Fatalf("%q missing %s", n.Display, num)
+						}
+						if right == 0 {
+							right = b.X + b.W
+						}
+						if abs32(b.X+b.W-right) > 0.5 {
+							t.Errorf("%q %s right edge = %v, want %v", n.Display, num, b.X+b.W, right)
+						}
+						if b.X < 0 || b.X+b.W > contentW {
+							t.Errorf("%q %s off screen (%v > %v)", n.Display, num, b, contentW)
+						}
+						if !b.Intersect(nr).Empty() {
+							t.Errorf("%q %s overlaps name %v vs %v", n.Display, num, b, nr)
+						}
+					}
+				}
+				noUntracked(t, tt)
+			})
+		}
 	}
 }
