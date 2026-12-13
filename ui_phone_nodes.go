@@ -45,7 +45,7 @@ const (
 	phoneHistW     = phoneHistN*(phoneHistBar+phoneHistSpace) - phoneHistSpace
 	phoneHistH     = 12
 	phoneNodeTextW = 128
-	phoneNodeNameW = 136 // under this only the name and the place show
+	phoneNodeNameW = 126 // under this only the name and the place show
 	phoneNodeMarkW = 170 // and under this "In use" would cut most names
 )
 
