@@ -206,3 +206,49 @@ func TestMobilePageScalePhoneNodeRows(t *testing.T) {
 		}
 	}
 }
+
+func TestMobilePageScaleSwipeBack(t *testing.T) {
+	was := onMobile
+	onMobile = true
+	defer func() { onMobile = was }()
+
+	for _, scalePct := range []int{60, 120} {
+		t.Run(fmt.Sprintf("%d", scalePct), func(t *testing.T) {
+			u := fixtureUI()
+			u.editSnap(func(s *Snapshot) { s.Settings.PageScale = scalePct })
+			u.page.Set("settings")
+			tt := ui.NewTester(u.view, 360, 640)
+			defer tt.Close()
+			tt.SetInsets(24, 0, 16, 0)
+			phoneSettle(tt)
+
+			u.phonePush("/settings/sec/general")
+			phoneSettle(tt)
+			if got := u.phone.router.Path(); got != "/settings/sec/general" {
+				t.Fatalf("pushed path = %q, want /settings/sec/general", got)
+			}
+
+			g := u.phone.router.BeginBack()
+			if g == nil {
+				t.Fatal("BeginBack returned nil")
+			}
+			g.Update(0.4)
+			tt.Frame()
+			g.Cancel()
+			phoneSettle(tt)
+			if got := u.phone.router.Path(); got != "/settings/sec/general" {
+				t.Fatalf("after Cancel path = %q, want /settings/sec/general", got)
+			}
+
+			g = u.phone.router.BeginBack()
+			g.Update(0.7)
+			tt.Frame()
+			g.Finish()
+			phoneSettle(tt)
+			if got := u.phone.router.Path(); got == "/settings/sec/general" {
+				t.Fatalf("after Finish path still %q", got)
+			}
+			noUntracked(t, tt)
+		})
+	}
+}
