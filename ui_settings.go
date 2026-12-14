@@ -321,7 +321,7 @@ func (u *UI) settingsView() {
 	c := ui.Current()
 	u.showSetToasts()
 	u.settingsKeys()
-	if onMobile {
+	if onMobile && !tvMode() {
 		ui.Effect(func() { c.SetZoom(u.mobileZoom()) })
 	}
 	ui.DynamicOn(func() setLook { return u.setLookIn(c.Theme) }, func(lk setLook) {

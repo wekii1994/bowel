@@ -11,8 +11,9 @@ import (
 // remote.
 func asTVWindow(t *testing.T) {
 	onTablet(t)
+	was, secs := onTV, settingsSections
 	onTV = true
-	t.Cleanup(func() { onTV = false })
+	t.Cleanup(func() { onTV, settingsSections = was, secs })
 }
 
 // TestTVWindow: a TV shows the tablet's pages, 总控 and 路由组 among them.

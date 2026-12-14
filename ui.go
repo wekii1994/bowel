@@ -629,7 +629,7 @@ func (u *UI) view() {
 	u.shortcuts()
 	u.escapes(onMobile)
 	keepAgo()
-	if onMobile {
+	if onMobile && !tvMode() {
 		ui.Effect(func() { c.SetZoom(u.mobileZoom()) })
 	}
 	// Made anew with the language too, as the settings window is: most of

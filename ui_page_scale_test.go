@@ -313,9 +313,9 @@ func TestMobilePageScaleTabletAndTV(t *testing.T) {
 	})
 
 	t.Run("tv-hides-page-scale", func(t *testing.T) {
-		wasMobile, wasTV := onMobile, onTV
+		wasMobile, wasTV, secs := onMobile, onTV, settingsSections
 		onMobile, onTV = true, true
-		defer func() { onMobile, onTV = wasMobile, wasTV }()
+		defer func() { onMobile, onTV, settingsSections = wasMobile, wasTV, secs }()
 
 		u := fixtureUI()
 		u.editSnap(func(s *Snapshot) { s.Settings.PageScale = 80 })
