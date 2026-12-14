@@ -28,7 +28,7 @@ func TestDevnetSection(t *testing.T) {
 		}
 	})
 	dev := func() DevNet { return u.snap.Peek().Dev }
-	tt := ui.NewTesterWith(u.settingsView, 760, 1100, ui.TesterOptions{})
+	tt := ui.NewTesterWith(u.settingsView, 760, 1240, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	if err := tt.Click("开发者网络"); err != nil {
 		t.Fatal(err)
@@ -81,6 +81,7 @@ func TestTailscaleWord(t *testing.T) {
 // for them; the route list no longer has them, and 直连 no longer
 // speaks of them.
 func TestMeshRow(t *testing.T) {
+	onTablet(t)
 	u := routesFixture(t)
 	u.page.Set("home")
 	u.home.x.Set("")         // the board

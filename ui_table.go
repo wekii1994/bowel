@@ -20,18 +20,23 @@ const (
 	// tableRowYTouch is a phone list's row padding: the desktop's, and a
 	// finger's room more, the rows lines of a card rather than a table's.
 	tableRowYTouch = 10
+	// tableRowYPad is a tablet's, which has no line between rows.
+	tableRowYPad   = 11
 	tableHeadTrack = .6
 )
 
 // tableHeadRule is the line under a table's head: a shade firmer than the
 // lines between rows, so the head reads as one.
 func tableHeadRule(e ui.Element, p *pal) ui.Element {
-	return e.Style(style.BorderWidth(0, 0, 1, 0), style.BorderColor(p.hair))
+	return e.Style(ruleB(p), style.BorderColor(p.hair))
 }
 
 // tableRowRule is the line under a row.
 func tableRowRule(e ui.Element, p *pal) ui.Element {
-	return e.Style(style.BorderWidth(0, 0, 1, 0), style.BorderColor(p.hair2))
+	if flat(p) { // rows stand apart by their room
+		e.Style(style.PaddingTop(tableRowYPad), style.PaddingBottom(tableRowYPad))
+	}
+	return e.Style(ruleB(p), style.BorderColor(p.hair2))
 }
 
 // tableHeadText is a column's name in a head.
@@ -105,11 +110,11 @@ func tableRowFill[V bool | func() bool](row ui.Element, p *pal, chosen V) ui.Ele
 		style.When(boolOf(chosen), style.Background(p.ink.Alpha(.06)), style.Hover(style.Background(p.ink.Alpha(.09)))))
 }
 
-// tableRowOpen colors a row open on its detail (a connection's, a
-// device's record): the detail's paper2, so the two read as one block.
+// tableRowOpen is a row that opens into a card under it (a connection's, a
+// device's record): open, it has no line, so the two read as one.
 func tableRowOpen[V bool | func() bool](row ui.Element, p *pal, open V) ui.Element {
 	return row.Style(style.Hover(style.Background(p.hover)),
-		style.When(boolOf(open), style.Background(p.paper2), style.Hover(style.Background(p.paper2))))
+		style.When(boolOf(open), style.BorderColor(style.Transparent), style.Hover(style.Background(style.Transparent))))
 }
 
 // tableRowOpenTouch is tableRowOpen on a touch screen: open, the detail's

@@ -150,6 +150,9 @@ func themeOf(p *pal, large bool) *ui.Theme {
 	t.Surface, t.SurfaceHover = p.card, p.paper2
 	accentTheme(t, p)
 	t.Inverse, t.InverseText = p.ink, p.paper
+	if remoteUI() {
+		t.Spatial = remoteLook(p)
+	}
 	t.Radius = baseRadius * p.round
 	t.Font = p.font
 	if large {
@@ -248,6 +251,10 @@ func picked[V bool | func() bool](e ui.Element, p *pal, on V) ui.Element {
 	get := boolOf(on)
 	e.Draw(func(pt *ui.Painter, r ui.Rect) {
 		if ui.Untrack(get) {
+			if p.draws("picked") {
+				drawFace(pt, r, p, "picked", true, "")
+				return
+			}
 			bracketBox(pt, r, p.accentLine, false)
 		}
 	})

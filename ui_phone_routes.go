@@ -2,8 +2,8 @@ package main
 
 // 手机上的路由组：设置 → 路由组推进来的列表（/settings/routes），一行一个
 // 路由组，点了推进它的详情（/settings/routes/{id}，就是桌面右边那一栏）。
-// 桌面靠拖动排顺序；手机上底部「调整顺序」打开后每行出现 ↑ ↓，按一下
-// 移一格。桌面宽度下不画这里的东西。设计稿：prototype/mobile-v2.html 的
+// 按住每行左边的手柄拖动排顺序，和桌面一样；底部「调整顺序」打开后每行
+// 出现 ↑ ↓，按一下移一格，给读屏和键盘用。桌面宽度下不画这里的东西。设计稿：prototype/mobile-v2.html 的
 // subContent('routes')。
 
 import (
@@ -65,7 +65,7 @@ func (u *UI) routesPhoneList(p *pal) {
 	}
 	ui.Column().Style(style.Grow(1), style.Basis(0), style.MinHeight(0)).Children(func() {
 		ui.ScrollView().Key("phone-routes").Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Padding(0, 0, space4, 0)).Children(func() {
-			ui.Column().Style(style.Padding(0, phoneX)).Children(func() { u.routesTop(p) })
+			ui.Column().Style(style.Padding(0, phoneX)).Children(func() { u.routesTop(p, false) })
 			ui.Text(func() string {
 				switch {
 				case imported():
@@ -74,7 +74,7 @@ func (u *UI) routesPhoneList(p *pal) {
 					return i18n.T("按 ↑ ↓ 调整顺序，改动马上生效。其他流量总在最后。", "Press ↑ ↓ to reorder; changes apply at once. Other traffic is always last.")
 				}
 				return i18n.T("从上到下匹配：第一个有规则能认出这个连接的路由组决定它走哪里。", "Tried from the top down: the first group with a rule that knows a connection decides where it goes.")
-			}).Style(style.FontSize(13), style.LineHeight(1.4), style.TextColor(p.mute), style.Padding(space2, phoneX, space2, phoneX))
+			}).Style(style.FontSize(phoneTextMeta), style.LineHeight(leadText), style.TextColor(p.mute), style.Padding(space2, phoneX, space2, phoneX))
 			ui.Show(func() bool { return !imported() && !sortingNow() }, func() {
 				ui.Column().Style(style.Padding(0, space2)).Children(func() { u.devItem(p) })
 			})
@@ -82,7 +82,17 @@ func (u *UI) routesPhoneList(p *pal) {
 				rid := r.ID
 				ui.Column().Children(func() {
 					ui.Show(func() bool { rs := rest(); return len(rs) > 0 && rs[0].ID != rid }, func() { phoneRule(p) })
-					u.routesPhoneRow(p, rid, sortingNow)
+					ui.DynamicOn(func() bool { return routes.Movable(rid) && !imported() }, func(movable bool) {
+						var drag any
+						if movable {
+							drag = groupDrag(rid)
+						}
+						phoneSorts(p, "sorts:"+rid, drag, func(b ui.Element) func() { return u.sortsGroup(p, b, rid) }, func() {
+							if !sorting.Peek() {
+								u.routesPhoneOpen(rid)
+							}
+						}, func() { u.routesPhoneRow(p, rid, sortingNow) })
+					})
 				})
 			})
 			ui.DynamicOn(func() string {
@@ -96,10 +106,7 @@ func (u *UI) routesPhoneList(p *pal) {
 					return
 				}
 				ui.Column().Style(style.Padding(space2, 0, 0, 0)).Children(func() {
-					u.restLine(p, ui.Untrack(func() RouteView {
-						_, rv, _ := u.matchOrder()
-						return rv
-					}), false)
+					u.restLine(p, false)
 				})
 				u.routesPhoneRow(p, other, func() bool { return false })
 			})
@@ -283,13 +290,13 @@ func (u *UI) routesPhoneRow(p *pal, rid string, sorting func() bool) {
 					swatch(f.col, 10).Style(style.NoShrink(true))
 					ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
 						ui.Row().Style(style.Gap(5), style.Align(style.Center), style.MinWidth(0)).Children(func() {
-							ui.Text(f.name).Style(style.FontSize(16), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+							ui.Text(f.name).Style(style.FontSize(phoneTextRow), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
 							if f.locked {
 								lockMark(p, func() RouteView { return u.route(rid) }, 12)
 							}
-							ui.Text("›").Style(style.FontSize(15), style.TextColor(p.faint), style.NoShrink(true))
+							ui.Text("›").Style(style.FontSize(phoneTextBody), style.TextColor(p.faint), style.NoShrink(true))
 						})
-						ui.Text(f.line).Style(style.FontSize(13), style.TextColor(f.lineCol), style.SingleLine(true), style.Ellipsis("…"))
+						ui.Text(f.line).Style(style.FontSize(phoneTextMeta), style.TextColor(f.lineCol), style.SingleLine(true), style.Ellipsis("…"))
 					})
 				})
 				u.routesPhoneExitBtn(p, "exit:"+rid, f.name, f.exitWord, f.flag, f.delay, f.exitCol, f.delayCol, f.failed, f.busy, func() {
@@ -310,19 +317,19 @@ func (u *UI) routesPhoneRow(p *pal, rid string, sorting func() bool) {
 			swatch(f.col, 10).Style(style.NoShrink(true))
 			ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
 				ui.Row().Style(style.Gap(6), style.Align(style.Center), style.MinWidth(0)).Children(func() {
-					ui.Text(f.name).Style(style.FontSize(16), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+					ui.Text(f.name).Style(style.FontSize(phoneTextRow), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
 					if f.locked {
 						lockMark(p, func() RouteView { return u.route(rid) }, 12)
 					}
 				})
-				ui.Text(f.line).Style(style.FontSize(13), style.TextColor(f.lineCol), style.SingleLine(true), style.Ellipsis("…"))
+				ui.Text(f.line).Style(style.FontSize(phoneTextMeta), style.TextColor(f.lineCol), style.SingleLine(true), style.Ellipsis("…"))
 			})
 			if f.sorting {
 				u.routesPhoneMove(p, "up:"+rid, "↑", i18n.T("上移", "Move up"), f.up != "", func() { u.routesPhoneMoveTo(rid, f.up) })
 				u.routesPhoneMove(p, "down:"+rid, "↓", i18n.T("下移", "Move down"), f.down != "", func() { u.routesPhoneMoveTo(rid, f.down) })
 				return
 			}
-			ui.Text(f.delay).Style(style.FontSize(14), style.FontFeatures("tnum"), style.TextColor(f.delayCol), style.NoWrap(true), style.NoShrink(true))
+			ui.Text(f.delay).Style(style.FontSize(phoneTextNote), style.FontFeatures("tnum"), style.TextColor(f.delayCol), style.NoWrap(true), style.NoShrink(true))
 			phoneChevron(p.faint, false)
 		})
 	})
@@ -366,10 +373,10 @@ func (u *UI) routesPhoneInnerRow(p *pal, name string) {
 					swatch(f.col, 10).Style(style.NoShrink(true))
 					ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
 						ui.Row().Style(style.Gap(5), style.Align(style.Center), style.MinWidth(0)).Children(func() {
-							ui.Text(name).Style(style.FontSize(16), style.FontWeight(500), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
-							ui.Text("›").Style(style.FontSize(15), style.TextColor(p.faint), style.NoShrink(true))
+							ui.Text(name).Style(style.FontSize(phoneTextRow), style.FontWeight(500), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+							ui.Text("›").Style(style.FontSize(phoneTextBody), style.TextColor(p.faint), style.NoShrink(true))
 						})
-						ui.Text(f.kind).Style(style.FontSize(13), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
+						ui.Text(f.kind).Style(style.FontSize(phoneTextMeta), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
 					})
 				})
 				u.routesPhoneExitBtn(p, "inner-exit:"+name, name, f.word, f.flag, "", p.ink, p.mute, false, f.busy, func() {
@@ -381,8 +388,8 @@ func (u *UI) routesPhoneInnerRow(p *pal, name string) {
 		phoneRow(p).Key("inner:" + name).Style(style.Width(style.Fill)).Label(name).OnClick(func() { u.routesPhoneOpen("g:" + name) }).Children(func() {
 			swatch(f.col, 10).Style(style.NoShrink(true))
 			ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
-				ui.Text(name).Style(style.FontSize(16), style.FontWeight(500), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
-				ui.Text(f.kind + " · " + f.word).Style(style.FontSize(13), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
+				ui.Text(name).Style(style.FontSize(phoneTextRow), style.FontWeight(500), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
+				ui.Text(f.kind+" · "+f.word).Style(style.FontSize(phoneTextMeta), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
 			})
 			phoneChevron(p.faint, false)
 		})
@@ -395,7 +402,7 @@ func (u *UI) routesPhoneInnerRow(p *pal, name string) {
 func (u *UI) routesPhoneExitBtn(p *pal, key, groupName, exitWord, flag, delay string, exitCol, delayCol style.Color, failed, busy bool, onClick func()) {
 	b := ui.ButtonBase().Key(key).Style(style.Direction(style.Horizontal), style.MinHeight(phoneTap), style.MaxWidth(176), style.NoShrink(true),
 		style.Padding(6, 10, 6, 10), style.Gap(6), style.Align(style.Center),
-		style.Radius(p.r(10)), style.Background(p.hair2), style.BorderWidth(1), style.BorderColor(p.hair),
+		style.Radius(p.r(radiusCard)), style.Background(p.hair2), style.BorderWidth(1), style.BorderColor(p.hair),
 		style.Pressed(style.Background(p.hair))).
 		Label(fmt.Sprintf(i18n.T("换「%s」的节点", "Change %s's node"), groupName)).
 		OnClick(onClick)
@@ -405,13 +412,13 @@ func (u *UI) routesPhoneExitBtn(p *pal, key, groupName, exitWord, flag, delay st
 				if flag != "" {
 					flagBadge(p, flag, 12)
 				}
-				shimmer(ui.Text(exitWord).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(exitCol), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)), busy, p)
+				shimmer(ui.Text(exitWord).Style(style.FontSize(phoneTextMeta), style.FontWeight(600), style.TextColor(exitCol), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)), busy, p)
 			})
 			if delay != "" {
 				if failed {
 					failTag(p, delay, 10.5)
 				} else {
-					ui.Text(delay).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(delayCol), style.NoWrap(true))
+					ui.Text(delay).Style(style.FontSize(phoneTextLabel), style.FontFeatures("tnum"), style.TextColor(delayCol), style.NoWrap(true))
 				}
 			}
 		})
@@ -557,8 +564,8 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 							return i18n.T("切换节点", "Switch node")
 						}
 						return fmt.Sprintf(i18n.T("换「%s」的节点", "Change %s's node"), title)
-					}).Style(style.FontSize(17), style.FontWeight(650), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.Basis(0), style.MinWidth(0))
-					ui.ButtonBase().Key("quick-detail").Style(style.MinHeight(phoneTap), style.Padding(0, space2), style.Margin(-8, -space2, -8, 0), style.Align(style.Center), style.Justify(style.Center), style.Radius(p.r(8)), style.NoShrink(true),
+					}).Style(style.FontSize(phoneTextHead), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.Basis(0), style.MinWidth(0))
+					ui.ButtonBase().Key("quick-detail").Style(style.MinHeight(phoneTap), style.Padding(0, space2), style.Margin(-8, -space2, -8, 0), style.Align(style.Center), style.Justify(style.Center), style.Radius(p.r(radiusBox)), style.NoShrink(true),
 						style.Pressed(style.Background(p.hair2))).
 						Label(i18n.T("策略与规则", "Strategy & rules")).
 						OnClick(func() {
@@ -568,7 +575,7 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 								u.routesPhoneOpen(t)
 							}
 						}).Children(func() {
-						ui.Text(i18n.T("策略与规则", "Strategy & rules") + " ›").Style(style.FontSize(13), style.FontWeight(600), style.TextColor(p.accLine()), style.NoWrap(true))
+						ui.Text(i18n.T("策略与规则", "Strategy & rules")+" ›").Style(style.FontSize(phoneTextMeta), style.FontWeight(600), style.TextColor(p.accLine()), style.NoWrap(true))
 					})
 				})
 
@@ -586,12 +593,12 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 									}
 									query.Set("")
 									return true
-								}).Key("quick-q").Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(4, 4), style.FontSize(14), style.TextColor(p.ink)).
+								}).Key("quick-q").Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(4, 4), style.FontSize(phoneTextNote), style.TextColor(p.ink)).
 								FocusRing(false).Label(i18n.T("搜索节点", "Search nodes"))
 							ui.Show(func() bool { return query.Get() != "" }, func() {
 								ui.ButtonBase().Key("quick-q-clear").Style(style.MinWidth(32), style.AlignSelf(style.Stretch), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).
 									Label(i18n.T("清除搜索", "Clear the search")).OnClick(func() { query.Set("") }).Children(func() {
-									ui.Text("×").Style(style.FontSize(15), style.TextColor(p.mute))
+									ui.Text("×").Style(style.FontSize(phoneTextBody), style.TextColor(p.mute))
 								})
 							})
 						})
@@ -738,7 +745,7 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 				ui.List(rows, func(it phoneQuickNodeRow) string { return it.key }, func(it phoneQuickNodeRow, _ ui.ListRow) {
 					switch it.kind {
 					case "empty":
-						ui.Text(i18n.T("没有符合条件的节点", "No nodes match")).Key("\x00empty").Style(style.FontSize(14), style.TextColor(p.mute), style.Padding(space4, phoneX))
+						ui.Text(i18n.T("没有符合条件的节点", "No nodes match")).Key("\x00empty").Style(style.FontSize(phoneTextNote), style.TextColor(p.mute), style.Padding(space4, phoneX))
 					case "auto":
 						phoneRow(p).Key(it.key).Style(style.Width(style.Fill), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0)).
 							Role(ui.RoleRadio).Checked(it.chosen).Label(it.label).
@@ -750,12 +757,12 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 								}
 							}).Children(func() {
 							ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
-								ui.Text(it.label).Style(style.FontSize(15), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
-								ui.Text(it.sub).Style(style.FontSize(12.5), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
+								ui.Text(it.label).Style(style.FontSize(phoneTextBody), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
+								ui.Text(it.sub).Style(style.FontSize(phoneTextMeta), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
 							})
 							ui.Row().Style(style.Width(18), style.NoShrink(true), style.Justify(style.Center)).Children(func() {
 								if it.chosen {
-									ui.Text("✓").Style(style.FontSize(16), style.FontWeight(700), style.TextColor(p.accLine()))
+									ui.Text("✓").Style(style.FontSize(phoneTextRow), style.FontWeight(600), style.TextColor(p.accLine()))
 								}
 							})
 						})
@@ -769,8 +776,8 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 									return
 								}
 								type resolved struct {
-									g          GroupView
-									isImp, ok  bool
+									g         GroupView
+									isImp, ok bool
 								}
 								res := ui.Untrack(func() resolved {
 									_, g, isImp, ok := resolve(t)
@@ -788,19 +795,19 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 								if it.chosen {
 									fw = 600
 								}
-								ui.Text(it.label).Style(style.FontSize(15), style.FontWeight(fw), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
+								ui.Text(it.label).Style(style.FontSize(phoneTextBody), style.FontWeight(fw), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
 								if it.sub != "" {
-									ui.Text(it.sub).Style(style.FontSize(12), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
+									ui.Text(it.sub).Style(style.FontSize(phoneTextLabel), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
 								}
 							})
 							if it.timedOut {
-								failTag(p, it.delay, 11)
+								failTag(p, it.delay, phoneTextLabel)
 							} else if it.delay != "" {
-								ui.Text(it.delay).Style(style.FontSize(13), style.FontFeatures("tnum"), style.TextColor(delayColor(p, it.delayMs, it.tested)), style.NoWrap(true), style.NoShrink(true))
+								ui.Text(it.delay).Style(style.FontSize(phoneTextMeta), style.FontFeatures("tnum"), style.TextColor(delayColor(p, it.delayMs, it.tested)), style.NoWrap(true), style.NoShrink(true))
 							}
 							ui.Row().Style(style.Width(18), style.NoShrink(true), style.Justify(style.Center)).Children(func() {
 								if it.chosen {
-									ui.Text("✓").Style(style.FontSize(16), style.FontWeight(700), style.TextColor(p.accLine()))
+									ui.Text("✓").Style(style.FontSize(phoneTextRow), style.FontWeight(600), style.TextColor(p.accLine()))
 								}
 							})
 						})
@@ -821,22 +828,22 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 								if it.chosen || it.current {
 									fw = 600
 								}
-								ui.Text(it.label).Style(style.FontSize(15), style.FontWeight(fw), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
+								ui.Text(it.label).Style(style.FontSize(phoneTextBody), style.FontWeight(fw), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"))
 								if it.sub != "" {
-									ui.Text(it.sub).Style(style.FontSize(12), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
+									ui.Text(it.sub).Style(style.FontSize(phoneTextLabel), style.TextColor(p.mute), style.SingleLine(true), style.Ellipsis("…"))
 								}
 							})
 							if it.timedOut {
-								failTag(p, it.delay, 11)
+								failTag(p, it.delay, phoneTextLabel)
 							} else {
-								ui.Text(it.delay).Style(style.FontSize(13), style.FontFeatures("tnum"), style.TextColor(delayColor(p, it.delayMs, it.tested)), style.NoWrap(true), style.NoShrink(true))
+								ui.Text(it.delay).Style(style.FontSize(phoneTextMeta), style.FontFeatures("tnum"), style.TextColor(delayColor(p, it.delayMs, it.tested)), style.NoWrap(true), style.NoShrink(true))
 							}
 							ui.Row().Style(style.Width(18), style.NoShrink(true), style.Justify(style.Center)).Children(func() {
 								switch {
 								case it.chosen:
-									ui.Text("✓").Style(style.FontSize(16), style.FontWeight(700), style.TextColor(p.accLine()))
+									ui.Text("✓").Style(style.FontSize(phoneTextRow), style.FontWeight(600), style.TextColor(p.accLine()))
 								case it.current:
-									ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(p.ink))
+									ui.Box().Style(style.Width(6), style.Height(6), style.Radius(radiusPill), style.Background(p.ink))
 								}
 							})
 						})
@@ -849,7 +856,7 @@ func (u *UI) phoneRouteNodeSheet(p *pal) {
 
 // routesPhoneMove 是排序时的 ↑ 或 ↓：44×44；on 为 false 时变灰、按不动。
 func (u *UI) routesPhoneMove(p *pal, key, mark, label string, on bool, move func()) {
-	b := ui.ButtonBase().Key(key).Style(style.Width(phoneTap), style.Height(phoneTap), style.NoShrink(true), style.Justify(style.Center), style.Align(style.Center), style.Radius(p.r(10)), style.BorderWidth(1), style.BorderColor(p.hair)).Label(label).Disabled(!on)
+	b := ui.ButtonBase().Key(key).Style(style.Width(phoneTap), style.Height(phoneTap), style.NoShrink(true), style.Justify(style.Center), style.Align(style.Center), style.Radius(p.r(radiusCard)), style.BorderWidth(1), style.BorderColor(p.hair)).Label(label).Disabled(!on)
 	col := p.ink
 	if on {
 		b.Style(style.Pressed(style.Background(p.hair2)))
@@ -862,7 +869,7 @@ func (u *UI) routesPhoneMove(p *pal, key, mark, label string, on bool, move func
 			move()
 		}
 	}).Children(func() {
-		ui.Text(mark).Style(style.FontSize(18), style.FontWeight(600), style.TextColor(col))
+		ui.Text(mark).Style(style.FontSize(phoneTextHead), style.FontWeight(600), style.TextColor(col))
 	})
 }
 
@@ -887,7 +894,7 @@ func (u *UI) routesPhoneTitle(rid string) string {
 }
 
 // routesPhoneDetail 是一个路由组的详情：桌面右边那一栏（策略、规则两个
-// 标签），整屏宽，可以直接嵌进别的页面（首页「分组策略」展开态）。
+// 标签），整屏宽，可以直接嵌进别的页面（首页「路由组」展开态）。
 // 它画的是 u.home.sub 那一组的编辑状态：嵌进去之前先 u.openGroup(rid)
 // （ 换了组才调，每次都调会清掉编辑中的东西）。它按组的种类（只被
 // 别的组用的、已删除的、路由组）和窗口的宽重建。
@@ -911,7 +918,7 @@ func (u *UI) routesPhoneDetail(p *pal, rid string) {
 			g, _ := innerGroup(u.innerGroups(), rid)
 			ui.ScrollView().Key("inner:"+g.Name).Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Padding(0, phoneX, space5, phoneX)).Children(func() { u.importedGroupDetail(p, g) })
 		case "gone":
-			ui.Text(i18n.T("这个路由组已经删除。", "This route group is gone.")).Style(style.FontSize(15), style.TextColor(p.mute), style.Padding(space4, phoneX))
+			ui.Text(i18n.T("这个路由组已经删除。", "This route group is gone.")).Style(style.FontSize(phoneTextBody), style.TextColor(p.mute), style.Padding(space4, phoneX))
 		default:
 			ui.Column().Key("detail").Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Background(p.sheet)).Children(func() {
 				u.routeDetail(p, rid, nil, v.w)
@@ -960,7 +967,7 @@ func (u *UI) servicesHeadPhone(p *pal, rid string) {
 		h := now.Get()
 		pulls := h.pulls
 		ui.Column().Style(style.Gap(8), style.Padding(4, 0, 10, 0)).Children(func() {
-			ui.Textf(i18n.T("服务 · %d", "Services · %d"), h.n).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(p.mute), style.NoWrap(true))
+			ui.Textf(i18n.T("服务 · %d", "Services · %d"), h.n).Style(style.FontSize(phoneTextMeta), style.FontWeight(600), style.TextColor(p.mute), style.NoWrap(true))
 			if routes.Pointless(rid) { // nothing put here would change anything
 				return
 			}
@@ -992,9 +999,9 @@ func (u *UI) servicesHeadPhone(p *pal, rid string) {
 							open.Set(false)
 							u.pullService(rid, id)
 						}).Children(func() {
-							ui.Text(title).Style(style.FontSize(15), style.FontWeight(500), style.TextColor(p.ink), style.Grow(1), style.Basis(0), style.MinWidth(0), style.MaxLines(2), style.Ellipsis("…"))
+							ui.Text(title).Style(style.FontSize(phoneTextBody), style.FontWeight(500), style.TextColor(p.ink), style.Grow(1), style.Basis(0), style.MinWidth(0), style.MaxLines(2), style.Ellipsis("…"))
 							if len(pulls) == 1 {
-								ui.Text(g.group).Style(style.FontSize(13), style.TextColor(p.mute), style.NoWrap(true), style.Shrink(1), style.MaxWidth(150), style.Ellipsis("…"))
+								ui.Text(g.group).Style(style.FontSize(phoneTextMeta), style.TextColor(p.mute), style.NoWrap(true), style.Shrink(1), style.MaxWidth(150), style.Ellipsis("…"))
 							}
 						})
 					}
@@ -1021,11 +1028,11 @@ func (u *UI) groupRenamePhone(p *pal, all []routes.Route, g routes.Route) {
 		return []float32{phoneSheetDetent(p, c.Size().Get(), c.SafeArea().Get(), title, "", 120)}
 	}
 	mobile.Sheet(open, mobile.SheetOptions{DetentsFunc: detents, Background: p.sheet, Label: title}, func() {
-		p.word(title).Style(style.FontSize(17), style.FontWeight(650), style.TextColor(p.ink), style.Padding(4, phoneX, space2, phoneX), style.NoShrink(true))
+		p.word(title).Style(style.FontSize(phoneTextHead), style.FontWeight(600), style.TextColor(p.ink), style.Padding(4, phoneX, space2, phoneX), style.NoShrink(true))
 		ui.ScrollView().Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Padding(4, phoneX, space5, phoneX), style.Gap(8)).Children(func() {
 			ui.Row().Style(style.Gap(10), style.Align(style.Center), style.MinHeight(phoneTap), style.Padding(0, 8)).Children(func() {
 				swatch(p.routeColor(g.ID), 12).Style(style.NoShrink(true))
-				u.groupName(p, all, g, 17).Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
+				u.groupName(p, all, g, phoneTextHead).Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
 			})
 			// What is wrong with the name typed.
 			ui.Text(func() string {
@@ -1033,7 +1040,7 @@ func (u *UI) groupRenamePhone(p *pal, all []routes.Route, g routes.Route) {
 					return st.nameErr.Get()
 				}
 				return ""
-			}).Style(style.FontSize(13), style.TextColor(p.signal))
+			}).Style(style.FontSize(phoneTextMeta), style.TextColor(p.signal))
 			ui.Row().Children(func() {
 				ui.Spacer()
 				phoneBtn(p, i18n.T("完成", "Done"), true).Key("rename-done").OnClick(func() { open.Set(false) })
@@ -1068,7 +1075,7 @@ func (u *UI) devItem(p *pal) {
 		if v.empty {
 			return
 		}
-		b := ui.ButtonBase().Key("devnets:").Style(style.Direction(style.Vertical), style.Gap(2), style.Padding(8, 10), style.Radius(p.r(8)), style.Align(style.Stretch),
+		b := ui.ButtonBase().Key("devnets:").Style(style.Direction(style.Vertical), style.Gap(2), style.Padding(8, 10), style.Radius(p.r(radiusBox)), style.Align(style.Stretch),
 			style.Hover(style.Background(p.hover)))
 		b.Tooltip(i18n.T("在设置的「开发者网络」里查看和调整", "See and change it under Developer networks in Settings")).OnClick(u.openDevnet).Children(func() {
 			ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -1076,15 +1083,15 @@ func (u *UI) devItem(p *pal) {
 				ui.Row().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
 					// The board's row's name flies here.
 					u.share(routeNameMatch{"devnets"}, "route:devnets", func() ui.Element {
-						return ui.Text(i18n.T("开发者网络", "Developer networks")).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+						return ui.Text(i18n.T("开发者网络", "Developer networks")).Style(style.FontSize(phoneTextMeta), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
 					})
 				})
-				u.slideIn(ui.Text("›").Style(style.FontSize(13), style.TextColor(p.mute), style.NoShrink(true)), fromRight)
+				u.slideIn(ui.Text("›").Style(style.FontSize(phoneTextMeta), style.TextColor(p.mute), style.NoShrink(true)), fromRight)
 			})
-			u.slideIn(ui.Text(v.line).Style(style.FontSize(11.5), style.TextColor(p.mute), style.SingleLine(true), style.Margin(0, 0, 0, 17)), fromLeft)
+			u.slideIn(ui.Text(v.line).Style(style.FontSize(phoneTextLabel), style.TextColor(p.mute), style.SingleLine(true), style.Margin(0, 0, 0, 17)), fromLeft)
 			if v.ahead > 0 {
 				u.slideIn(ui.Textf(i18n.T("你的 %d 条规则在这些网络里，排在它前面", "%d of your rules are inside them and go before it"), v.ahead).
-					Style(style.FontSize(11.5), style.TextColor(p.ink2), style.SingleLine(true), style.Margin(0, 0, 0, 17)), fromLeft)
+					Style(style.FontSize(phoneTextLabel), style.TextColor(p.ink2), style.SingleLine(true), style.Margin(0, 0, 0, 17)), fromLeft)
 			}
 		})
 	})

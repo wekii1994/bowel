@@ -1,14 +1,17 @@
 package main
 
 // The exit map: an arc from 你 to the exit of each route, thicker for
-// more traffic, with dots travelling along it. The view fits whatever
+// more traffic, with comets coming back along it as it downloads (mapFlow).
+// The view fits whatever
 // places are known (you may be anywhere), wrapping longitudes around you
 // so that arcs take the short way. Arc ends, widths and opacities ease to
 // their targets, so switching a node slides its arc to the new city.
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
@@ -137,29 +140,98 @@ var land = func() func(row, col int) bool {
 	}
 }()
 
-// mapFlowPeriod is how long, in milliseconds, a comet takes along its arc.
-const mapFlowPeriod = 3400
+// mapFlow is the comets on a route's arc, which come from its exit to you:
+// more of them the faster it downloads, each quicker the shorter its
+// node's delay, and none while nothing comes. They are moved a frame at a
+// time, so that a new rate or delay never makes one jump.
+type mapFlow struct {
+	at    time.Time // the frame they were last moved in
+	due   float32   // the next comet, which sets out at 1
+	along []float32 // how far each has come, 0–1, the first out first
+}
 
-// landDots calls dot at every pitch DIPs of r where there is land: the
+// flowLeast is the least download rate, in bytes a second, that shows:
+// below it are keep-alives.
+const flowLeast = 1 << 10
+
+// flowDensity is how many comets are on an arc at once, on average, at a
+// download rate: one at about 25 KB/s, and .8 more each time it is ten
+// times as fast, up to most.
+func flowDensity(rate int64, most float32) float32 {
+	if rate < flowLeast {
+		return 0
+	}
+	n := 1 + .8*float32(math.Log10(float64(rate)/25e3))
+	return min(max(n, .6), most)
+}
+
+// flowPeriod is how long a comet takes along an arc whose node answers in
+// delay ms, 0 where that is not known.
+func flowPeriod(delay int) time.Duration {
+	if delay <= 0 {
+		return 3400 * time.Millisecond
+	}
+	return time.Duration(max(1700, min(1400+9*delay, 5200))) * time.Millisecond
+}
+
+// newMapFlow is a flow as if it had been going at density for a while, the
+// first comet off by a part of the way between two.
+func newMapFlow(density, off float32) *mapFlow {
+	f := &mapFlow{due: 1}
+	if density > 0 {
+		f.due = frac(off)
+		for t := f.due / density; t < 1; t += 1 / density {
+			f.along = append(f.along, t)
+		}
+		slices.Reverse(f.along)
+	}
+	return f
+}
+
+// step moves the comets to now.
+func (f *mapFlow) step(now time.Time, density float32, period time.Duration) {
+	dt := now.Sub(f.at)
+	first := f.at.IsZero()
+	f.at = now
+	if first || dt <= 0 || dt > 250*time.Millisecond { // a map not shown for a while goes on from there
+		return
+	}
+	d := float32(dt) / float32(period)
+	for i := range f.along {
+		f.along[i] += d
+	}
+	f.along = slices.DeleteFunc(f.along, func(t float32) bool { return t >= 1 })
+	if density <= 0 {
+		f.due = 1 // the next sets out as soon as something comes
+		return
+	}
+	if f.due += d * density; f.due >= 1 {
+		f.due = frac(f.due)
+		f.along = append(f.along, 0)
+	}
+}
+
+// landDots calls dot at every pitch DIPs of area, a part of the map shown
+// in r or beyond it, where there is land: the
 // same density however far the map is zoomed, a sketch of where the
 // places are, not a chart of the coasts. One dot is at (ax, ay), where a
 // place on the map is drawn, so that they move with it as the map pans;
 // as it zooms, the dots stay put around that place rather than slide past
 // it, as a lattice anchored far away (at 0°, 0°) would.
-func landDots(pr projection, r ui.Rect, pitch, ax0, ay0 float32, dot func(x, y float32)) {
+func landDots(pr projection, r, area ui.Rect, pitch, ax0, ay0 float32, dot func(x, y float32)) {
 	pxLon := float64(r.W*pr.spanOr1()) / (pr.lon1 - pr.lon0)
 	pxLat := float64(r.H) / (pr.lat1 - pr.lat0)
 	p := float64(pitch)
 	ax, ay := float64(ax0), float64(ay0)
-	x0 := ax + math.Ceil((float64(r.X)-ax)/p)*p
-	y0 := ay + math.Ceil((float64(r.Y)-ay)/p)*p
-	for y := y0; y < float64(r.Y+r.H); y += p {
+	x0 := ax + math.Ceil((float64(area.X)-ax)/p)*p
+	y0 := ay + math.Ceil((float64(area.Y)-ay)/p)*p
+	for y := y0; y < float64(area.Y+area.H); y += p {
 		lat := pr.lat1 - (y-float64(r.Y))/pxLat
 		if lat <= -90 || lat >= 90 {
 			continue
 		}
 		row := int((90 - lat) / landStep)
-		for x := x0; x < float64(r.X+r.W); x += p {
+		for x := x0; x < float64(area.X+area.W); x += p {
 			lon := pr.lon0 + (x-float64(r.X))/pxLon
 			if land(row, int(math.Floor((lon+180)/landStep))) {
 				dot(float32(x), float32(y))
@@ -305,15 +377,100 @@ const mapPitch = 7
 // mapArc is a route's arc on the map, as the snapshot has it.
 type mapArc struct {
 	route string
+	delay int // ms, 0 where it is not known
 	node  NodeView
 	place *Place
 	share float64
 	live  bool
+	// dim: another group is shown alone (homeUI.focus).
+	dim bool
+	// Groups that leave at one place share a line to it: end is the place's
+	// key, sum all their shares, and rank the group's among them, the
+	// busiest first (0), which the line is in the color of. The others show
+	// as the dots that go along it.
+	end  string
+	sum  float64
+	rank int
+}
+
+// mapFlows is how many groups' dots go along one line, the busiest.
+const mapFlows = 3
+
+// mapEnd is the key of the place node n's line ends at: nodes not located
+// end together.
+func mapEnd(n NodeView) string {
+	if n.Where.Place == nil {
+		return ""
+	}
+	return n.Where.Place.Country + "/" + n.Where.Place.City
+}
+
+// shareEnds works out what the arcs to each place share.
+func shareEnds(arcs []mapArc) {
+	ends := map[string][]int{}
+	for i := range arcs {
+		a := &arcs[i]
+		a.end = mapEnd(a.node)
+		ends[a.end] = append(ends[a.end], i)
+	}
+	for _, at := range ends {
+		slices.SortStableFunc(at, func(i, j int) int {
+			if arcs[i].dim != arcs[j].dim { // the one shown alone
+				if arcs[j].dim {
+					return -1
+				}
+				return 1
+			}
+			if arcs[i].live != arcs[j].live {
+				if arcs[i].live {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(arcs[j].share, arcs[i].share)
+		})
+		sum := 0.0
+		for _, i := range at {
+			if arcs[i].live {
+				sum += arcs[i].share
+			}
+		}
+		for rank, i := range at {
+			arcs[i].sum, arcs[i].rank = min(sum, 1), rank
+		}
+	}
+}
+
+// mapLineW is how thick the line of a share of the traffic is: a hairline
+// still, 1.2 to 4 DIPs.
+func mapLineW(share float64) float32 { return 1.2 + float32(share)*2.8 }
+
+// mapExit is a node on the expanded map's list, with the groups that
+// leave through it.
+type mapExit struct {
+	node   string
+	end    string
+	routes []string
+}
+
+// mapExits are the nodes of arcs, each once.
+func mapExits(arcs []mapArc) []mapExit {
+	var out []mapExit
+	for _, a := range arcs {
+		i := slices.IndexFunc(out, func(e mapExit) bool { return e.node == a.node.Name })
+		if i < 0 {
+			i = len(out)
+			out = append(out, mapExit{node: a.node.Name, end: a.end})
+		}
+		out[i].routes = append(out[i].routes, a.route)
+	}
+	return out
 }
 
 // mapArcs are the arcs of the routes that leave through a node.
 func (u *UI) mapArcs(phone bool) []mapArc {
 	var arcs []mapArc
+	one := u.focused()
 	for _, r := range u.snap.Get().Routes {
 		if r.Direct {
 			continue
@@ -322,8 +479,17 @@ func (u *UI) mapArcs(phone bool) []mapArc {
 		if !ok {
 			continue
 		}
-		arcs = append(arcs, mapArc{route: r.ID, node: n.On(r.ID), place: n.Where.Place, share: r.Share, live: u.active(r.ID) || phone && u.inMode(r.ID)})
+		if sn := u.snap.Get(); u.hasRoutesTab() && sn.Mode != "rule" && !u.active(r.ID) {
+			continue // 总控 marks only where traffic goes
+		}
+		n = n.On(r.ID)
+		delay := 0
+		if n.Tested && n.Delay > 0 {
+			delay = n.Delay
+		}
+		arcs = append(arcs, mapArc{route: r.ID, delay: delay, node: n, place: n.Where.Place, share: r.Share, live: u.active(r.ID) || phone && u.inMode(r.ID), dim: one != "" && one != r.ID})
 	}
+	shareEnds(arcs)
 	return arcs
 }
 
@@ -358,31 +524,34 @@ func fitMap(places []*Place, around float64, v string, box ui.Rect, legendW floa
 	// The stats take the top 44 DIPs of a cell's map, and the legend's
 	// last line the bottom 24: a short one zooms out until the places, and
 	// their labels, sit between them.
-	if v != "expanded" && box.W >= 300 && box.H >= 170 && len(places) > 0 {
+	if v != "expanded" && box.W >= 300 && box.H >= 170 {
+		fitted = fitBetween(fitted, places, box, 44, 24)
+	}
+	return fitted, span
+}
+
+// fitBetween zooms fitted, the view of places in box, out until they sit
+// below its top DIPs and above its bottom ones.
+func fitBetween(fitted projection, places []*Place, box ui.Rect, top, bottom float32) projection {
+	if len(places) > 0 {
 		north, south := places[0].Lat, places[0].Lat
 		for _, pl := range places {
 			north, south = math.Max(north, pl.Lat), math.Min(south, pl.Lat)
 		}
-		g := float64(44 / box.H)
+		g := float64(top / box.H)
 		if lat1 := (north - g*fitted.lat0) / (1 - g); lat1 > fitted.lat1 {
 			grow := (fitted.lon1 - fitted.lon0) * ((lat1-fitted.lat0)/(fitted.lat1-fitted.lat0) - 1) / 2
 			fitted.lat1 = lat1
 			fitted.lon0, fitted.lon1 = fitted.lon0-grow, fitted.lon1+grow
 		}
-		g = float64(24 / box.H)
+		g = float64(bottom / box.H)
 		if lat0 := (south - g*fitted.lat1) / (1 - g); lat0 < fitted.lat0 {
 			grow := (fitted.lon1 - fitted.lon0) * ((fitted.lat1-lat0)/(fitted.lat1-fitted.lat0) - 1) / 2
 			fitted.lat0 = lat0
 			fitted.lon0, fitted.lon1 = fitted.lon0-grow, fitted.lon1+grow
 		}
 	}
-	return fitted, span
-}
-
-// mapCard is what a route's card on the expanded map shows.
-type mapCard struct {
-	node  NodeView
-	route string
+	return fitted
 }
 
 // mapCell is the map in a cell of view v, box as the board built it; the
@@ -411,16 +580,24 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 	// side is left out, the exit's first, then 你's, then the others'.
 	strip := phone && v == "normal"
 	bare := small && !strip // marks with no names, but the exit's
-	// What the map is drawn on: the cell's paper, or the sheet it opens to.
+	// What the map is drawn on, open or not, and the night over it.
 	ground := p.paper
-	if expanded {
-		ground = p.sheet
-	}
-	// plate lays a name on a patch of that ground, so the land's dots and
-	// the lines do not run through its letters.
-	plate := func(s ui.Span) ui.Span {
-		s.Style = style.Of(s.Style, style.Background(ground.Alpha(.86)), style.Radius(p.r(3)), style.Padding(1, 3))
+	control := u.home.layout().control
+	shade := &mapShade{}
+	// plate lays a name on a patch of that ground as it is at (x, y), so
+	// the land's dots and the lines do not run through its letters.
+	plate := func(s ui.Span, x, y float32) ui.Span {
+		s.Style = style.Of(s.Style, style.Background(shade.over(ground, x, y).Alpha(.86)), style.Radius(p.r(radiusTag)), style.Padding(1, 3))
 		return s
+	}
+	// Under the title bar, the map goes on behind it (mapHeadView).
+	bar := c.TitleBar()
+	frame := func(r ui.Rect) mapFrame {
+		f := mapFrame{Rect: r, left: box.X < .5}
+		if h := u.home.board; !phone && h != nil && u.mapUnderBar(h.Peek()) {
+			f.above = max(bar.Peek().Height, 50)
+		}
+		return f
 	}
 
 	arcs := ui.NewMemoFunc(func() []mapArc { return u.mapArcs(phone) }, func(a, b []mapArc) bool { return reflect.DeepEqual(a, b) })
@@ -436,6 +613,7 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		landEl.Repaint()
 		staticEl.Repaint()
 		motionEl.Repaint()
+		h.head.repaint()
 	}
 
 	// The model, worked out again as the snapshot, the view or the legend
@@ -461,15 +639,27 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 			}
 		}
 		var legendW float32
-		if !expanded {
+		if !expanded && !control { // 总控's legend is along the bottom
 			legendW = h.legendW.Get()
 		}
-		m.fitted, m.span = fitMap(places, m.around, v, box, legendW)
+		if control && !expanded {
+			// Between the caption and the legend.
+			m.fitted, m.span = fitBetween(fit(places, m.around, float64(box.W/max(box.H, 1))), places, box, 46, 34), 1
+			m.fitted.span = 1
+		} else {
+			m.fitted, m.span = fitMap(places, m.around, v, box, legendW)
+		}
 		m.target = m.fitted
 		if expanded {
 			m.target = m.fitted.view(h.mapView.Get())
 		}
 		m.exit, m.exitOK = u.exitNode()
+		if control {
+			if n, ok := u.node(u.route(u.heroRoute()).Node); ok && !u.route(u.heroRoute()).Direct {
+				m.exit, m.exitOK = n, true
+			}
+		}
+		h.mapFocus.Get()
 		ui.Untrack(func() bool { u.easeMap(v, m); return true })
 		repaintAll()
 	})
@@ -490,24 +680,45 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		return true
 	}
 	ui.Watch(shown, func(bool, bool) { repaintAll() })
+	// The night moves on.
+	nightAt := func() time.Time { return uiNow().Truncate(mapNightStep) }
+	ui.Watch(func() int64 { agoTick.Get(); return nightAt().Unix() }, func(_, _ int64) {
+		if shown() {
+			repaintAll()
+		}
+	})
+	// With nothing coming in, the comets' frames stop; they start again as
+	// something does.
+	ui.Watch(func() bool {
+		by := u.tick.Get().ByRoute
+		return slices.ContainsFunc(arcs.Get(), func(a mapArc) bool { return by[a.route] >= flowLeast })
+	}, func(bool, bool) {
+		motionEl.Repaint()
+		h.head.repaint()
+	})
 
 	// What is laid out over the map, which the names on it keep off: the
 	// stats, the speed on a phone's strip, the cards and the legend.
-	var stats ui.Element
+	var stats, note ui.Element
 	var speed ui.Rect
-	cards := map[string]*mapCardEls{}
+	cards := map[string]*mapCardEls{} // by node
 	legend := map[string]ui.Element{}
+	var legendList ui.Element
 
 	type drawn struct {
 		x, y   float32
 		col    style.Color
 		label  string
+		ms     string // the delay beside the name, on 总控
 		known  bool
 		head   bool
+		dim    float32 // how faint its place is, 0–1
 		route  string
 		wv, av float32 // the width and alpha as painted now
 		draw   float32 // how much of the arc is drawn, 0–1
-		off    float32 // where its comets are in the flow's cycle
+		off    float32 // where its first comet is
+		delay  int
+		rank   int // among those to the same place (mapArc)
 	}
 	type mapGeom struct {
 		at      time.Time
@@ -525,17 +736,29 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		valid   bool
 	}
 	type cometTrack struct {
+		route  string
 		x1, y1 float32
 		along  func(f float32) (float32, float32)
 		length float32
 		cw     float32
 		col    style.Color
 		off    float32
+		delay  int
+	}
+	type highLine struct {
+		a, b [2]float32
+		w    float32
+		col  style.Color
+		part float32 // how much of col over the ground
 	}
 	type motionCache struct {
 		tracks []cometTrack
 		yous   [][2]float32
 		col    style.Color
+		// What the arcs have above the map, behind the title bar: their
+		// lines there, and whether a comet's arc goes there.
+		high  []highLine
+		rises bool
 	}
 	var geom mapGeom
 	var mc motionCache
@@ -569,8 +792,13 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 				label, known = geo.Display(a.place.City), true
 			}
 			tx, ty := place(a.route)
+			ms := ""
+			if control && known && a.node.Tested && a.node.Delay > 0 {
+				ms = fmt.Sprintf("%d ms", a.node.Delay)
+			}
 			ds = append(ds, drawn{
-				draw: ease("d" + a.route), off: float32(i) * .37,
+				ms: ms, dim: ease(v + "/f" + a.route),
+				draw: ease("d" + a.route), off: float32(i) * .37, delay: a.delay, rank: a.rank,
 				x: tx, y: ty,
 				wv: ease(v + "/w" + a.route), av: ease(v + "/a" + a.route),
 				col: p.routeColor(a.route), label: label, known: known, route: a.route,
@@ -609,6 +837,11 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 					home = s
 				}
 			}
+			if control && !expanded {
+				// 总控's strip is wide enough for the world twice over, but
+				// you and the exits are named once.
+				copies = append(copies[:0], home)
+			}
 		}
 		geom = mapGeom{
 			at: now, r: r, pr: pr, yx: yx, yy: yy, ds: ds,
@@ -620,26 +853,81 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 
 	// Land dots and the skin's map surface live on their own child element so
 	// comet frames never repaint thousands of dots.
-	landEl.Draw(func(pt *ui.Painter, r ui.Rect) {
-		if tvNoMap() {
-			return // a TV shows the numbers, not the map (ui_tv_plain.go)
-		}
+	paintLand := func(pt *ui.Painter, f mapFrame, area ui.Rect) {
+		r := f.Rect
 		g := evalGeom(pt, r)
 		if g.easing {
 			pt.AnimationFrame()
 		}
+		shade.update(f, g.pr, nightAt(), ground, p.ink, min(1, .25+g.grid*1.25))
+		shade.paint(pt)
 		const d = 2
 		q := pt.Scale()
-		dot := toContrast(p.ink, ground, 1+float64(g.grid))
 		lx, ly := r.X+g.anchorX*r.W+g.home, r.Y+g.anchorY*r.H
-		landDots(g.pr, r, g.pitch, lx, ly, func(x, y float32) {
+		look := landLook{frame: f, pr: g.pr, shade: shade, dark: darkGround(ground), dot: toContrast(p.ink, ground, 1+float64(g.grid))}
+		// They fade out around the stats and the legend, which they would
+		// otherwise run through, and what is on the title bar.
+		for _, e := range []ui.Element{stats, legendList} {
+			if e.Valid() {
+				look.quiet = append(look.quiet, e.LayoutBounds())
+			}
+		}
+		if f.above > 0 {
+			look.quiet = append(look.quiet, h.head.barRects()...)
+		}
+		for _, s := range g.copies {
+			look.glows = append(look.glows, mapGlow{r.X + g.yx*r.W + s, r.Y + g.yy*r.H, 75, p.ink})
+			for _, e := range g.ds {
+				if e.known && e.av > .1 {
+					look.glows = append(look.glows, mapGlow{r.X + e.x*r.W + s, r.Y + e.y*r.H, 52, e.col})
+				}
+			}
+		}
+		// A dot across the edge of the area shows in both parts.
+		area.Y, area.H = area.Y-d, area.H+2*d
+		landDots(g.pr, r, area, g.pitch, lx, ly, func(x, y float32) {
+			dot := look.at(x, y)
+			if dot.A == 0 {
+				return
+			}
 			x, y = round((x-d/2)*q)/q, round((y-d/2)*q)/q
 			pt.Fill(ui.Rect{X: x, Y: y, W: d, H: d}, dot, d/2)
 		})
+	}
+	landEl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if tvNoMap() {
+			return // a TV shows the numbers, not the map (ui_tv_plain.go)
+		}
+		paintLand(pt, frame(r), r)
 		if !small {
 			mapSurface(pt, r, p, !ui.Untrack(shown))
 		}
 	})
+	// Behind the title bar. all is that part and the cell.
+	under := func(all ui.Rect) (mapFrame, bool) {
+		k := max(bar.Peek().Height, 50)
+		f := frame(ui.Rect{X: all.X, Y: all.Y + k, W: all.W, H: all.H - k})
+		return f, f.above > 0 && !tvNoMap()
+	}
+	// seen is how much of an arc shows there at (x, y).
+	seen := func(f mapFrame, quiet []ui.Rect, x, y float32) float32 { return f.rise(y) * clearOf(quiet, x, y) }
+	h.head.land = func(pt *ui.Painter, all ui.Rect) {
+		f, ok := under(all)
+		if !ok {
+			return
+		}
+		if k := h.head.hot; k > 0 { // the cell's light, running out upwards
+			tint := p.ink.Alpha(.035 * k)
+			pt.FillGradient(f.head(), ui.LinearGradient{From: tint.Alpha(0), To: tint, Angle: 180}, 0)
+		}
+		paintLand(pt, f, f.head())
+		quiet := h.head.barRects()
+		for _, l := range mc.high {
+			if k := seen(f, quiet, l.b[0], l.b[1]); k > .01 {
+				pt.StrokePolyline([][2]float32{l.a, l.b}, l.w, shade.over(ground, l.b[0], l.b[1]).Mix(l.col, l.part*k))
+			}
+		}
+	}
 
 	// Static arcs, marks, and city labels paint only when the model, view,
 	// eases, or overlays change — never on comet frames.
@@ -671,10 +959,14 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 			}
 			keepOff = append(keepOff, sp)
 		}
-		for rid, c := range cards {
+		for node, c := range cards {
 			keepOff = append(keepOff, c.card.LayoutBounds())
 			if cardTrace != nil && c.name.Valid() && c.delay.Valid() {
-				cardTrace(rid, c.name.LayoutBounds(), c.delay.LayoutBounds())
+				for _, a := range m.arcs {
+					if a.node.Name == node {
+						cardTrace(a.route, c.name.LayoutBounds(), c.delay.LayoutBounds())
+					}
+				}
 			}
 		}
 		var rows []ui.Rect
@@ -687,6 +979,9 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		if legendTrace != nil && len(legend) > 0 {
 			legendTrace(rows)
 		}
+		if note.Valid() {
+			keepOff = append(keepOff, note.LayoutBounds())
+		}
 		if turnsTrace != nil {
 			turnsTrace(g.copies)
 		}
@@ -698,6 +993,9 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		hadTracks := len(mc.tracks) > 0
 		mc.tracks = mc.tracks[:0]
 		mc.yous = mc.yous[:0]
+		mc.high = mc.high[:0]
+		rose := mc.rises
+		mc.rises = false
 		mc.col = col
 
 		for _, turn := range g.copies {
@@ -710,8 +1008,15 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 				mx, my := (ox+tx)/2, (oy+ty)/2
 				dx, dy := tx-ox, ty-oy
 				l := float32(math.Hypot(float64(dx), float64(dy)))
-				return ox, oy, mx - dy*.22, my - l*.28, tx, ty
+				cy := my - l*.28
+				if control {
+					// A long way's arc stays on the map: its highest point
+					// is halfway between its ends' middle and cy.
+					cy = max(cy, min(my, 2*(r.Y+12)-my))
+				}
+				return ox, oy, mx - dy*.22, cy, tx, ty
 			}
+			var lines [][2]float32 // points along the arcs, 5 DIPs or so apart
 			for _, d := range g.ds {
 				if d.av < .01 || d.draw < .01 {
 					continue
@@ -719,6 +1024,9 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 				x0, y0, cx, cy, x1, y1 := curve(d)
 				w := max(d.wv, .5)
 				if !d.known {
+					if d.rank > 0 {
+						continue
+					}
 					var path ui.Path
 					path.MoveTo(x0, y0).QuadTo(cx, cy, x1, y1).Cap(ui.RoundCap)
 					if d.draw < 1 {
@@ -728,32 +1036,32 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 					pt.StrokePath(&path, w, d.col.Alpha(d.av))
 					continue
 				}
-				// Fainter where it leaves you, full at the exit. Drawn as
-				// three opaque polyline bands (pre-blended with ground) so
-				// GPU renderers (Windows D3D11, macOS Metal, Android GL)
-				// draw map arcs directly with zero mask-atlas allocations
-				// while cards expand/collapse, and software renderers stay
-				// well inside the mask atlas budget.
+				// Fainter where it leaves you, full at the exit: short
+				// opaque lines, each a shade on from the last (blended
+				// with the ground), which GPU renderers (Windows D3D11,
+				// macOS Metal, Android GL) draw with no masks, and are
+				// short enough to show no corners.
 				along, length := alongQuad(x0, y0, cx, cy, x1, y1)
-				const bands = 3
-				stepsPerBand := max(3, min(8, int(length*d.draw/(bands*22))))
-				var pts [9][2]float32
-				for b := 0; b < bands; b++ {
-					t0 := d.draw * float32(b) / bands
-					t1 := d.draw * float32(b+1) / bands
-					for i := 0; i <= stepsPerBand; i++ {
-						t := t0 + (t1-t0)*float32(i)/float32(stepsPerBand)
-						px, py := along(t)
-						pts[i] = [2]float32{px, py}
-					}
-					tm := (t0 + t1) * .5
-					col := ground.Mix(d.col, d.av*(.3+.5*tm))
-					pt.StrokePolyline(pts[:stepsPerBand+1], w, col)
+				steps := max(8, min(160, int(math.Ceil(float64(length*d.draw/5)))))
+				if d.rank > 0 {
+					steps = 0 // one line for all that end there, the busiest one's
 				}
-				if d.av >= .5 && flowing && d.draw >= .99 {
+				for i := 0; i < steps; i++ {
+					t0, t1 := d.draw*float32(i)/float32(steps), d.draw*float32(i+1)/float32(steps)
+					ax, ay := along(t0)
+					bx, by := along(t1)
+					part := d.av * (.3 + .5*(t0+t1)/2)
+					pt.StrokePolyline([][2]float32{{ax, ay}, {bx, by}}, w, shade.over(ground, bx, by).Mix(d.col, part))
+					if min(ay, by) < r.Y+w {
+						mc.high = append(mc.high, highLine{[2]float32{ax, ay}, [2]float32{bx, by}, w, d.col, part})
+						mc.rises = true
+					}
+					lines = append(lines, [2]float32{bx, by})
+				}
+				if d.rank < mapFlows && d.av >= .5 && flowing && d.draw >= .99 {
 					mc.tracks = append(mc.tracks, cometTrack{
-						x1: x1, y1: y1, along: along, length: length,
-						cw: max(w*.9, 2), col: d.col, off: d.off,
+						route: d.route, x1: x1, y1: y1, along: along, length: length,
+						cw: max(w*.9, 2), col: d.col, off: d.off, delay: d.delay,
 					})
 				}
 			}
@@ -761,32 +1069,43 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 			// its name: one known only by its country is drawn at its main
 			// city (美国 at 洛杉矶), and those not located yet wait together.
 			var marks []*mapMark
-			seen := map[string]bool{}
+			seen := map[string]*mapMark{}
 			for _, d := range g.ds {
-				if d.av < .05 || seen[d.label] {
+				if d.av < .05 {
 					continue
 				}
-				seen[d.label] = true
+				if m := seen[d.label]; m != nil {
+					// Its place is as strong as the strongest group's there.
+					m.dim, m.head = min(m.dim, d.dim), m.head || d.head
+					m.share(d.col)
+					continue
+				}
 				tx, ty := at(d.x, d.y)
 				if i := slices.IndexFunc(marks, func(m *mapMark) bool {
 					return m.known == d.known && abs32(m.x-tx) < 4 && abs32(m.y-ty) < 4
 				}); i >= 0 {
 					marks[i].label += " · " + d.label
 					marks[i].head = marks[i].head || d.head
+					marks[i].share(d.col)
+					marks[i].dim, marks[i].ms = min(marks[i].dim, d.dim), ""
+					seen[d.label] = marks[i]
 					continue
 				}
-				marks = append(marks, &mapMark{x: tx, y: ty, label: d.label, known: d.known, head: d.head})
+				marks = append(marks, &mapMark{x: tx, y: ty, label: d.label, ms: d.ms, dim: d.dim, known: d.known, head: d.head, col: d.col})
+				seen[d.label] = marks[len(marks)-1]
 			}
 			// Each name goes beside its mark, on the first side of right, left,
 			// below and above where it stays on the map and off the other marks
 			// and names, you, the caption and the legend, or else where it
-			// covers least; the exit in use first.
-			youName := plate(ui.Span{Text: p.cap(i18n.T("你", "You")), Style: style.Of(style.Font(p.labelFace()), style.FontSize(13), style.FontWeight(700), style.TextColor(col))})
-			yw, yh := cachedSpanSize(pt, p.labelFace(), 13, 700, true, youName)
-			youDot, youBox := ui.Rect{X: ox - 8, Y: oy - 8, W: 16, H: 16}, ui.Rect{X: ox + 9, Y: oy - 22, W: yw, H: yh}
-			if strip {
-				youBox = ui.Rect{} // placed with the names, below
+			// covers least, clear of the arcs if it can be; the exit in use
+			// first.
+			you := p.cap(i18n.T("你", "You"))
+			if at := u.youPlace(); control && at != "" && !bare && !slices.ContainsFunc(marks, func(m *mapMark) bool { return m.known }) {
+				you += " · " + at // traffic leaves here: the place it is seen from
 			}
+			youName := plate(ui.Span{Text: you, Style: style.Of(style.Font(p.labelFace()), style.FontSize(textBody), style.FontWeight(600), style.TextColor(col))}, ox, oy)
+			yw, yh := cachedSpanSize(pt, p.labelFace(), textBody, 600, true, youName)
+			youDot, youBox := ui.Rect{X: ox - 8, Y: oy - 8, W: 16, H: 16}, ui.Rect{} // placed below
 			taken := append(slices.Clone(keepOff), youDot, youBox)
 			for _, m := range marks {
 				taken = append(taken, m.box(p))
@@ -805,9 +1124,10 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 				onMap = ui.Rect{X: r.X + 6, Y: r.Y + 4, W: r.W - 12, H: r.H - 8}
 			}
 			// pick is the first of sides clear of the map's edge and what is
-			// taken, or else the one that covers least, and what it covers.
+			// taken, and of the arcs, or else the one that covers least, and
+			// what it covers but for the arcs, whose lines its patch breaks.
 			pick := func(sides []ui.Rect) (ui.Rect, float32) {
-				best, least := sides[0], float32(-1)
+				best, least, covers := sides[0], float32(-1), float32(0)
 				for _, s := range sides {
 					cost := float32(0)
 					if s.X < onMap.X || s.Y < onMap.Y || s.X+s.W > onMap.X+onMap.W || s.Y+s.H > onMap.Y+onMap.H {
@@ -816,19 +1136,25 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 					for _, o := range taken {
 						cost += overlap(s, o)
 					}
-					if least < 0 || cost < least {
-						best, least = s, cost
+					all := cost
+					for _, l := range lines {
+						if outside(s, l[0], l[1]) < 1 {
+							all += 16
+						}
 					}
-					if cost < 1 { // clear, but for a hair
+					if least < 0 || all < least {
+						best, least, covers = s, all, cost
+					}
+					if all < 1 { // clear, but for a hair
 						break
 					}
 				}
-				return best, least
+				return best, covers
 			}
-			// On the strip 你's name goes after the exit's, before the
-			// others': above right of you as on a larger map, or on the
-			// first other side that is clear.
-			youPlaced := !strip
+			// 你's name goes above right of you, or on the first other side
+			// that is clear: first of all, but on the strip after the
+			// exit's, before the others'.
+			youPlaced := false
 			placeYou := func() {
 				youPlaced = true
 				b, cost := pick([]ui.Rect{
@@ -836,10 +1162,13 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 					{X: ox - 9 - yw, Y: oy - yh/2, W: yw, H: yh}, {X: ox - 9 - yw, Y: oy - 22, W: yw, H: yh},
 					{X: ox - yw/2, Y: oy + 9, W: yw, H: yh}, {X: ox - yw/2, Y: oy - 9 - yh, W: yw, H: yh},
 				})
-				if cost < 1 {
+				if cost < 1 || !strip {
 					youBox = b
 					taken[len(keepOff)+1] = b
 				}
+			}
+			if !strip {
+				placeYou()
 			}
 			var traced []mapName
 			for _, m := range marks {
@@ -868,7 +1197,7 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 					ring.Circle(tx, ty, 9).Dash(0, 2, 3)
 					pt.StrokePath(&ring, 1.5, p.warn)
 					if !bare {
-						span := plate(ui.Span{Text: m.label, Style: style.Of(style.Font(p.font), style.FontSize(12), style.FontWeight(700), style.TextColor(p.warn))})
+						span := plate(ui.Span{Text: m.label, Style: style.Of(style.Font(p.font), style.FontSize(textMeta), style.FontWeight(600), style.TextColor(p.warn))}, tx, ty)
 						lw, lh := cachedSpanSize(pt, p.font, 12, 700, true, span)
 						if b := place(14, lw, lh); b.W > 0 {
 							pt.RichText(b.X, b.Y, 0, span)
@@ -877,9 +1206,14 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 					continue
 				}
 				if p.marker != "" {
-					skinMarker(pt, p, ground, tx, ty, m.label, m.head, bare, place)
+					label := m.label
+					if m.ms != "" {
+						label += " " + m.ms
+					}
+					skinMarker(pt, p, shade.over(ground, tx, ty), tx, ty, label, m.head, bare, m.dim, place)
 					continue
 				}
+				ink := p.ink.Mix(ground, m.dim*.75)
 				rad := float32(4)
 				if m.head {
 					rad = 6
@@ -889,16 +1223,30 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 				if m.head {
 					w = 2.5
 				}
-				strokeCircle(pt, tx, ty, rad, w, p.ink)
+				ring := p.ink // of several routes
+				if !m.shared {
+					ring = m.col
+				}
+				ring = ring.Mix(ground, m.dim*.75)
+				strokeCircle(pt, tx, ty, rad, w, ring)
 				if !bare || m.head {
-					size, weight := float32(11.5), 600
+					size, weight := float32(textMeta), 600
 					if m.head {
-						size, weight = 13, 700
+						size, weight = textBody, 700
 					}
-					span := plate(ui.Span{Text: m.label, Style: style.Of(style.Font(p.font), style.FontSize(size), style.FontWeight(style.Weight(weight)), style.TextColor(p.ink))})
+					span := plate(ui.Span{Text: m.label, Style: style.Of(style.Font(p.font), style.FontSize(size), style.FontWeight(style.Weight(weight)), style.TextColor(ink))}, tx, ty)
 					lw, lh := cachedSpanSize(pt, p.font, size, weight, true, span)
-					if b := place(10, lw, lh); b.W > 0 {
+					var ms ui.Span
+					var msW, msH float32
+					if m.ms != "" {
+						ms = plate(ui.Span{Text: m.ms, Style: style.Of(style.Font(p.font), style.FontSize(textLabel), style.FontFeatures("tnum"), style.TextColor(p.mute.Mix(ground, m.dim*.75)))}, tx, ty)
+						msW, msH = cachedSpanSize(pt, p.font, 11, 400, true, ms)
+					}
+					if b := place(10, lw+msW, lh); b.W > 0 {
 						pt.RichText(b.X, b.Y, 0, span)
+						if msW > 0 {
+							pt.RichText(b.X+lw, b.Y+(lh-msH)/2, 0, ms)
+						}
 					}
 				}
 			}
@@ -929,50 +1277,84 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		if hadTracks != (len(mc.tracks) > 0) {
 			motionEl.Repaint()
 		}
+		if rose != mc.rises {
+			h.head.repaint()
+		}
 	})
 
 	// Motion layer: only comets and the live pulse around you, drawn with
 	// GPU SDF fills/borders and 2-point polylines so zero masks enter the
 	// shared glyph/mask atlas.
-	motionEl.Draw(func(pt *ui.Painter, r ui.Rect) {
-		if tvNoMap() || !m.flowing {
-			return
-		}
-		now := pt.Now().UnixMilli()
+	// comets paints them, each as much as part says shows where it is, and
+	// says whether any is on its way.
+	comets := func(pt *ui.Painter, part func(x, y float32) float32) bool {
+		now := pt.Now()
 		if tvPlain() {
-			now = 0 // a TV's map holds still (ui_tv_plain.go)
+			now = time.UnixMilli(0) // a TV's map holds still (ui_tv_plain.go)
 		}
-		phase := float32(now%mapFlowPeriod) / mapFlowPeriod
+		if h.flows == nil {
+			h.flows = map[string]*mapFlow{}
+		}
+		rates := ui.Untrack(u.tick.Get).ByRoute
+		moving := false
 		const pieces = 6
 		for _, tr := range mc.tracks {
+			// From the mark's edge to yours, the comets a little apart.
+			from := min(8/max(tr.length, 1), .3)
+			way := 1 - 2*from
+			most := max(1, min(4, tr.length*way/28))
+			if phone {
+				most = min(most, 2)
+			}
+			density := flowDensity(rates[tr.route], most)
+			f := h.flows[tr.route]
+			if f == nil {
+				f = newMapFlow(density, tr.off)
+				h.flows[tr.route] = f
+			}
+			f.step(now, density, flowPeriod(tr.delay)) // once a frame, however many turns draw it
+			moving = moving || density > 0 || len(f.along) > 0
 			trail := min(.2, 64/max(tr.length, 1))
-			for k := 0; k < 2; k++ {
-				t := frac(phase + tr.off + float32(k)/2)
+			for _, t := range f.along {
 				s := t - .55*float32(math.Sin(2*math.Pi*float64(t)))/(2*math.Pi)
-				fade := min(1, s/.08, (1-s)/.1)
+				fade := max(0, min(1, s/.08, (1-s)/.1))
+				at := func(s float32) (float32, float32) { return tr.along(1 - from - s*way) }
 				for j := 0; j < pieces; j++ {
 					f0 := s - trail*float32(pieces-j)/pieces
 					f1 := s - trail*float32(pieces-j-1)/pieces
 					if f1 <= 0 {
 						continue
 					}
-					ax, ay := tr.along(max(f0, 0))
-					bx, by := tr.along(f1)
+					ax, ay := at(max(f0, 0))
+					bx, by := at(f1)
 					q := float32(j+1) / pieces
-					pt.StrokePolyline([][2]float32{{ax, ay}, {bx, by}}, tr.cw*(.45+.55*q), tr.col.Alpha(fade*q*q))
+					pt.StrokePolyline([][2]float32{{ax, ay}, {bx, by}}, tr.cw*(.45+.55*q), tr.col.Alpha(fade*q*q*part(bx, by)))
 				}
-				hx, hy := tr.along(s)
+				hx, hy := at(s)
 				hr := tr.cw/2 + 1.2
+				fade *= part(hx, hy)
 				fillCircle(pt, hx, hy, hr+3, tr.col.Alpha(.18*fade))
 				fillCircle(pt, hx, hy, hr, tr.col.Alpha(fade))
 				fillCircle(pt, hx, hy, max(hr*.45, .9), style.RGBA(255, 255, 255, .95*fade))
-				if t < .3 {
+				if t < .3 { // the exit, as one sets out
 					u := t / .3
-					strokeCircle(pt, tr.x1, tr.y1, 5+11*u, 1.2*(1-u)+.3, tr.col.Alpha(.45*(1-u)*(1-u)))
+					strokeCircle(pt, tr.x1, tr.y1, 5+11*u, 1.2*(1-u)+.3, tr.col.Alpha(.45*(1-u)*(1-u)*part(tr.x1, tr.y1)))
 				}
 			}
 		}
-		pulse := float32(math.Mod(float64(now)/60, 14))
+		return moving
+	}
+	whole := func(float32, float32) float32 { return 1 }
+	motionEl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if tvNoMap() || !m.flowing {
+			return
+		}
+		moving := comets(pt, whole)
+		now := pt.Now()
+		if tvPlain() {
+			now = time.UnixMilli(0)
+		}
+		pulse := float32(math.Mod(float64(now.UnixMilli())/60, 14))
 		for _, y := range mc.yous {
 			strokeCircle(pt, y[0], y[1], 8+pulse, 1, mc.col.Alpha(max(0, .3-pulse/46)))
 		}
@@ -983,21 +1365,44 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 			return
 		}
 		switch {
-		case len(mc.tracks) > 0 && phone:
+		case moving && phone:
 			pt.AnimationFrameRate(30) // a phone's battery: smooth enough
-		case len(mc.tracks) > 0:
+		case moving:
 			pt.AnimationFrameRate(60)
 		case !small:
 			pt.AnimationFrameRate(20) // the pulse, a step every 50 ms
 		}
 	})
 
+	h.head.motion = func(pt *ui.Painter, all ui.Rect) {
+		f, ok := under(all)
+		if !ok || !m.flowing || !mc.rises {
+			return
+		}
+		quiet := h.head.barRects()
+		if comets(pt, func(x, y float32) float32 { return seen(f, quiet, x, y) }) && ui.Untrack(shown) {
+			pt.AnimationFrameRate(60)
+		}
+	}
+
+	// Open, × at the top right, where every cell has it.
+	if expanded && !phone {
+		foldBtn(p, u.home.fold).Key("map-close").Style(style.Position(style.Absolute), style.Right(paneX-8), style.Top(space4))
+	}
 	// The stats at the top right.
 	statsH := func() float32 { return 0 }
-	if !small && box.W >= 420 {
-		stats = u.mapStats(p)
+	if control && box.W >= 180 && box.H >= 110 {
+		stats = u.mapCaption(p, box, ground)
+		statsH = func() float32 { return 20 }
+	} else if !control && !small && box.W >= 420 {
+		stats = u.mapStats(p, expanded && !phone)
 		sh := stats.Size()
 		statsH = func() float32 { return sh.Get().Height }
+		// The land keeps clear of them.
+		ui.Watch(sh.Get, func(_, _ ui.Size) {
+			landEl.Repaint()
+			h.head.repaint()
+		})
 	}
 	if strip {
 		// The speed keeps to a corner clear of you, the exits, and the
@@ -1050,55 +1455,69 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 		top := func() float32 { return max(50, 16+statsH()+14) }
 		ui.ScrollView().Key("map-routes").Style(style.Position(style.Absolute), style.Right(18), style.Top(top), style.MaxHeight(func() float32 { return max(0, box.H-top()-18) }), style.Width(270), style.Gap(8),
 			ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: cardsOut}, Opacity: true, ExitDelay: -1}), style.Exit(style.Opacity(0))).Children(func() {
-			ui.For(routes, func(rid string) string { return rid }, func(rid string) {
+			exits := ui.NewMemoFunc(func() []mapExit { return mapExits(arcs.Get()) }, func(a, b []mapExit) bool { return reflect.DeepEqual(a, b) })
+			ui.For(exits, func(e mapExit) string { return e.node }, func(e mapExit) {
 				in := cardIn
-				in.Delay = cardsAfter + time.Duration(max(0, slices.Index(ui.Untrack(routes), rid)))*cardStagger
-				// A long node name ends in … within the card, the delay
-				// keeps its line at the right, and the card's tooltip has
-				// the whole name.
-				b := ui.ButtonBase().Key(rid).Style(style.Direction(style.Horizontal), style.Gap(10), style.Padding(8, 10), style.Radius(p.r(8)), style.Background(p.sheet.Alpha(.88)), style.BorderWidth(1), style.BorderColor(p.hair), style.Align(style.Center),
-					ui.Animate(&ui.Transition{Animation: in, Opacity: true, Pose: true}), style.Enter(style.Opacity(0), style.X(18)),
-					style.Opacity(func() float32 {
-						if arc(rid).live {
-							return 1
-						}
-						return .4
-					})).
-					Tooltip(func() string { return arc(rid).node.Display }).
-					OnClick(func() { u.openRoutes(rid, "") })
-				els := &mapCardEls{card: b}
-				cards[rid] = els
-				ui.OnCleanup(func() { delete(cards, rid) })
-				b.Children(func() {
-					ui.DynamicOn(func() any { return mapCard{arc(rid).node, u.route(rid).Name} }, func(k any) {
-						c := k.(mapCard)
-						n := c.node
-						swatch(p.routeColor(rid), 8).Style(style.NoShrink(true))
-						ui.Column().Style(style.Grow(1), style.Shrink(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
-							flagged(p, n, 14, func() {
-								els.name = ui.Text(n.Display).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
-							}).Style(style.MinWidth(0))
-							ui.Row().Style(style.Gap(6), style.Align(style.Center), style.MinWidth(0)).Children(func() {
-								place := ui.Text(c.route+" · "+placeName(n)).Style(style.FontSize(11.5), style.TextColor(p.mute), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
-								if net := exitNet(n.Where); net != "" {
-									place.Tooltip(net)
-								}
-								locTag(p, n.Where.Source)
-							})
-						})
-						if p.timedOut(n.Delay, n.Tested) {
-							els.delay = failTag(p, fmtDelay(n), 11)
-						} else {
-							els.delay = ui.Text(fmtDelay(n)).Style(style.FontSize(12), style.FontFeatures("tnum"), style.TextColor(delayColor(p, n.Delay, n.Tested)), style.NoWrap(true), style.NoShrink(true))
-						}
-					})
-				})
+				in.Delay = cardsAfter + time.Duration(max(0, slices.IndexFunc(exits.Peek(), func(o mapExit) bool { return o.node == e.node })))*cardStagger
+				u.mapExitCard(p, e, arc, in, cards)
 			})
 		})
+		ui.OnCleanup(func() { h.mapFocus.Set(mapNoFocus) })
+		note = ui.Text(i18n.T("线越粗，今天的流量越多；光点越密，现在下载越快", "The thicker a line, the more traffic today; the denser its dots, the faster the download now")).
+			Style(style.Position(style.Absolute), style.Left(paneX), style.Bottom(space3), style.MaxWidth(max(120, box.W-270-18-2*paneX)), style.FontSize(textLabel), style.TextColor(p.mute), style.MaxLines(2), style.Padding(1, 3), style.Margin(0, 0, 0, -3), style.Radius(p.r(radiusTag)), style.Background(ground.Alpha(.86))).IgnoreInput(true)
 	}
 	// The legend is the board's: with another cell open, the routes say
 	// their colors there themselves.
-	if !expanded && !small {
+	if control && !expanded && !small && box.W >= 420 {
+		ui.Show(func() bool { return u.snap.Get().Takeover.On }, func() {
+			ui.Row().Key("map-legend").Style(style.Position(style.Absolute), style.Left(paneX), style.Right(paneX), style.Bottom(12), style.Gap(14), style.Align(style.Center), style.Overflow(style.Clip)).Children(func() {
+				live := func() []string {
+					return slices.DeleteFunc(routes(), func(rid string) bool { return !arc(rid).live })
+				}
+				word := func(rid string) string {
+					if rid == "default" && u.snap.Get().Mode != "rule" {
+						return u.flowWho()
+					}
+					return u.route(rid).Name
+				}
+				// As many as the line takes, and how many more there are.
+				fits := func() (shown []string, more int) {
+					all := live()
+					left := box.W - 2*paneX
+					for i, rid := range all {
+						w := 14 + 6 + ui.ShapeText(word(rid), style.Of(style.FontSize(p.measureSize(textLabel))), 0).Width + 14
+						rest := float32(0)
+						if i < len(all)-1 {
+							rest = 40 // for +N
+						}
+						if left < w+rest-14 {
+							return all[:i], len(all) - i
+						}
+						left -= w
+					}
+					return all, 0
+				}
+				ui.For(func() []string { shown, _ := fits(); return shown }, func(rid string) string { return rid }, func(rid string) {
+					row := ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true), style.Opacity(func() float32 {
+						if arc(rid).dim {
+							return .35
+						}
+						return 1
+					})).Children(func() {
+						ui.Box().Style(style.Width(14), style.Height(2), style.Radius(p.r(radiusMark)), style.Background(p.routeColor(rid)))
+						ui.Text(func() string { return word(rid) }).Style(style.FontSize(textLabel), style.TextColor(p.ink2), style.NoWrap(true))
+					})
+					legend[rid] = row
+					ui.OnCleanup(func() { delete(legend, rid) })
+				})
+				ui.DynamicOn(func() int { _, more := fits(); return more }, func(more int) {
+					if more > 0 {
+						ui.Textf("+%d", more).Style(style.FontSize(textLabel), style.FontFeatures("tnum"), style.TextColor(p.mute), style.NoWrap(true), style.NoShrink(true))
+					}
+				})
+			})
+		})
+	} else if !control && !expanded && !small {
 		ui.Show(func() bool { return u.home.x.Get() == "" && (u.snap.Get().Takeover.On || phone) }, func() {
 			l := ui.ScrollView().Key("map-legend").Style(style.Position(style.Absolute), style.Right(20), style.Bottom(14), style.MaxHeight(func() float32 { return max(0, box.H-14-statsH()-16-8) }), style.Gap(3), style.Align(style.End)).Children(func() {
 				ui.For(routes, func(rid string) string { return rid }, func(rid string) {
@@ -1108,19 +1527,100 @@ func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
 						}
 						return .35
 					})).Children(func() {
-						ui.Text(func() string { return u.route(rid).Name }).Style(style.FontSize(11), style.TextColor(p.ink2))
-						ui.Box().Style(style.Width(14), style.Height(2), style.Radius(p.r(1)), style.Background(p.routeColor(rid)))
+						ui.Text(func() string { return u.route(rid).Name }).Style(style.FontSize(textLabel), style.TextColor(p.ink2))
+						// As thick as the line its own share would make.
+						ui.Box().Style(style.Width(14), style.Height(func() float32 { return mapLineW(arc(rid).share) }), style.Radius(p.r(radiusMark)), style.Background(p.routeColor(rid)))
 					})
 					legend[rid] = row
 					ui.OnCleanup(func() { delete(legend, rid) })
 				})
 			})
 			// The places fit left of it (fitMap).
+			legendList = l
+			ui.OnCleanup(func() { legendList = ui.Element{} })
 			lw := l.Size()
 			ui.Watch(func() float32 { return lw.Get().Width }, func(w, _ float32) { h.legendW.Set(w) })
 			ui.OnCleanup(func() { h.legendW.Set(0) })
 		})
 	}
+}
+
+// mapNoFocus is mapFocus with no card pointed at; "" is a place, that of
+// the nodes not located.
+const mapNoFocus = "-"
+
+// mapExitCard is a node traffic leaves through, on the expanded map: where
+// it is, how fast, its part of the traffic, and the groups that take it,
+// each leading to its page. Pointed at, the lines to other places fade.
+func (u *UI) mapExitCard(p *pal, e mapExit, arc func(string) mapArc, in ui.Animation, cards map[string]*mapCardEls) {
+	h := &u.hero
+	live := func() bool {
+		return slices.ContainsFunc(e.routes, func(rid string) bool { return arc(rid).live })
+	}
+	first := func() mapArc { return arc(e.routes[0]) }
+	// A long node name ends in … within the card, the delay keeps its line
+	// at the right, and the card's tooltip has the whole name.
+	b := ui.ButtonBase().Key(e.node).Style(style.Direction(style.Vertical), style.Align(style.Stretch), style.Gap(space1), style.Padding(space2, 10), style.NoShrink(true), style.Radius(p.r(radiusBox)), style.Background(p.sheet.Alpha(.92)), style.BorderWidth(1), style.BorderColor(p.hair),
+		ui.Animate(&ui.Transition{Animation: in, Opacity: true, Pose: true}), style.Enter(style.Opacity(0), style.X(18)),
+		style.Opacity(func() float32 {
+			if live() {
+				return 1
+			}
+			return .4
+		})).
+		Tooltip(func() string { return first().node.Display }).
+		OnClick(func() { u.openExit(e.routes[0]) }).
+		OnHover(func(over bool) {
+			if over {
+				h.mapFocus.Set(e.end)
+			} else if h.mapFocus.Peek() == e.end {
+				h.mapFocus.Set(mapNoFocus)
+			}
+		})
+	els := &mapCardEls{card: b}
+	cards[e.node] = els
+	ui.OnCleanup(func() { delete(cards, e.node) })
+	b.Children(func() {
+		ui.DynamicOn(func() any { return first().node }, func(k any) {
+			n := k.(NodeView)
+			ui.Row().Style(style.Gap(space2), style.Align(style.Center)).Children(func() {
+				flagged(p, n, 14, func() {
+					els.name = ui.Text(n.Display).Style(style.FontSize(textRow), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+				}).Style(style.Grow(1), style.Shrink(1), style.Basis(0), style.MinWidth(0))
+				if p.timedOut(n.Delay, n.Tested) {
+					els.delay = failTag(p, fmtDelay(n), 11)
+				} else {
+					els.delay = ui.Text(fmtDelay(n)).Style(style.FontSize(textMeta), style.FontFeatures("tnum"), style.TextColor(delayColor(p, n.Delay, n.Tested)), style.NoWrap(true), style.NoShrink(true))
+				}
+			})
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.MinWidth(0)).Children(func() {
+				place := ui.Text(placeName(n)).Style(style.FontSize(textMeta), style.TextColor(p.mute), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+				if net := exitNet(n.Where); net != "" {
+					place.Tooltip(net)
+				}
+				locTag(p, n.Where.Source)
+				ui.Spacer()
+				ui.Text(func() string {
+					sum := 0.0
+					for _, rid := range e.routes {
+						sum += arc(rid).share
+					}
+					return fmt.Sprintf("%d%%", int(min(sum, 1)*100+.5))
+				}).Style(style.FontSize(textLabel), style.FontFeatures("tnum"), style.TextColor(p.mute), style.NoWrap(true), style.NoShrink(true)).
+					Tooltip(i18n.T("约占今日流量", "About this much of today's traffic"))
+			})
+		})
+		ui.Row().Style(style.Wrap(true), style.GapX(space3), style.GapY(2)).Children(func() {
+			for _, rid := range e.routes {
+				g := ui.ButtonBase().Key("g:"+rid).Group().Style(style.Direction(style.Horizontal), style.Gap(5), style.Align(style.Center), style.MaxWidth(style.Fill)).
+					Label(func() string { return u.route(rid).Name }).OnClick(func() { u.openExit(rid) })
+				g.Children(func() {
+					swatch(p.routeColor(rid), 8).Style(style.NoShrink(true))
+					ui.Text(func() string { return u.route(rid).Name }).Style(style.FontSize(textMeta), style.TextColor(p.ink2), style.GroupHover(style.TextColor(p.ink), style.Underline(true)), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+				})
+			}
+		})
+	})
 }
 
 // mapCardEls are a card of the expanded map and the parts of it the
@@ -1230,12 +1730,19 @@ func (u *UI) easeMap(v string, m mapModel) {
 		place(a.route, a.place, .64, .8)
 		w, al := float32(1), float32(.3)
 		if a.live {
-			// Thicker with traffic, but a hairline still: 1.2 to 4 px.
-			w, al = 1.2+float32(a.share)*2.8, .9
+			w, al = mapLineW(a.sum), .9
+		}
+		if f := h.mapFocus.Peek(); f != mapNoFocus && f != a.end {
+			al *= .22 // another place's card is pointed at
+		}
+		faint := float32(0)
+		if a.dim {
+			al, faint = .12, 1
 		}
 		if !m.on {
 			w, al = 0, 0
 		}
+		h.paintEase(v+"/f"+a.route, faint)
 		h.paintEase(v+"/w"+a.route, w)
 		h.paintEase(v+"/a"+a.route, al)
 		h.paintEase("d"+a.route, draw).curve(arcDraw, arcDrawFor)
@@ -1268,6 +1775,8 @@ func alongQuad(x0, y0, cx, cy, x1, y1 float32) (func(f float32) (float32, float3
 		}
 	}
 	return func(f float32) (float32, float32) {
+		// The curve itself there, not the straight line between two of its
+		// points.
 		at := max(0, min(f, 1)) * ls[n]
 		i := 1
 		for i < n && ls[i] < at {
@@ -1278,7 +1787,9 @@ func alongQuad(x0, y0, cx, cy, x1, y1 float32) (func(f float32) (float32, float3
 		if seg > 0 {
 			k = (at - ls[i-1]) / seg
 		}
-		return xs[i-1] + (xs[i]-xs[i-1])*k, ys[i-1] + (ys[i]-ys[i-1])*k
+		t := (float32(i-1) + k) / n
+		it := 1 - t
+		return it*it*x0 + 2*it*t*cx + t*t*x1, it*it*y0 + 2*it*t*cy + t*t*y1
 	}, ls[n]
 }
 
@@ -1308,7 +1819,12 @@ func itoa(n int) string {
 // The exit in use takes the theme color: its box and its name, or the
 // block its name stands on. place puts the name, framed, gap DIPs beside
 // the mark, or where it is clear.
-func skinMarker(pt *ui.Painter, p *pal, ground style.Color, tx, ty float32, label string, head, small bool, place func(gap, w, h float32) ui.Rect) {
+func skinMarker(pt *ui.Painter, p *pal, ground style.Color, tx, ty float32, label string, head, small bool, dim float32, place func(gap, w, h float32) ui.Rect) {
+	if dim > 0 { // another group is shown alone
+		faint := *p
+		faint.ink, faint.ink2, faint.accentLine = p.ink.Mix(ground, dim*.75), p.ink2.Mix(ground, dim*.75), p.accentLine.Mix(ground, dim*.75)
+		p = &faint
+	}
 	side := float32(12)
 	if head {
 		side = 16
@@ -1329,9 +1845,9 @@ func skinMarker(pt *ui.Painter, p *pal, ground style.Color, tx, ty float32, labe
 	if small && !head {
 		return
 	}
-	size, weight := float32(11.5), 600
+	size, weight := float32(textMeta), 600
 	if head {
-		size, weight = 13, 700
+		size, weight = textBody, 700
 	}
 	span := ui.Span{Text: p.cap(label), Style: style.Of(style.Font(p.labelFace()), style.FontSize(size), style.FontWeight(style.Weight(weight)), style.TextColor(p.ink))}
 	var padX, padY float32
@@ -1366,7 +1882,20 @@ func skinMarker(pt *ui.Painter, p *pal, ground style.Color, tx, ty float32, labe
 type mapMark struct {
 	x, y        float32
 	label       string
+	ms          string // the delay, after the name
 	known, head bool
+	dim         float32
+	col         style.Color // its route's
+	shared      bool        // routes of other colors end there too
+}
+
+// share has a route of color c end at the mark too.
+func (m *mapMark) share(c style.Color) { m.shared = m.shared || c != m.col }
+
+// outside is how far (x, y) is from b, 0 within it.
+func outside(b ui.Rect, x, y float32) float32 {
+	dx, dy := max(b.X-x, 0, x-b.X-b.W), max(b.Y-y, 0, y-b.Y-b.H)
+	return float32(math.Hypot(float64(dx), float64(dy)))
 }
 
 // box is what the mark covers in p: a ring, a dot, a box or a cross.

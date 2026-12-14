@@ -78,7 +78,6 @@ func TestExitFitsItsCell(t *testing.T) {
 			for _, name := range []string{"香港 03 IPLC", "US CN2-NTT Raksmart", "Origin-Hysteria2-443 Los Angeles Premium"} {
 				for _, sz := range [][2]float32{{960, 660}, {1060, 660}, {960, 700}, {960, 720}, {960, 740}, {1060, 760}, {1060, 800}, {1060, 840}} {
 					u, dark := skinned(fixtureUI(), id)
-					u.home.devOpen.Set(true) // unfolded, 主控 is at its shortest
 					u.editSnap(func(s *Snapshot) {
 						n := &s.Nodes[0]
 						n.Display = name
@@ -88,11 +87,11 @@ func TestExitFitsItsCell(t *testing.T) {
 					tt.Advance(300 * time.Millisecond)
 					at := fmt.Sprintf("%s, %s, %.0fx%.0f, %q", id, lang, sz[0], sz[1], name)
 
-					// 主控 ends where 接管, with TUN, starts: 50 is the title bar.
-					end := 50 + u.home.layout().final[2].Y
+					// 当前出口 ends where 模式 and 接管, with TUN, start: 50 is the title bar.
+					end := 50 + u.home.layout().final[slices.Index(controlCells[:], "mode")].Y
 					btn, ok := tt.Find(i18n.T("换节点", "Change node"))
 					if !ok || btn.H < 12 || btn.Y+btn.H > end+.5 {
-						t.Errorf("%s: the buttons (%+v) run out of 主控, which ends at %.0f", at, btn, end)
+						t.Errorf("%s: the buttons (%+v) run out of 当前出口, which ends at %.0f", at, btn, end)
 					}
 					tun, ok := tt.Find("TUN")
 					if !ok || tun.Y < end {
@@ -108,12 +107,13 @@ func TestExitFitsItsCell(t *testing.T) {
 // Not taken over is the same board: nothing moves or goes away when the
 // last way in is turned off, and the cells still open.
 func TestBoardStaysWhenOff(t *testing.T) {
+	onTablet(t)
 	u := fixtureUI()
 	u.editSnap(func(s *Snapshot) { s.Takeover.On, s.State = false, StateOff })
 	u.home.devOpen.Set(true) // 局域网 is under 开发者配置
 	tt := ui.NewTester(u.view, 1060, 760)
 	tt.Advance(2 * time.Second)
-	for _, s := range []string{"未接管", "TUN", "局域网", "分组策略", "流量", "完整日志 →"} {
+	for _, s := range []string{"未接管", "TUN", "局域网", "路由组", "流量", "完整日志 →"} {
 		if !tt.HasText(s) {
 			t.Errorf("no %q on the board: %q", s, tt.Texts())
 		}
@@ -138,7 +138,7 @@ func TestEntrySwitches(t *testing.T) {
 	if _, ok := tt.AccessByRole(ui.RoleSwitch, "使用 TUN"); ok {
 		t.Error("TUN still has a switch of its own on the board")
 	}
-	for _, label := range []string{"接管", "TUN", "系统代理"} {
+	for _, label := range []string{"TUN", "系统代理"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -147,9 +147,7 @@ func TestEntrySwitches(t *testing.T) {
 			t.Fatalf("%s opened cell %q", label, u.home.x.Peek())
 		}
 	}
-	u.home.devOpen.Set(true) // 局域网 is under 开发者配置
-	tt.Advance(time.Second)
-	if err := tt.Click("局域网"); err != nil {
+	if err := tt.Click("局域网共享 · 关 ›"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(2 * time.Second)
@@ -200,7 +198,7 @@ func TestHeader(t *testing.T) {
 	tt := ui.NewTester(u.view, 1060, 760)
 	tt.Advance(time.Second)
 	shot(t, tt, "header")
-	tabs := []string{"代理", "活动", "提供商"}
+	tabs := []string{"总控", "活动", "提供商"}
 	var prev ui.Rect
 	for i, s := range tabs {
 		r, ok := tt.Find(s)
@@ -300,11 +298,20 @@ func TestNoticeShortens(t *testing.T) {
 }
 
 // TestSharedPiecesLand: the route groups' names, shared between a cell's
-// views, fly from where they showed in the view that goes, at its size,
-// rather than showing in place at once, and have landed by the time the
+// views, fly from where they showed in the view that goes rather than showing in place at once, and have landed by the time the
 // cell has: none is left on its way.
 func TestSharedPiecesLand(t *testing.T) {
-	for _, move := range []string{">routes", "routes>", "routes>apps", "hero>speed", ">apps", ">map", "map>"} {
+	t.Run("control", func(t *testing.T) {
+		sharedPiecesLand(t, []string{">groups", "groups>", "groups>mode", ">takeover", ">mode", "mode>"})
+	})
+	t.Run("tablet", func(t *testing.T) {
+		onTablet(t)
+		sharedPiecesLand(t, []string{">routes", "routes>", "routes>apps", "hero>speed", ">apps", ">map", "map>"})
+	})
+}
+
+func sharedPiecesLand(t *testing.T, moves []string) {
+	for _, move := range moves {
 		from, to, _ := strings.Cut(move, ">")
 		u := fixtureUI()
 		tt := ui.NewTester(u.view, 1060, 760)
@@ -326,24 +333,27 @@ func TestSharedPiecesLand(t *testing.T) {
 		}
 		u.home.x.Set(to)
 		tt.Frame()
-		tt.Advance(48 * time.Millisecond)
-		early := at()
-		tt.Advance(552 * time.Millisecond)
+		flying := 0
+		for _, f := range tt.Flights() {
+			if _, ok := f.Match.(routeNameMatch); !ok {
+				continue
+			}
+			flying++
+			if d := abs32(f.Shown.X-f.From.X) + abs32(f.Shown.Y-f.From.Y); d > 8 {
+				t.Errorf("%s: %v starts at %+v, not where it showed, %+v", move, f.Match, f.Shown, f.From)
+			}
+		}
+		tt.Advance(600 * time.Millisecond)
 		landed := at()
 		tt.Advance(2 * time.Second)
-		flying := 0
 		for n, end := range at() {
 			if r := landed[n]; abs32(r.X-end.X)+abs32(r.Y-end.Y)+abs32(r.W-end.W) > 1 {
 				t.Errorf("%s: %s is at %+v 600 ms in, %+v once still", move, n, r, end)
 			}
-			// Flying, it is scaled from the size it had in the view that went.
-			if r, ok := early[n]; ok && abs32(r.W-end.W) > 1 {
-				flying++
-			}
 		}
 		// The hero and the speed show no group's name.
 		if move != "hero>speed" && flying == 0 {
-			t.Errorf("%s: no name flew: all showed at their size at once", move)
+			t.Errorf("%s: no name flew: all showed in place at once", move)
 		}
 		noUntracked(t, tt)
 	}
@@ -562,6 +572,7 @@ func TestMapZoomKeepsYou(t *testing.T) {
 // located yet, which wait on one spot. A name beside the legend, or
 // beside you in your own city, goes to another side of its mark.
 func TestMapNamesKeepClear(t *testing.T) {
+	onTablet(t)
 	pl := func(cc, city string, lat, lon float64) *Place {
 		return &Place{Country: cc, City: city, Lat: lat, Lon: lon}
 	}
@@ -728,6 +739,7 @@ func TestPaintEase(t *testing.T) {
 // nodes counted, 🇹🇼 (which the emoji font may not draw) among them: the
 // range's 地区 in 自动最快, the list's filter in the others.
 func TestRegionMenus(t *testing.T) {
+	onTablet(t)
 	for _, dark := range []bool{false, true} {
 		u := fixtureUI()
 		tw := &Place{Country: "TW", City: "台北", Flag: "🇹🇼", Lat: 25.03, Lon: 121.57}
@@ -767,6 +779,7 @@ func TestRegionMenus(t *testing.T) {
 // just the glyph's few pixels, and Escape folding the cell from a group,
 // as the list and the group show side by side.
 func TestRouteCollapseTarget(t *testing.T) {
+	onTablet(t)
 	u := fixtureUI()
 	tt := ui.NewTester(u.view, 1060, 760)
 	tt.Advance(time.Second)
@@ -802,23 +815,26 @@ func TestRouteCollapseTarget(t *testing.T) {
 	noUntracked(t, tt)
 }
 
-// TestInactiveWindowFades: the main window's chosen tab is the accent
+// TestInactiveWindowFades: a window's primary button is the accent
 // while the window has the user's input, a gray with ink on it while
 // another window has it, and the accent again when it comes back.
 func TestInactiveWindowFades(t *testing.T) {
 	for _, dark := range []bool{false, true} {
-		u := fixtureUI()
-		tt := ui.NewTesterWith(u.view, 1060, 760, ui.TesterOptions{Dark: dark})
+		tt := ui.NewTesterWith(designUI().designView, 1180, 820, ui.TesterOptions{Dark: dark})
 		suffix := map[bool]string{false: "", true: "-dark"}[dark]
 		tt.Advance(time.Second)
-		r, ok := tt.Find("代理")
-		if !ok {
-			t.Fatalf("no 代理 tab among %q", tt.Texts())
+		if err := tt.Click("按钮"); err != nil {
+			t.Fatal(err)
 		}
-		tab := func() style.Color {
+		tt.Advance(time.Second)
+		r, ok := tt.Find("添加")
+		if !ok {
+			t.Fatalf("no 添加 button among %q", tt.Texts())
+		}
+		face := func() style.Color {
 			img := tt.Image()
-			s := float32(img.Bounds().Dx()) / 1060
-			c := img.RGBAAt(int((r.X-8)*s), int((r.Y+r.H/2)*s))
+			s := float32(img.Bounds().Dx()) / 1180
+			c := img.RGBAAt(int((r.X+5)*s), int((r.Y+r.H/2)*s))
 			return style.RGBA(c.R, c.G, c.B, 1)
 		}
 		// The default skin's palette, which the window drew with.
@@ -827,18 +843,18 @@ func TestInactiveWindowFades(t *testing.T) {
 			d := func(x, y uint8) int { return max(int(x)-int(y), int(y)-int(x)) }
 			return d(a.R, b.R)+d(a.G, b.G)+d(a.B, b.B) < 12
 		}
-		if c := tab(); !near(c, p.accent) {
-			t.Errorf("dark %v: active tab %v, not the accent %v", dark, c, p.accent)
+		if c := face(); !near(c, p.accent) {
+			t.Errorf("dark %v: active button %v, not the accent %v", dark, c, p.accent)
 		}
 		tt.SetWindowActive(false)
 		gray := p.paper.Mix(p.ink, inactiveMix(p))
-		if c := tab(); !near(c, gray) {
-			t.Errorf("dark %v: inactive tab %v, not the gray %v", dark, c, gray)
+		if c := face(); !near(c, gray) {
+			t.Errorf("dark %v: inactive button %v, not the gray %v", dark, c, gray)
 		}
-		shot(t, tt, "home-inactive"+suffix)
+		shot(t, tt, "inactive"+suffix)
 		tt.SetWindowActive(true)
-		if c := tab(); !near(c, p.accent) {
-			t.Errorf("dark %v: tab %v after coming back, not the accent %v", dark, c, p.accent)
+		if c := face(); !near(c, p.accent) {
+			t.Errorf("dark %v: button %v after coming back, not the accent %v", dark, c, p.accent)
 		}
 		noUntracked(t, tt)
 	}
@@ -852,7 +868,7 @@ func TestInactiveWindowFades(t *testing.T) {
 func TestHomeBackInPlace(t *testing.T) {
 	u := fixtureUI()
 	tt := ui.NewTester(u.view, 1061, 800)
-	labels := []string{"换节点", "分组策略", "完整日志 →", "流量", "最近 90 秒 · 颜色 = 路由"}
+	labels := []string{"换节点", "分组出口", "全部连接 →", "流量", "应用"}
 	where := func() (out []ui.Rect) {
 		t.Helper()
 		for _, s := range labels {
@@ -872,7 +888,7 @@ func TestHomeBackInPlace(t *testing.T) {
 		t.Errorf("the board moved after the window opened:\n%v\n%v", opened, settled)
 	}
 	if low := settled[2]; low.Y < 800-736+500 {
-		t.Fatalf("the board doesn't use the window's height: 完整日志 at %v", low)
+		t.Fatalf("the board doesn't use the window's height: 全部连接 at %v", low)
 	}
 	u.page.Set("activity")
 	tt.Frame()
@@ -881,7 +897,7 @@ func TestHomeBackInPlace(t *testing.T) {
 	tt.Frame()
 	shot(t, tt, "home-back-first-frame")
 	if back := where(); !slices.Equal(back, settled) {
-		t.Errorf("back on 代理 the board is out of place on its first frame:\n%v\n%v", back, settled)
+		t.Errorf("back on 总控 the board is out of place on its first frame:\n%v\n%v", back, settled)
 	}
 	noUntracked(t, tt)
 }
@@ -889,6 +905,7 @@ func TestHomeBackInPlace(t *testing.T) {
 // The board's ways say where the picked one stands: in use, waiting for
 // 接管, or both on, which the settings window set.
 func TestBoardWayLine(t *testing.T) {
+	onTablet(t)
 	u := fixtureUI() // the system proxy in use
 	tt := ui.NewTester(u.view, 1060, 760)
 	tt.Advance(time.Second)

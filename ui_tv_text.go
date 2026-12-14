@@ -43,7 +43,7 @@ func useTVText(large bool) {
 
 // textSizes are the text sizes' names, 100% and 125% on a desktop.
 func textSizes() []string {
-	if tvMode() {
+	if tvNative() {
 		return []string{i18n.T("标准", "Standard"), i18n.T("大字", "Large")}
 	}
 	return []string{"100%", "125%"}
@@ -70,7 +70,7 @@ func (u *UI) tvWords(p *pal, key, title string, keys, names []string, sel func()
 		ui.Row().Role(ui.RoleRadioGroup).Label(title).FocusGroup(ui.Horizontal).Style(style.Gap(10), style.Align(style.Center)).Children(func() {
 			for i, name := range names {
 				on := func() bool { return sel() == i }
-				b := ui.ButtonBase().Key(keys[i]).Style(style.Direction(style.Vertical), style.Height(46), style.Padding(0, 20), style.Radius(23), style.Align(style.Center), style.Justify(style.Center),
+				b := ui.ButtonBase().Key(keys[i]).Style(style.Direction(style.Vertical), style.Height(46), style.Padding(0, 20), style.Radius(radiusPill), style.Align(style.Center), style.Justify(style.Center),
 					style.When(on, style.Background(p.card))).
 					Role(ui.RoleRadio).Checked(on).Label(name).OnClick(func() {
 					if !ui.Untrack(on) {

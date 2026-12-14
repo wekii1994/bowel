@@ -17,16 +17,19 @@ package main
 // A group's card opens its nodes over the page, one large row each: OK
 // picks one, back closes it. Each page ends in a way to the desktop's own
 // page for it (全部…), so nothing the app can do is out of the remote's
-// reach. Desktops, phones and tablets never draw any of this: the window
-// asks tvNative first.
+// reach. Desktops, phones and tablets never draw any of this, and a TV
+// draws it only where tvOwnUI asks for it: it shows the tablet's pages
+// (ui_remote.go).
 
 import (
 	"cmp"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -34,15 +37,30 @@ import (
 	"github.com/oboo/moho/internal/routes"
 )
 
-// tvNative reports whether the window is a TV's own (tvView).
-func tvNative() bool { return tvMode() }
+// tvNative reports whether the window is a TV's own (tvView), rather than
+// a tablet's, which TVs show: the pages beside the rail, with the map and
+// the skins whole. What goes by the device and not by the window (the
+// remote, the words, the updates) asks tvMode.
+func tvNative() bool { return tvMode() && tvOwnUI() }
+
+// tvOwnUI has a TV draw its own window in place of a tablet's: only a
+// development build's MOHO_TV_UI=tv asks for it.
+func tvOwnUI() bool { return tvOwn || mygo.IsDev() && os.Getenv("MOHO_TV_UI") == "tv" }
+
+// tvOwn is tvOwnUI, for the tests.
+var tvOwn bool
 
 // The TV's measures, in dp of its 960×540 window: tvX in from the screen's
 // sides, as a TV's overscan wants. Its text's are in ui_tv_text.go.
 const (
 	tvX     = 40
 	tvTop   = 22
-	tvCardR = 14
+	tvCardR = radiusLarge
+	// tvLeadSays is the line height of the two lines beside the modes, which
+	// are as high as a mode's button.
+	tvLeadSays = 1.35
+	// tvDialogR is a dialog's corners, twice the desktop's: it is read from afar.
+	tvDialogR = 2 * radiusPanel
 	// tvRevealRoom is what a scroll shows past the focus: its shadow
 	// (tvFocusRoom) and the next row's edge.
 	tvRevealRoom = 48
@@ -282,7 +300,7 @@ func (u *UI) tvTopBar(p *pal) {
 				id := t.id
 				on := func() bool { return u.page.Get() == id }
 				label := i18n.T(t.zh, t.en)
-				b := ui.ButtonBase().Key("tv-tab:"+id).Style(style.Direction(style.Vertical), style.Height(42), style.Padding(0, 16), style.Radius(21), style.Align(style.Center), style.Justify(style.Center)).
+				b := ui.ButtonBase().Key("tv-tab:"+id).Style(style.Direction(style.Vertical), style.Height(42), style.Padding(0, 16), style.Radius(radiusPill), style.Align(style.Center), style.Justify(style.Center)).
 					Role(ui.RoleTab).Label(label).Checked(on).OnClick(func() {
 					s.full.Set("")
 					s.pick.Set("")
@@ -674,7 +692,7 @@ func (u *UI) tvModeWords(p *pal, busy func() bool) {
 		for _, m := range []string{"rule", "global", "direct"} {
 			key := "tv-mode:" + m
 			on := func() bool { return u.snap.Get().Mode == m }
-			b := ui.ButtonBase().Key(key).Style(style.Direction(style.Vertical), style.Padding(5+tvWordY, 12, 6+tvWordY, 12), style.Radius(p.r(10)), style.Align(style.Start)).
+			b := ui.ButtonBase().Key(key).Style(style.Direction(style.Vertical), style.Padding(5+tvWordY, 12, 6+tvWordY, 12), style.Radius(p.r(radiusCard)), style.Align(style.Start)).
 				Role(ui.RoleRadio).Checked(on).Label(panelModeWord(m)).OnClick(func() {
 				if u.app == nil || ui.Untrack(on) || ui.Untrack(busy) {
 					return
@@ -717,7 +735,7 @@ func (u *UI) tvModeSays(p *pal) {
 			"global": i18n.T("所有流量都走当前出口，规则暂不生效。", "All traffic goes through the current exit; rules are paused."),
 			"direct": i18n.T("所有流量直接连接，不经过任何节点。", "All traffic connects directly, through no node."),
 		}[s.Mode]
-	}).Style(style.FontSize(tvNote), style.LineHeight(1.35), tvInk(p, p.mute), style.MaxLines(2), style.Balance(true), style.Ellipsis("…"), style.Grow(1), style.Basis(0), style.MinWidth(0))
+	}).Style(style.FontSize(tvNote), style.LineHeight(tvLeadSays), tvInk(p, p.mute), style.MaxLines(2), style.Balance(true), style.Ellipsis("…"), style.Grow(1), style.Basis(0), style.MinWidth(0))
 }
 
 // tvTraffic is the last minute's traffic, as under the desktop's map: the
@@ -752,7 +770,7 @@ func (u *UI) tvTraffic(p *pal) {
 		ui.Row().Style(style.Gap(12), style.Align(style.Center), style.MinWidth(0)).Children(func() {
 			ui.For(func() []tvLegend { l, _ := legend(); return l }, func(l tvLegend) string { return l.id }, func(l tvLegend) {
 				ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
-					ui.Box().Style(style.Width(12), style.Height(3), style.Radius(1), style.Background(p.routeColor(l.id)), style.NoShrink(true))
+					ui.Box().Style(style.Width(12), style.Height(3), style.Radius(radiusMark), style.Background(p.routeColor(l.id)), style.NoShrink(true))
 					ui.Text(l.name).Style(style.FontSize(tvNote), tvInk(p, p.ink2), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0), style.MaxWidth(100)) // a long one leaves the others room
 				})
 			})
@@ -854,7 +872,7 @@ func (u *UI) tvGroupCard(p *pal, rid string) {
 	u.tvRefocus(b, key)
 	b.Children(func() {
 		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
-			ui.Box().Style(style.Width(10), style.Height(10), style.Radius(3), style.Background(p.routeColor(rid)), style.NoShrink(true))
+			ui.Box().Style(style.Width(10), style.Height(10), style.Radius(radiusMark), style.Background(p.routeColor(rid)), style.NoShrink(true))
 			p.wordOf(func() string { return r().Name }).Style(style.FontSize(tvBody+1), style.FontWeight(700), tvInk(p, p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
 		})
 		ui.Row().Style(style.Gap(8), style.Align(style.Baseline)).Children(func() {
@@ -956,7 +974,7 @@ func (u *UI) tvPicker(p *pal) {
 func (u *UI) tvPickerBody(p *pal, rid string) {
 	r := func() RouteView { return u.route(rid) }
 	ui.Row().Style(style.Gap(12), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-		ui.Box().Style(style.Width(14), style.Height(14), style.Radius(4), style.Background(p.routeColor(rid)), style.NoShrink(true))
+		ui.Box().Style(style.Width(14), style.Height(14), style.Radius(radiusTag), style.Background(p.routeColor(rid)), style.NoShrink(true))
 		disp(ui.Text(func() string { return r().Name }), p).Style(style.FontSize(tvNum), style.FontWeight(700), tvInk(p, p.ink), style.Grow(1), style.Basis(0), style.MinWidth(0), style.SingleLine(true), style.Ellipsis("…"))
 		ui.Show(func() bool { return u.pending("test:" + rid) }, func() {
 			shimmer(ui.Text(i18n.T("正在测速…", "Testing…")).Style(style.FontSize(tvSmall), tvInk(p, p.mute)), true, p)
@@ -970,7 +988,7 @@ func (u *UI) tvPickerBody(p *pal, rid string) {
 		for _, t := range policyTypes(rid) {
 			key, label := t[0], t[1]
 			on := func() bool { return cur() == key }
-			b := ui.ButtonBase().Key("tv-policy:"+key).Style(style.Direction(style.Vertical), style.Height(46), style.Padding(0, 18), style.Radius(23), style.Align(style.Center), style.Justify(style.Center), style.Background(p.card)).Role(ui.RoleRadio).Checked(on).Label(label).OnClick(func() {
+			b := ui.ButtonBase().Key("tv-policy:"+key).Style(style.Direction(style.Vertical), style.Height(46), style.Padding(0, 18), style.Radius(radiusPill), style.Align(style.Center), style.Justify(style.Center), style.Background(p.card)).Role(ui.RoleRadio).Checked(on).Label(label).OnClick(func() {
 				// A TV's list has no draft to apply: at once, as before.
 				u.setPolicyType(rid, key)
 				u.applyDraft(rid)
@@ -1050,7 +1068,7 @@ func (u *UI) tvNodeRow(p *pal, rid string, n *ui.Store[NodeView], start bool) {
 	name := n.Peek().Name
 	on := func() bool { r := u.route(rid); return r.Node == n.Get().Name && r.Broken == "" }
 	u.see(name, u.snap.Peek().route(rid).Main.URL)
-	b := ui.ButtonBase().Key("tv-node:"+name).Style(style.Direction(style.Horizontal), style.MinHeight(58), style.Padding(8, 18), style.Gap(14), style.Radius(p.r(12)), style.Align(style.Center), style.Margin(0, 0, 4+tvAir/2, 0),
+	b := ui.ButtonBase().Key("tv-node:"+name).Style(style.Direction(style.Horizontal), style.MinHeight(58), style.Padding(8, 18), style.Gap(14), style.Radius(p.r(radiusPanel)), style.Align(style.Center), style.Margin(0, 0, 4+tvAir/2, 0),
 		style.When(on, style.Background(p.card))).
 		Label(func() string { return n.Get().Display }).Role(ui.RoleRadio).Checked(on).OnClick(func() {
 		if u.app == nil { // a test's or demo's UI, with no app behind it
@@ -1076,7 +1094,7 @@ func (u *UI) tvNodeRow(p *pal, rid string, n *ui.Store[NodeView], start bool) {
 		ui.Show(on, func() {
 			// In use: the theme's dot and the words.
 			ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-				ui.Box().Style(style.Width(8), style.Height(8), style.Radius(4), style.Background(p.accentLine), style.NoShrink(true))
+				ui.Box().Style(style.Width(8), style.Height(8), style.Radius(radiusTag), style.Background(p.accentLine), style.NoShrink(true))
 				ui.Text(i18n.T("正在使用", "In use")).Style(style.FontSize(tvSmall), style.FontWeight(600), tvInk(p, p.ink2), style.NoWrap(true))
 			})
 		})
@@ -1165,12 +1183,12 @@ func (u *UI) tvRecvView(p *pal, title func() string) {
 		ui.Row().Style(style.Gap(30), style.Align(style.Center)).Children(func() {
 			t.code(p, 260, 12, 16)
 			ui.Column().Style(style.Gap(12), style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
-				disp(ui.Text(title), p).Style(style.FontSize(tvHead), style.FontWeight(800), tvInk(p, p.ink))
-				ui.Text(t.say).Style(style.FontSize(tvSmall), style.LineHeight(1.45), tvInk(p, p.mute))
+				disp(ui.Text(title), p).Style(style.FontSize(tvHead), style.FontWeight(700), tvInk(p, p.ink))
+				ui.Text(t.say).Style(style.FontSize(tvSmall), style.LineHeight(leadText), tvInk(p, p.mute))
 				ui.Show(t.live, func() {
-					ui.Text(t.url).Key("tv-url").Style(style.FontSize(tvBody+2), style.FontWeight(700), style.FontFeatures("tnum"), tvInk(p, p.ink), style.Padding(8, 12), style.Radius(p.r(10)), style.Background(p.card))
+					ui.Text(t.url).Key("tv-url").Style(style.FontSize(tvBody+2), style.FontWeight(700), style.FontFeatures("tnum"), tvInk(p, p.ink), style.Padding(8, 12), style.Radius(p.r(radiusCard)), style.Background(p.card))
 				})
-				ui.Text(t.statusText).Key("tv-status").Style(style.FontSize(tvSmall), style.LineHeight(1.4), tvInk(p, t.statusColor(p)))
+				ui.Text(t.statusText).Key("tv-status").Style(style.FontSize(tvSmall), style.LineHeight(leadText), tvInk(p, t.statusColor(p)))
 			})
 		})
 		ui.Row().Style(style.Gap(12)).Children(func() {

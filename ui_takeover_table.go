@@ -19,6 +19,13 @@ import (
 
 // takeoverTable is the rows.
 func (u *UI) takeoverTable(p *pal) {
+	u.takeoverWays(p)
+	u.takeoverShare(p)
+}
+
+// takeoverWays are the ways of taking over, each with its own switch and
+// what it has to set.
+func (u *UI) takeoverWays(p *pal) {
 	tk := func() Takeover { return u.snap.Get().Takeover }
 	// A phone's system has no system proxy: taking over is its VPN, which
 	// TUN carries, and 接管's switch turns both (setTakeover); so the VPN
@@ -97,6 +104,12 @@ func (u *UI) takeoverTable(p *pal) {
 		}).Disabled(func() bool { return u.pending("entry:tun") })
 	})
 	u.stunSection(p, tunOn)
+}
+
+// takeoverShare is the local port, opened to the LAN or not, and the
+// gateway.
+func (u *UI) takeoverShare(p *pal) {
+	tk := func() Takeover { return u.snap.Get().Takeover }
 	if !corePorts() {
 		return // iOS: no port, nor a gateway
 	}
@@ -152,10 +165,10 @@ func (u *UI) wayRow(p *pal, id, title, sub string, content func(), control func(
 	ui.Row().Style(style.Gap(18), style.Padding(14, 0), style.BorderColor(p.hair2), style.Align(style.Start), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 		ui.Column().Style(style.Width(180), style.Gap(3)).Children(func() {
 			u.share(entryMatch{id}, "entry:"+id, func() ui.Element {
-				return disp(ui.Text(title), p).Style(style.FontSize(18), style.FontWeight(700), style.TextColor(p.ink), style.NoWrap(true))
+				return disp(ui.Text(title), p).Style(style.FontSize(textSection), style.FontWeight(600), style.TextColor(p.ink), style.NoWrap(true))
 			}).Style(style.AlignSelf(style.Start))
 			if sub != "" {
-				ui.Text(sub).Style(style.FontSize(11.5), style.TextColor(p.mute))
+				ui.Text(sub).Style(style.FontSize(textMeta), style.TextColor(p.mute))
 			}
 		})
 		ui.Column().Style(style.Grow(1)).Children(content)

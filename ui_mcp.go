@@ -41,33 +41,39 @@ func mcpJSON(exe string) string {
 
 func (u *UI) mcpSection(p *pal, _ settings.Settings) {
 	sectionNote(p, i18n.T("让 Claude Code 等 agent 通过 MCP 读取并修改 Bowel 的配置", "Let agents such as Claude Code read and change Bowel's configuration over MCP"))
-	optRow(p, i18n.T("agent 变更时", "When an agent makes a change"), i18n.T("读取总是允许；修改时先问你、直接允许，或一律拒绝", "Reading is always allowed; a change asks you first, goes through, or is refused"), func() {
-		names := []string{i18n.T("询问", "Ask"), i18n.T("始终允许", "Always allow"), i18n.T("不允许", "Don't allow")}
-		u.optSegment(p, "mcppolicy", i18n.T("agent 变更时", "When an agent makes a change"), names, func() int {
-			s := u.shownSettings()
-			return max(0, slices.Index(settings.MCPPolicies, s.Policy()))
-		}, func(i int) {
-			v := settings.MCPPolicies[i]
-			u.setOpt(func(s *settings.Settings) { s.MCPPolicy = v })
+	optGroup(p, "", func() {
+		optRow(p, i18n.T("agent 变更时", "When an agent makes a change"), i18n.T("读取总是允许；修改时先问你、直接允许，或一律拒绝", "Reading is always allowed; a change asks you first, goes through, or is refused"), func() {
+			names := []string{i18n.T("询问", "Ask"), i18n.T("始终允许", "Always allow"), i18n.T("不允许", "Don't allow")}
+			u.optSegment(p, "mcppolicy", i18n.T("agent 变更时", "When an agent makes a change"), names, func() int {
+				s := u.shownSettings()
+				return max(0, slices.Index(settings.MCPPolicies, s.Policy()))
+			}, func(i int) {
+				v := settings.MCPPolicies[i]
+				u.setOpt(func(s *settings.Settings) { s.MCPPolicy = v })
+			})
 		})
 	})
-
-	optHeading(p, i18n.T("接入 agent", "Connect an agent"))
-	exe := mcpCommand()
-	u.mcpSnippet(p, "mcpClaude", "Claude Code", i18n.T("在终端运行这条命令", "Run this command in a terminal"), mcpClaudeCommand(exe))
-	u.mcpSnippet(p, "mcpJSON", i18n.T("其他客户端", "Other clients"), i18n.T("加到客户端的 MCP 配置里（stdio）；Bowel 没开时会自己打开", "Add this to the client's MCP config (stdio); Bowel opens itself when it isn't running"), mcpJSON(exe))
+	optGroup(p, i18n.T("接入 agent", "Connect an agent"), func() {
+		exe := mcpCommand()
+		u.mcpSnippet(p, "mcpClaude", "Claude Code", i18n.T("在终端运行这条命令", "Run this command in a terminal"), mcpClaudeCommand(exe))
+		u.mcpSnippet(p, "mcpJSON", i18n.T("其他客户端", "Other clients"), i18n.T("加到客户端的 MCP 配置里（stdio）；Bowel 没开时会自己打开", "Add this to the client's MCP config (stdio); Bowel opens itself when it isn't running"), mcpJSON(exe))
+		if searching() {
+			return
+		}
+		// The server's state and the agents' changes are the app's, outside
+		// the snapshot: made anew as it says they changed (settingsRedraw).
+		ui.Column().Style(style.Padding(11, 0), style.BorderColor(p.hair2), ruleB(p)).Children(func() {
+			ui.DynamicOn(u.set.outside.Get, func(int) { kv(p, u.mcpRows()) })
+		})
+	})
 	if searching() {
 		return
 	}
-	// The server's state and the agents' changes are the app's, outside
-	// the snapshot: made anew as it says they changed (settingsRedraw).
-	ui.Column().Style(style.Padding(11, 0), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0)).Children(func() {
-		ui.DynamicOn(u.set.outside.Get, func(int) { kv(p, u.mcpRows()) })
-	})
 
-	optHeading(p, i18n.T("最近的 agent 变更", "Recent agent changes"))
-	ui.Column().Children(func() {
-		ui.DynamicOn(u.set.outside.Get, func(int) { u.mcpChanges(p) })
+	optGroup(p, i18n.T("最近的 agent 变更", "Recent agent changes"), func() {
+		ui.Column().Children(func() {
+			ui.DynamicOn(u.set.outside.Get, func(int) { u.mcpChanges(p) })
+		})
 	})
 }
 
@@ -99,12 +105,12 @@ func (u *UI) mcpRows() [][2]string {
 func (u *UI) mcpChanges(p *pal) {
 	list := agentChanges()
 	if len(list) == 0 {
-		ui.Text(i18n.T("还没有", "None yet")).Style(style.FontSize(12), style.TextColor(p.mute), style.Padding(8, 0))
+		ui.Text(i18n.T("还没有", "None yet")).Style(style.FontSize(textMeta), style.TextColor(p.mute), style.Padding(8, 0))
 		return
 	}
 	for i, ch := range list {
-		ui.Row().Key("chg"+strconv.Itoa(i)).Style(style.Gap(10), style.Padding(7, 0), style.Align(style.Center), style.BorderColor(p.hair2), style.BorderWidth(0, 0, 1, 0)).Children(func() {
-			ui.Text(ch.At.Format("15:04:05")).Style(style.FontSize(11.5), style.TextColor(p.mute), style.Font("SF Mono, Menlo"), style.NoShrink(true))
+		ui.Row().Key("chg"+strconv.Itoa(i)).Style(style.Gap(10), style.Padding(7, 0), style.Align(style.Center), style.BorderColor(p.hair2), ruleB(p)).Children(func() {
+			ui.Text(ch.At.Format("15:04:05")).Style(style.FontSize(textMeta), style.TextColor(p.mute), style.Font("SF Mono, Menlo"), style.NoShrink(true))
 			word, col := i18n.T("已应用", "Applied"), p.good
 			switch ch.Outcome {
 			case "denied":
@@ -115,13 +121,13 @@ func (u *UI) mcpChanges(p *pal) {
 			if ch.Outcome == "failed" && p.console {
 				failTag(p, word, 10.5)
 			} else {
-				ui.Text(word).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(col), style.NoShrink(true))
+				ui.Text(word).Style(style.FontSize(textMeta), style.FontWeight(600), style.TextColor(col), style.NoShrink(true))
 			}
 			line := ch.Client + " · " + ch.What.String()
 			if ch.Error != "" {
 				line += " · " + firstLine(ch.Error)
 			}
-			ui.Text(line).Style(style.FontSize(12), style.TextColor(p.ink), style.NoWrap(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)).Tooltip(line)
+			ui.Text(line).Style(style.FontSize(textMeta), style.TextColor(p.ink), style.NoWrap(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)).Tooltip(line)
 		})
 	}
 }
@@ -135,7 +141,7 @@ func (u *UI) cmdSnippet(p *pal, key, title, desc, text string) {
 		ui.Row().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(8), style.Align(style.Center)).Children(func() {
 			in := ui.TextInput(ui.NewSignal(text)).ReadOnly(true)
 			in.Key(key+"-line").Label(title).
-				Style(style.FontSize(11.5), style.Font("SF Mono, Menlo"), style.TextColor(p.ink2), style.Padding(7, 10), style.Radius(p.r(7)), style.Background(p.card), style.BorderWidth(1), style.BorderColor(p.hair), style.Grow(1), style.Basis(0), style.MinWidth(0))
+				Style(style.FontSize(textMeta), style.Font("SF Mono, Menlo"), style.TextColor(p.ink2), style.Padding(7, 10), style.Radius(p.r(ctlR)), style.Background(p.card), style.BorderWidth(1), style.BorderColor(p.hair), style.Grow(1), style.Basis(0), style.MinWidth(0))
 			// Focused, it selects the whole command, ready to copy: by a
 			// press, once the press is over, which would put the caret
 			// where it let go.
@@ -177,7 +183,7 @@ func (u *UI) mcpSnippet(p *pal, key, title, desc, text string) {
 	c := ui.Current()
 	optWide(p, title, desc, func() {
 		ui.Row().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(8), style.Align(style.Start)).Children(func() {
-			ui.Text(text).Style(style.FontSize(11.5), style.Font("SF Mono, Menlo"), style.TextColor(p.ink2), style.Padding(7, 10), style.Radius(p.r(7)), style.Background(p.card), style.BorderWidth(1), style.BorderColor(p.hair), style.Grow(1), style.Basis(0), style.MinWidth(0)).Selectable()
+			ui.Text(text).Style(style.FontSize(textMeta), style.Font("SF Mono, Menlo"), style.TextColor(p.ink2), style.Padding(7, 10), style.Radius(p.r(ctlR)), style.Background(p.card), style.BorderWidth(1), style.BorderColor(p.hair), style.Grow(1), style.Basis(0), style.MinWidth(0)).Selectable()
 			btn(p, i18n.T("复制", "Copy")).Key(key + "-copy").OnClick(func() {
 				c.WriteClipboard(text)
 				u.settingsToast(i18n.T("已复制", "Copied ") + title)

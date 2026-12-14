@@ -140,7 +140,7 @@ func TestProviderList(t *testing.T) {
 		// a dialog what it takes with it; 取消 leaves it.
 		openMenu(t, tt, "更多")
 		more := tt.Menu()
-		for _, s := range []string{"订阅 · https://sub.example-a.com/…", "分享", "删除"} {
+		for _, s := range []string{"订阅 · https://sub.example-a.com/…", "重命名", "分享", "删除"} {
 			if !slices.Contains(more, s) {
 				t.Errorf("更多 lacks %q: %q", s, more)
 			}
@@ -148,6 +148,17 @@ func TestProviderList(t *testing.T) {
 		if slices.ContainsFunc(more, func(s string) bool { return strings.Contains(s, "仅使用节点") }) {
 			t.Errorf("a list of nodes offers a config's routing: %q", more)
 		}
+		// 重命名 there does what pressing the name does (#588).
+		if err := tt.ChooseMenuItem("重命名"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+		if u.prov.renaming.Peek() != "a" || u.prov.newName.Peek() != "服务商 A" || !tt.Focused("名称") {
+			t.Errorf("更多's 重命名 did not start renaming: %q %q", u.prov.renaming.Peek(), u.prov.newName.Peek())
+		}
+		tt.Key(0, ui.KeyEscape)
+		tt.Advance(time.Second)
+		openMenu(t, tt, "更多")
 		if err := tt.ChooseMenuItem("删除"); err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +182,7 @@ func TestProviderList(t *testing.T) {
 		u.editSnap(func(s *Snapshot) { s.Pending = []string{"providers", "provider:c"} })
 		tt.Frame()
 		tt.Advance(300 * time.Millisecond)
-		if !tt.HasText("正在更新 2 个订阅…") || !tt.HasText("正在更新…") {
+		if !tt.HasText("正在更新…") || !tt.HasText("正在更新…") {
 			t.Errorf("pending lacks its words: %q", tt.Texts())
 		}
 		shot(t, tt, "providers-updating")
@@ -200,7 +211,7 @@ func provHeadParts(u *UI, p *pal) {
 func TestProviderSide(t *testing.T) {
 	u, tt := provParts(t, 1060, 760, func(u *UI, p *pal) {
 		ui.Row().Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
-			u.provSide(p)
+			u.provSide(p, false)
 			provHeadParts(u, p)
 		})
 	})

@@ -50,7 +50,7 @@ jobs:
           cp resources/fonts/*.ttf resources/linux/fonts/*.ttf ~/.local/share/fonts/
           command -v fc-cache >/dev/null && fc-cache -f || true
           go test ./internal/settings/... ./internal/i18n/... ./internal/routes/... ./internal/mihomo/...
-          go test -run 'Test.*PageScale|TestMobileHasNoDesktopFontSize|TestDesktopFontSize|TestLargeText|TestPhone|TestAPKUpdate' .
+          go test -run 'Test.*PageScale|TestMobileHasNoDesktopFontSize|TestDesktopFontSize|TestLargeText|TestPhone|TestTablet|TestTVWindow|TestAPKUpdate' .
 
       - name: Install NDK
         run: |
@@ -116,8 +116,8 @@ jobs:
           aapt="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
           "$aapt" dump badging "$apk" | head -1 | tee /dev/stderr |
             grep -q "package: name='com.oboo.bowel' versionCode='[0-9]\{5,\}'"
-          for f in licenses/mihomo/LICENSE licenses/mihomo/SOURCE.txt geo/GeoSite.dat geo/GeoIP.dat; do
-            unzip -l "$apk" | grep -q "assets/resources/$f" || { echo "$apk has no $f" >&2; exit 1; }
+          for f in lib/arm64-v8a/libmihomo.so lib/arm64-v8a/liblauncher.so assets/resources/licenses/mihomo/LICENSE assets/resources/licenses/mihomo/SOURCE.txt assets/resources/geo/GeoSite.dat assets/resources/geo/GeoIP.dat; do
+            unzip -l "$apk" | grep -q "$f" || { echo "$apk has no $f" >&2; exit 1; }
           done
           apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
           "$apksigner" verify --verbose --print-certs "$apk"

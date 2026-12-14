@@ -42,7 +42,7 @@ func TestSetupFirstStep(t *testing.T) {
 			}
 		}
 		// The tabs and the state wait until there is something to show.
-		for _, s := range []string{"代理", "日志", "未接管"} {
+		for _, s := range []string{"总控", "日志", "未接管"} {
 			if tt.HasText(s) {
 				t.Errorf("first step shows %q", s)
 			}
@@ -50,6 +50,29 @@ func TestSetupFirstStep(t *testing.T) {
 		if !tt.Focused("添加提供商") {
 			t.Errorf("the input does not have the focus")
 		}
+	}
+}
+
+// TestSetupKeyboardKeepsTheFootClear: on a phone with the keyboard up and a
+// long paste in, the step scrolls over the foot: nothing of it is drawn
+// on 稍后再添加, and 添加 can be scrolled to.
+func TestSetupKeyboardKeepsTheFootClear(t *testing.T) {
+	u := setupFixture(t)
+	u.prov.focus = true
+	tt := ui.NewTester(u.view, 402, 874)
+	tt.SetInsets(62, 0, 336, 0)
+	tt.Advance(2 * time.Second)
+	u.prov.input.Set(strings.Repeat("ss://YWVzLTEyOC1nY206dGVzdA==@192.0.2.1:8388#HK\n", 8))
+	tt.Advance(2 * time.Second)
+	tt.Scroll(ui.Point{X: 200, Y: 160}, 0, 2000)
+	tt.Advance(time.Second)
+	foot, ok := tt.Find("稍后再添加")
+	add, ok2 := tt.Find("添加")
+	if !ok || !ok2 {
+		t.Fatalf("no foot or no 添加: %q", tt.Texts())
+	}
+	if add.Y+add.H > foot.Y {
+		t.Errorf("添加 at %v runs into the foot at %v", add, foot)
 	}
 }
 
@@ -122,7 +145,7 @@ func TestSetupSecondStep(t *testing.T) {
 		tt.Advance(2 * time.Second)
 		suffix := map[bool]string{false: "", true: "-dark"}[dark]
 		shot(t, tt, "setup-ready"+suffix)
-		for _, s := range []string{"个节点已就绪", "来自 服务商 A", "系统代理", "TUN", "暂不接管，先进入主界面"} {
+		for _, s := range []string{"个节点已就绪", "来自 服务商 A", "开启 Bowel", "暂不开启，先进入主界面"} {
 			if !tt.HasText(s) {
 				t.Errorf("second step lacks %q: %q", s, tt.Texts())
 			}
@@ -130,7 +153,7 @@ func TestSetupSecondStep(t *testing.T) {
 		u.editSnap(func(s *Snapshot) { s.Takeover.On = true })
 		tt.Frame()
 		tt.Advance(2 * time.Second)
-		if u.setup.on.Peek() || tt.HasText("暂不接管，先进入主界面") {
+		if u.setup.on.Peek() || tt.HasText("暂不开启，先进入主界面") {
 			t.Errorf("taking over did not end the first run")
 		}
 		if !tt.HasText("活动") {
@@ -157,7 +180,7 @@ func TestSetupAsksAboutAConfigsRouting(t *testing.T) {
 	tt.Frame()
 	tt.Advance(2 * time.Second)
 	shot(t, tt, "setup-ready-routing")
-	for _, s := range []string{"要按它的路由分流，还是只用它的节点？", "按它的路由分流", "只用节点", "系统代理", "TUN"} {
+	for _, s := range []string{"要按它的路由分流，还是只用它的节点？", "按它的路由分流", "只用节点", "开启 Bowel"} {
 		if !tt.HasText(s) {
 			t.Errorf("second step lacks %q: %q", s, tt.Texts())
 		}

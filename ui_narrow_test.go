@@ -50,6 +50,7 @@ func TestActivityNoMatchOneLine(t *testing.T) {
 // says ROUTE GROUPS on one line, and ＋ New stays whole in the
 // column.
 func TestRouteGroupsHeadOneLine(t *testing.T) {
+	onTablet(t)
 	for _, lang := range []string{"en", "zh"} {
 		i18n.Set(lang)
 		u := fixtureUI()
@@ -58,11 +59,11 @@ func TestRouteGroupsHeadOneLine(t *testing.T) {
 		tt := ui.NewTester(u.view, 1060, 760)
 		tt.Advance(2 * time.Second)
 		shot(t, tt, "narrow-route-groups-"+lang)
-		title := i18n.T("分组策略", "Route groups")
+		title := i18n.T("路由组", "Route groups")
 		var head ui.Rect
 		found := false
 		for _, a := range tt.AccessAll() {
-			if a.Name == title && a.Role != ui.RoleGroup && a.Bounds.H > 0 && (!found || a.Bounds.Y < head.Y) {
+			if a.Name == title && a.Role != ui.RoleGroup && a.Bounds.Y > barH && a.Bounds.H > 0 && (!found || a.Bounds.Y < head.Y) {
 				head, found = a.Bounds, true
 			}
 		}
@@ -96,11 +97,12 @@ func TestBoardRouteNamesWhole(t *testing.T) {
 	i18n.Set("en")
 	for _, id := range []string{"paper", "blueprint", "phosphor", "machine"} {
 		u, dark := skinned(fixtureUI(), id)
-		// The group that blocks: the map's legend has no line for it, so the
-		// name is the board's alone.
+		// Not taken over, the map has no legend, so the name is the board's
+		// alone.
 		u.editSnap(func(s *Snapshot) {
+			s.Takeover.On, s.State = false, StateOff
 			for i := range s.Routes {
-				if s.Routes[i].Reject {
+				if s.Routes[i].ID == "ai" {
 					s.Routes[i].Name = "Streaming"
 				}
 			}

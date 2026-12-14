@@ -36,6 +36,7 @@ func manyRoutesUI(t *testing.T) *UI {
 
 func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 	t.Run("routesNormal shows what fits and opens the rest", func(t *testing.T) {
+		onTablet(t)
 		u := manyRoutesUI(t)
 		tt := ui.NewTester(func() {
 			p := windowPal(palette())
@@ -53,10 +54,10 @@ func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 		if _, ok := tt.Find("Group14"); ok {
 			t.Errorf("Group14 shown in a cell with no room for it")
 		}
-		more, ok := tt.Find("个分组策略")
+		more, ok := tt.Find("个路由组")
 		if !ok {
 			for _, s := range tt.Texts() {
-				if strings.Contains(s, "个分组策略") {
+				if strings.Contains(s, "个路由组") {
 					ok = true
 				}
 			}
@@ -66,14 +67,14 @@ func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 		}
 		tt.Click("Group01")
 		tt.Advance(time.Second)
-		if u.page.Peek() != "routes" || u.cellSub().Peek() != "custom-1" {
-			t.Errorf("clicking Group01: got page=%q sub=%q, want routes/custom-1", u.page.Peek(), u.cellSub().Peek())
+		if u.cellX().Peek() != "routes" || u.cellSub().Peek() != "custom-1" {
+			t.Errorf("clicking Group01: got cell=%q sub=%q, want routes/custom-1", u.cellX().Peek(), u.cellSub().Peek())
 		}
-		u.page.Set("home")
+		u.cellX().Set("")
 		u.cellSub().Set("")
 		tt.Advance(time.Second)
 		for _, s := range tt.Texts() {
-			if strings.HasPrefix(s, "+") && strings.Contains(s, "个分组策略") {
+			if strings.HasPrefix(s, "+") && strings.Contains(s, "个路由组") {
 				if err := tt.Click(s); err != nil {
 					t.Fatal(err)
 				}
@@ -81,8 +82,8 @@ func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 			}
 		}
 		tt.Advance(time.Second)
-		if u.page.Peek() != "routes" || u.cellSub().Peek() != "" {
-			t.Errorf("clicking +N: got page=%q sub=%q, want routes and the list", u.page.Peek(), u.cellSub().Peek())
+		if u.cellX().Peek() != "routes" || u.cellSub().Peek() != "" {
+			t.Errorf("clicking +N: got cell=%q sub=%q, want routes and the list", u.cellX().Peek(), u.cellSub().Peek())
 		}
 	})
 
@@ -93,9 +94,7 @@ func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 		tt.Advance(time.Second)
 		shot(t, tt, "map-expanded-many-routes-before")
 
-		place := placeName(u.snap.Peek().Nodes[0])
-		firstLabel := "Group01 · " + place
-		lastLabel := "Group14 · " + place
+		firstLabel, lastLabel := "Group01", "Group14"
 		g1Before, ok1 := tt.Find(firstLabel)
 		g14Before, ok14 := tt.Find(lastLabel)
 		if !ok1 || !ok14 {
@@ -117,8 +116,8 @@ func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 
 		tt.Click(lastLabel)
 		tt.Advance(time.Second)
-		if u.page.Peek() != "routes" || u.cellSub().Peek() != "custom-14" {
-			t.Errorf("clicking scrolled map card: got page=%q sub=%q, want routes/custom-14", u.page.Peek(), u.cellSub().Peek())
+		if !u.drawer.open.Peek() || u.drawer.rid.Peek() != "custom-14" {
+			t.Errorf("clicking scrolled map card: the drawer %v on %q, want custom-14", u.drawer.open.Peek(), u.drawer.rid.Peek())
 		}
 	})
 
@@ -136,6 +135,7 @@ func TestHomeRoutesScrollWithManyGroups(t *testing.T) {
 	})
 
 	t.Run("map legend stays inside squeezed map and scrolls", func(t *testing.T) {
+		onTablet(t)
 		u := manyRoutesUI(t)
 		box := ui.Rect{X: 0, Y: 0, W: 700, H: 190}
 		tt := ui.NewTester(func() {

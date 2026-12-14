@@ -352,6 +352,8 @@ type engine struct {
 	// which does not animate.
 	motion motionEngine
 	moving []movingRef
+	// shows counts the frames that ended (presented).
+	shows int
 	// spareMoving is the storage of the list tick went through last,
 	// which the next takes up.
 	spareMoving  []movingRef
@@ -609,6 +611,9 @@ type engine struct {
 	afterEvent   []func()
 	focusMoved   []func(from, to nodeID)
 	beforeLayout []func()
+	// handBack gives the focus back to a row made anew (virtual.focusIn),
+	// before the next frame lays out, or a key that comes first.
+	handBack func()
 	groupKeys    func(k KeyEvent) bool
 	overlayKeys  func(k KeyEvent) bool
 	// madeIn hears a Show, For or Dynamic make its elements anew, in the
@@ -618,6 +623,8 @@ type engine struct {
 	// spatial moves the focus with the arrows by where the elements are
 	// (SetSpatialFocus).
 	spatial spatialKeys
+	// navHome is the group Back goes to (FocusHome).
+	navHome nodeRef
 	// repeat says the key the shortcut running took came as the
 	// auto-repeat of a key held (ShortcutRepeated).
 	repeat bool
@@ -965,7 +972,9 @@ func (e *engine) frame(now time.Time) {
 		e.sweepStyles()
 	}
 	e.inFrame, e.ahead = true, false
+	var shownAt time.Time // when the frame was presented, if it is
 	defer func() {
+		e.presented(now, shownAt)
 		// The next frame, if this one left something to do.
 		e.inFrame, e.asked, e.counted = false, false, false
 		if e.closing {
@@ -1090,6 +1099,7 @@ func (e *engine) frame(now time.Time) {
 	}
 	e.host.present(e.prev)
 	e.fstats.lap(phasePresent)
+	shownAt = e.clock()
 	if len(e.framed) > 0 || e.tracks != nil {
 		// What the frame showed, as sizes (Element.Size) and scroll
 		// places (ScrollState), is written in one batch: what reads

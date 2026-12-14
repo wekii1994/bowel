@@ -186,6 +186,9 @@ type nodeExt struct {
 	onMove   func(x, y float32)
 	onFocus  func(bool)
 	onScroll func(dx, dy float32) bool
+	// onPan takes of what a finger scrolls down in what is inside it
+	// (OnPan).
+	onPan func(PanEvent) float32
 	// onMenu opens the node's context menu at a point of the window;
 	// menuPress runs as a click opens one on the node or inside it, as a
 	// row of a collection is then chosen.
@@ -363,6 +366,8 @@ type nodeExt struct {
 	// (DimDisabled(false)).
 	ring     *ringOpts
 	undimmed bool
+	// remote is what it does by a remote (spatial_region.go).
+	remote *remoteOpts
 	// theme is the theme it and what is inside it show in (Themed).
 	theme *Theme
 	// zmode says its children painted in z order last (zorder.go).

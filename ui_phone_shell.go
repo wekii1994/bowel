@@ -29,6 +29,7 @@ import (
 	"github.com/egoist/mygo/ui/mobile"
 
 	"github.com/oboo/moho/internal/i18n"
+	"github.com/oboo/moho/internal/skinpack"
 )
 
 // phoneTap is the least height of what a finger presses.
@@ -50,7 +51,7 @@ type phoneUI struct {
 	// (phoneAddRuleSheet).
 	addRule *ui.Signal[bool]
 	// nodePickOpen / nodePickGroup: the quick node picker sheet opened from
-	// a group's row in 分组策略 (phoneRouteNodeSheet).
+	// a group's row in 路由组 (phoneRouteNodeSheet).
 	nodePickOpen  *ui.Signal[bool]
 	nodePickGroup *ui.Signal[string]
 	// tabBefore is the group's tab 加规则 turned to 分组规则, given back as
@@ -58,7 +59,7 @@ type phoneUI struct {
 	// one is held. Read in handlers only.
 	tabBefore string
 	tabTaken  bool
-	// groupDirect: the group open in 分组策略 came from 换节点 on the
+	// groupDirect: the group open in 路由组 came from 换节点 on the
 	// controls, not from the list, so back goes to the controls. Read in
 	// handlers only.
 	groupDirect *ui.Signal[bool]
@@ -101,7 +102,7 @@ func (u *UI) phoneRouter() *ui.Router { return u.phone.router }
 
 // phonePush shows the page at path over the tabs.
 func (u *UI) phonePush(path string) {
-	if u.phoneGroupInPlace(path) { // from 分组策略 open: in place
+	if u.phoneGroupInPlace(path) { // from 路由组 open: in place
 		return
 	}
 	u.phone.pageAt = u.page.Peek()
@@ -148,11 +149,14 @@ func (u *UI) phoneTakesBack() bool {
 	return u.phone.router.CanGoBack() || u.page.Get() != "home" || u.home.x.Get() != "" || u.phone.nodePickOpen.Get()
 }
 
-// phoneTabs are the tabs, by the pages of u.page.
-var phoneTabs = []struct {
+// phoneTabDef is a tab: the page of u.page it shows, its name and its icon.
+type phoneTabDef struct {
 	id, zh, en string
 	icon       *ui.SVG
-}{
+}
+
+// phoneTabs are the tabs, by the pages of u.page.
+var phoneTabs = []phoneTabDef{
 	{"home", "主控", "Control", tabRoute},
 	{"activity", "活动", "Activity", tabActivity},
 	{"providers", "提供商", "Provider", tabLayers},
@@ -161,8 +165,10 @@ var phoneTabs = []struct {
 
 // The tabs' icons, in the line of the settings' (icon, as their sidebar
 // draws them): 主控 a route between two places, 活动 traffic both ways, 提供商 the
-// stack of servers its subscriptions are, 设置 the gear of the title bar.
+// stack of servers its subscriptions are, 设置 the gear of the title bar;
+// 路由组, on a tablet's rail, one way that splits in two.
 var (
+	tabSplit    = icon(`<path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.17-2.87L3 3"/><path d="M15 9l6-6"/>`)
 	tabRoute    = icon(`<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H16a3.5 3.5 0 0 0 0-7H8a3.5 3.5 0 0 1 0-7h7.5"/>`)
 	tabActivity = icon(`<path d="M7 20V4"/><path d="M3 8l4-4 4 4"/><path d="M17 4v16"/><path d="M13 16l4 4 4-4"/>`)
 	tabLayers   = icon(`<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>`)
@@ -358,12 +364,17 @@ func (u *UI) phoneTabFace(p *pal, b ui.Element, id string, icon *ui.SVG, label s
 		ui.Box().Key("ind").Style(style.Width(64), style.Height(32), style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 			// Its fade is in its color: a layer of its own would be put
 			// over the icon on the phone's GPU.
-			ui.Box().Key("pill").Style(style.Position(style.Absolute), style.Top(0), style.Height(32), style.Radius(16),
+			ui.Box().Key("pill").Style(style.Position(style.Absolute), style.Top(0), style.Height(32), style.Radius(radiusPill),
 				style.Left(func() float32 { return (64 - iw.Get()) / 2 }), style.Width(iw.Get),
-				style.Background(func() style.Color { return ind.Alpha(fade.Get()) })).
+				style.Background(func() style.Color {
+					if remoteUI() && b.Focused() {
+						return style.Transparent // the focus's plate stands for it
+					}
+					return ind.Alpha(fade.Get())
+				})).
 				IgnoreInput(true).AccessHidden(true)
 			// The state layer under the finger.
-			ui.Box().Key("press").Style(style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill), style.Radius(16),
+			ui.Box().Key("press").Style(style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill), style.Radius(radiusPill),
 				style.Background(func() style.Color { return p.ink.Alpha(.08 * press.Get()) })).IgnoreInput(true).AccessHidden(true)
 			// Placed as the pill is, so that it is drawn over it: what is
 			// placed draws over what flows.
@@ -372,12 +383,12 @@ func (u *UI) phoneTabFace(p *pal, b ui.Element, id string, icon *ui.SVG, label s
 			})
 			if id == "providers" {
 				ui.Show(u.providerWarn, func() {
-					ui.Box().Style(style.Position(style.Absolute), style.Top(5), style.Right(18), style.Radius(p.r(4)), style.Background(p.warn), style.Width(7), style.Height(7))
+					ui.Box().Style(style.Position(style.Absolute), style.Top(5), style.Right(18), style.Radius(p.r(radiusTag)), style.Background(p.warn), style.Width(7), style.Height(7))
 				})
 			}
 		})
-		p.word(label).Style(style.FontSize(12), style.LineHeight(16.0/12), style.FontWeight(500), style.TextColor(col), style.NoWrap(true),
-			style.When(on, style.FontWeight(700)))
+		p.word(label).Style(style.FontSize(phoneTextLabel), style.LineHeight(16.0/12), style.FontWeight(500), style.TextColor(col), style.NoWrap(true),
+			style.When(on, style.FontWeight(600)))
 	})
 }
 
@@ -441,6 +452,18 @@ func decoFoot(p *pal) float32 {
 	return 46*min(1, w/1000) + 6
 }
 
+// railFoot is decoFoot for the pages of the window with the navigation
+// rail. Beside the rail the window is wide enough for the presents and the
+// holly to be at full size, and a page's last line ends in a link at the
+// right, over them.
+func railFoot(p *pal) float32 {
+	f := decoFoot(p)
+	if f > 0 && !railUnderNow() {
+		f += 10
+	}
+	return f
+}
+
 // packFoot reports whether p's pack lays something along the window's
 // bottom edge (a snowbank's ridge), which a page ends above.
 func packFoot(p *pal) bool {
@@ -453,7 +476,7 @@ func packFoot(p *pal) bool {
 	}
 	for _, l := range sf.Layers {
 		for _, it := range l.Items {
-			if m, ok := it.(map[string]any); ok && m["edge"] == "bottom" {
+			if o, ok := it.(*skinpack.Obj); ok && o.Get("edge") == "bottom" {
 				return true
 			}
 		}
@@ -482,11 +505,11 @@ func (u *UI) phoneSubPage(p *pal, rt *ui.Route, build func(u *UI, p *pal, r *ui.
 		// before it, the chevron on the title's middle. It stays: every
 		// page scrolls its own body under it, and back is always at hand.
 		ui.Row().Key("subbar").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Height(phoneSubHeadH), style.Background(p.paper), style.Padding(space1, phoneX, 0, 4), style.Gap(2), style.Align(style.Center)).Children(func() {
-			ui.ButtonBase().Key("back").Style(style.Width(phoneTap), style.Height(phoneTap), style.NoShrink(true), style.Radius(p.r(22)), style.Align(style.Center), style.Justify(style.Center),
+			ui.ButtonBase().Key("back").Style(style.Width(phoneTap), style.Height(phoneTap), style.NoShrink(true), style.Radius(p.r(radiusPill)), style.Align(style.Center), style.Justify(style.Center),
 				style.Pressed(style.Background(p.hair2))).
 				Label(i18n.T("返回", "Back")).OnClick(u.phoneBack).
 				Children(func() { phoneChevron(p.ink, true) })
-			disp(p.wordOf(title), p).Style(style.FontSize(22), style.FontWeight(700), style.LineHeight(1.2), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.Shrink(1), style.MinWidth(0)).Role(ui.RoleHeading)
+			disp(p.wordOf(title), p).Style(style.FontSize(phoneTextTitle), style.FontWeight(600), style.LineHeight(leadTight), style.TextColor(p.ink), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.Shrink(1), style.MinWidth(0)).Role(ui.RoleHeading)
 		})
 	})
 }
@@ -509,7 +532,7 @@ func phoneChevron(col style.Color, back bool) ui.Element {
 
 // phoneTitle is a tab page's big title, as the prototype's .ptitle.
 func phoneTitle(p *pal, s string) ui.Element {
-	return disp(ui.Text(s), p).Style(style.FontSize(30), style.FontWeight(700), style.LineHeight(1.2), style.TextColor(p.ink), style.Padding(space3, phoneX, space2, phoneX)).Role(ui.RoleHeading)
+	return disp(ui.Text(s), p).Style(style.FontSize(phoneTextPage), style.FontWeight(600), style.LineHeight(leadTight), style.TextColor(p.ink), style.Padding(space3, phoneX, space2, phoneX)).Role(ui.RoleHeading)
 }
 
 // phoneTitleEdge is the line between a tab page's title and its list once
@@ -528,7 +551,7 @@ func phoneTitleEdge(p *pal, st *ui.ScrollState) ui.Element {
 
 // phoneSec is a section's title in a list, as the prototype's .sec.
 func phoneSec(p *pal, s string) ui.Element {
-	return p.word(s).Style(style.FontSize(13), style.FontWeight(500), style.TextColor(p.mute), style.Padding(20, phoneX, 4, phoneX))
+	return p.word(s).Style(style.FontSize(phoneTextMeta), style.FontWeight(500), style.TextColor(p.mute), style.Padding(20, phoneX, 4, phoneX))
 }
 
 // phoneRow is a row of a list: at least 52 high, 16 in at the sides,
@@ -583,9 +606,9 @@ func phoneSheetOf(p *pal, open *ui.Signal[bool], title, sub func() string, need 
 			ui.Column().Style(style.Grow(1), style.Basis(0), style.MinHeight(0)).Children(func() {
 				ui.Show(func() bool { return title() != "" }, func() {
 					ui.Column().Style(style.Padding(4, phoneX, space2, phoneX), style.Gap(2), style.NoShrink(true)).Children(func() {
-						p.wordOf(title).Style(style.FontSize(17), style.FontWeight(650), style.TextColor(p.ink))
+						p.wordOf(title).Style(style.FontSize(phoneTextHead), style.FontWeight(600), style.TextColor(p.ink))
 						ui.Show(func() bool { return sub() != "" }, func() {
-							ui.Text(sub).Style(style.FontSize(13), style.LineHeight(1.35), style.TextColor(p.mute))
+							ui.Text(sub).Style(style.FontSize(phoneTextMeta), style.LineHeight(leadText), style.TextColor(p.mute))
 						})
 					})
 				})
@@ -615,9 +638,9 @@ func phoneSheetDetent(p *pal, sz ui.Size, safe ui.Insets, title, sub string, nee
 	head := float32(20 + space2) // the grabber
 	if title != "" {
 		w := sz.Width - 2*phoneX
-		head += 4 + space2 + phoneTextH(p, title, 17, 0, 0, w)
+		head += 4 + space2 + phoneTextH(p, title, phoneTextHead, 0, 0, w)
 		if sub != "" {
-			head += 2 + phoneTextH(p, sub, 13, 1.35, 0, w)
+			head += 2 + phoneTextH(p, sub, phoneTextMeta, leadText, 0, w)
 		}
 	}
 	return min(d, max(.15, (head+need+space5+safe.Bottom)/h))
@@ -651,7 +674,7 @@ func phoneRowsNeed(p *pal, w, side float32, rows []phoneLine) float32 {
 	for _, r := range rows {
 		t := phoneTextH(p, r.label, r.size, 0, 2, tw)
 		if r.sub != "" {
-			t += 2 + phoneTextH(p, r.sub, 13, 0, 2, tw)
+			t += 2 + phoneTextH(p, r.sub, phoneTextMeta, 0, 2, tw)
 		}
 		h += max(phoneRowH, 2*space2+t) + 1
 	}
@@ -687,7 +710,7 @@ func phonePick(p *pal, open *ui.Signal[bool], title string, opts func() []phoneO
 		var rows []phoneLine
 		side := float32(18 + space3) // the tick
 		for _, o := range opts() {
-			rows = append(rows, phoneLine{o.Label, 15, o.Sub})
+			rows = append(rows, phoneLine{o.Label, phoneTextBody, o.Sub})
 			if o.Trail != "" {
 				side = 18 + 2*space3 + 150
 			}
@@ -707,20 +730,20 @@ func phonePick(p *pal, open *ui.Signal[bool], title string, opts func() []phoneO
 					}
 				}).Children(func() {
 					ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
-						ui.Text(o.Label).Style(style.FontSize(15), style.FontWeight(500), style.TextColor(p.ink), style.MaxLines(2), style.Ellipsis("…"))
+						ui.Text(o.Label).Style(style.FontSize(phoneTextBody), style.FontWeight(500), style.TextColor(p.ink), style.MaxLines(2), style.Ellipsis("…"))
 						if o.Sub != "" {
-							ui.Text(o.Sub).Style(style.FontSize(13), style.TextColor(p.mute), style.MaxLines(2), style.Ellipsis("…"))
+							ui.Text(o.Sub).Style(style.FontSize(phoneTextMeta), style.TextColor(p.mute), style.MaxLines(2), style.Ellipsis("…"))
 						}
 					})
 					if o.Trail != "" {
-						ui.Text(o.Trail).Style(style.FontSize(14), style.TextColor(p.mute), style.NoWrap(true), style.Shrink(1), style.MaxWidth(150), style.Ellipsis("…"))
+						ui.Text(o.Trail).Style(style.FontSize(phoneTextNote), style.TextColor(p.mute), style.NoWrap(true), style.Shrink(1), style.MaxWidth(150), style.Ellipsis("…"))
 					}
 					ui.Text(func() string {
 						if on() {
 							return "✓"
 						}
 						return ""
-					}).Style(style.FontSize(16), style.FontWeight(700), style.TextColor(p.accLine()), style.Width(18), style.NoShrink(true))
+					}).Style(style.FontSize(phoneTextRow), style.FontWeight(600), style.TextColor(p.accLine()), style.Width(18), style.NoShrink(true))
 				})
 			})
 		})
@@ -728,24 +751,24 @@ func phonePick(p *pal, open *ui.Signal[bool], title string, opts func() []phoneO
 }
 
 // phoneSeg is a segmented control of 44-DIP segments, as the prototype's
-// .seg: ids and their labels, the one on raised, followed, and while busy
+// .seg: ids and their labels, the one on a block of its own, followed, and while busy
 // its word muted.
 func phoneSeg(p *pal, ids, labels []string, on func() string, busy func() bool, pick func(id string)) {
-	// Raised off the track: on a dark paper the card is all but the
+	// A block on the track: on a dark paper the card is all but the
 	// track's own color, so it is lifted toward the ink.
 	lift := p.card
 	if p.dark {
 		lift = p.paper.Mix(p.ink, .16)
 	}
-	ui.Row().Style(style.Gap(2), style.Padding(3), style.Radius(p.r(12)), style.Background(p.hair2)).Children(func() {
+	ui.Row().Style(style.Gap(2), style.Padding(3), style.Radius(p.r(radiusPanel)), style.Background(p.hair2)).Children(func() {
 		for i, id := range ids { // the segments are fixed
 			sel := func() bool { return on() == id }
-			b := ui.ButtonBase().Key("seg:"+id).Style(style.Grow(1), style.Basis(0), style.Height(phoneTap-4), style.Radius(p.r(9)), style.Align(style.Center), style.Justify(style.Center)).
+			b := ui.ButtonBase().Key("seg:"+id).Style(style.Grow(1), style.Basis(0), style.Height(phoneTap-4), style.Radius(p.r(radiusPanel-3)), style.Align(style.Center), style.Justify(style.Center)).
 				Role(ui.RoleRadio).Checked(sel).Label(labels[i])
 			if p.brackets() {
 				b.Style(style.Pressed(style.Background(p.hair2)))
 			} else {
-				b.Style(style.When(sel, style.Background(lift), style.Shadow(style.BoxShadow{Y: 1, Blur: 3, Color: style.RGBA(0, 0, 0, .18)})),
+				b.Style(style.When(sel, style.Background(lift)),
 					style.When(func() bool { return !sel() }, style.Pressed(style.Background(p.hair2))))
 			}
 			picked(b, p, sel).OnClick(func() {
@@ -753,8 +776,8 @@ func phoneSeg(p *pal, ids, labels []string, on func() string, busy func() bool, 
 					pick(id)
 				}
 			}).Children(func() {
-				p.word(labels[i]).Style(style.FontSize(15), style.FontWeight(500), style.TextColor(p.ink2), style.NoWrap(true),
-					style.When(sel, style.FontWeight(700), style.TextColor(p.ink)),
+				p.word(labels[i]).Style(style.FontSize(phoneTextBody), style.FontWeight(500), style.TextColor(p.ink2), style.NoWrap(true),
+					style.When(sel, style.FontWeight(600), style.TextColor(p.ink)),
 					style.When(func() bool { return sel() && busy() }, style.TextColor(p.mute)))
 			})
 		}

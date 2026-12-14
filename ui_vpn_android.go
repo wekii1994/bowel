@@ -100,56 +100,60 @@ func (u *UI) androidSettings(p *pal, _ settings.Settings) {
 
 	sectionNote(p, i18n.T("有的手机会在后台停掉 App，VPN 也就断了。下面几项让 Bowel 留在后台。",
 		"Some phones stop apps in the background, and the VPN with them. These keep Bowel running."))
-	// What the phone says, made anew as it changes, which is seldom.
-	ui.DynamicOn(keep.Get, func(k droidvpn.KeepAlive) {
-		batt := i18n.T("还在省电限制里：后台可能被停掉", "Battery optimization applies: it may be stopped in the background")
-		if k.BatteryExempt {
-			batt = i18n.T("已不受省电限制", "Not optimized")
-		}
-		optRow(p, i18n.T("不受省电限制", "Unrestricted battery use"), batt, func() {
-			if !k.BatteryExempt {
-				open("battery", "battery")
+	optGroup(p, "", func() {
+		// What the phone says, made anew as it changes, which is seldom.
+		ui.DynamicOn(keep.Get, func(k droidvpn.KeepAlive) {
+			batt := i18n.T("还在省电限制里：后台可能被停掉", "Battery optimization applies: it may be stopped in the background")
+			if k.BatteryExempt {
+				batt = i18n.T("已不受省电限制", "Not optimized")
 			}
+			optRow(p, i18n.T("不受省电限制", "Unrestricted battery use"), batt, func() {
+				if !k.BatteryExempt {
+					open("battery", "battery")
+				}
+			})
+			if k.Autostart {
+				optRow(p, i18n.T("允许后台启动", "Allow starting in the background"),
+					i18n.T("在手机管家里允许 Bowel 自启动和后台运行", "Let Bowel start and run in the background in the phone's manager"), func() { open("autostart", "autostart") })
+			}
+			always := i18n.T("在系统的 VPN 设置里打开 Bowel 的「始终开启的 VPN」，断了系统会把它拉起", "Turn on Bowel's Always-on VPN in the system's VPN settings: the system brings it back")
+			if k.AlwaysOn {
+				always = i18n.T("已是始终开启的 VPN", "Bowel is the always-on VPN")
+			}
+			optRow(p, i18n.T("始终开启的 VPN", "Always-on VPN"), always, func() { open("vpn", "vpn") })
 		})
-		if k.Autostart {
-			optRow(p, i18n.T("允许后台启动", "Allow starting in the background"),
-				i18n.T("在手机管家里允许 Bowel 自启动和后台运行", "Let Bowel start and run in the background in the phone's manager"), func() { open("autostart", "autostart") })
-		}
-		always := i18n.T("在系统的 VPN 设置里打开 Bowel 的「始终开启的 VPN」，断了系统会把它拉起", "Turn on Bowel's Always-on VPN in the system's VPN settings: the system brings it back")
-		if k.AlwaysOn {
-			always = i18n.T("已是始终开启的 VPN", "Bowel is the always-on VPN")
-		}
-		optRow(p, i18n.T("始终开启的 VPN", "Always-on VPN"), always, func() { open("vpn", "vpn") })
+		bootOn := func() bool { return !u.shownSettings().NoBootStart }
+		hidden := func() bool { return u.shownSettings().HideFromRecents }
+		u.optSwitch(p, "bootvpn", i18n.T("开机后恢复 VPN", "Restore the VPN after a restart"),
+			i18n.T("关机前开着，开机后自动连上", "On before the phone turned off: on again after it starts"), bootOn,
+			func(s *settings.Settings, on bool) { s.NoBootStart = !on })
+		u.optSwitch(p, "recents", i18n.T("在最近任务中隐藏", "Hide from recent apps"),
+			i18n.T("切换 App 时看不到 Bowel", "Bowel doesn't show when switching apps"), hidden,
+			func(s *settings.Settings, on bool) { s.HideFromRecents = on })
 	})
-	bootOn := func() bool { return !u.shownSettings().NoBootStart }
-	hidden := func() bool { return u.shownSettings().HideFromRecents }
-	u.optSwitch(p, "bootvpn", i18n.T("开机后恢复 VPN", "Restore the VPN after a restart"),
-		i18n.T("关机前开着，开机后自动连上", "On before the phone turned off: on again after it starts"), bootOn,
-		func(s *settings.Settings, on bool) { s.NoBootStart = !on })
-	u.optSwitch(p, "recents", i18n.T("在最近任务中隐藏", "Hide from recent apps"),
-		i18n.T("切换 App 时看不到 Bowel", "Bowel doesn't show when switching apps"), hidden,
-		func(s *settings.Settings, on bool) { s.HideFromRecents = on })
 
-	desc := i18n.T("这些 App 的流量不经过 Bowel 的 VPN，直接上网", "These apps go online directly, outside Bowel's VPN")
-	optRow(p, i18n.T("不走 Bowel 的 App", "Apps that skip Bowel"), desc, func() {
-		ui.Text(func() string {
-			if n := len(u.shownSettings().VPNExcluded); n > 0 {
-				return strconv.Itoa(n)
-			}
-			return i18n.T("没有", "None")
-		}).Style(style.FontSize(14), style.TextColor(p.mute))
-		u.provBtn(p, i18n.T("选择", "Choose"), false).Key("choose").OnClick(func() {
-			droidState.appsAt = time.Time{}
-			if ui.Untrack(onPhone) {
-				u.phonePush("/settings/vpn-apps")
-			} else {
-				pickOpen.Set(!pickOpen.Peek())
-			}
+	optGroup(p, "", func() {
+		desc := i18n.T("这些 App 的流量不经过 Bowel 的 VPN，直接上网", "These apps go online directly, outside Bowel's VPN")
+		optRow(p, i18n.T("不走 Bowel 的 App", "Apps that skip Bowel"), desc, func() {
+			ui.Text(func() string {
+				if n := len(u.shownSettings().VPNExcluded); n > 0 {
+					return strconv.Itoa(n)
+				}
+				return i18n.T("没有", "None")
+			}).Style(style.FontSize(textRow), style.TextColor(p.mute))
+			u.provBtn(p, i18n.T("选择", "Choose"), false).Key("choose").OnClick(func() {
+				droidState.appsAt = time.Time{}
+				if ui.Untrack(onPhone) {
+					u.phonePush("/settings/vpn-apps")
+				} else {
+					pickOpen.Set(!pickOpen.Peek())
+				}
+			})
 		})
-	})
-	// As wide as a tablet, the list opens in place.
-	ui.Show(func() bool { return pickOpen.Get() && !onPhone() }, func() {
-		ui.Column().Style(style.Height(360)).Children(func() { u.vpnAppsPage(p) })
+		// As wide as a tablet, the list opens in place.
+		ui.Show(func() bool { return pickOpen.Get() && !onPhone() }, func() {
+			ui.Column().Style(style.Height(360)).Children(func() { u.vpnAppsPage(p) })
+		})
 	})
 }
 
@@ -208,14 +212,14 @@ func (u *UI) vpnAppsPage(p *pal) {
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.paper)).Children(func() {
 		ui.Row().Style(style.NoShrink(true), style.Padding(space1, phoneX)).Children(func() {
 			ui.SearchField(query).
-				Placeholder(i18n.T("搜索 App", "Search apps")).Key("vpn-find").Style(style.Height(phoneTap), style.FontSize(15), style.Grow(1), style.Basis(0), style.MinWidth(0)).Label(i18n.T("搜索 App", "Search apps"))
+				Placeholder(i18n.T("搜索 App", "Search apps")).Key("vpn-find").Style(style.Height(phoneTap), style.FontSize(phoneTextBody), style.Grow(1), style.Basis(0), style.MinWidth(0)).Label(i18n.T("搜索 App", "Search apps"))
 		})
 		ui.Text(i18n.T("改动在下次连上 VPN 时生效；开着时会马上重连。", "Changes apply when the VPN connects; while it is on, it reconnects now.")).
-			Style(style.FontSize(13), style.TextColor(p.mute), style.Padding(0, phoneX, space2, phoneX))
+			Style(style.FontSize(textBody), style.TextColor(p.mute), style.Padding(0, phoneX, space2, phoneX))
 		u.vpnAppsCopyPaste(p, excluded, apps)
 		ui.ScrollView().Key("vpn-apps").Style(style.Grow(1), style.Basis(0), style.MinHeight(0)).Children(func() {
 			if len(apps) == 0 {
-				ui.Text(i18n.T("没有读到这台手机上的 App", "No apps could be read on this phone")).Style(style.FontSize(14), style.TextColor(p.mute), style.Padding(space4, phoneX))
+				ui.Text(i18n.T("没有读到这台手机上的 App", "No apps could be read on this phone")).Style(style.FontSize(textRow), style.TextColor(p.mute), style.Padding(space4, phoneX))
 			}
 			ui.For(list, func(a droidvpn.App) string { return a.Package }, func(a droidvpn.App) {
 				pkg := a.Package
@@ -224,9 +228,9 @@ func (u *UI) vpnAppsPage(p *pal) {
 					ui.Show(func() bool { l := list(); return len(l) > 0 && l[0].Package != pkg }, func() { phoneRule(p) })
 					phoneRow(p).Style(style.Width(style.Fill)).Role(ui.RoleCheckBox).Checked(on).Label(a.Name).OnClick(func() { set(a, !ui.Untrack(on)) }).Children(func() {
 						ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
-							ui.Text(a.Name).Style(style.FontSize(16), style.TextColor(p.ink), style.MaxLines(1))
+							ui.Text(a.Name).Style(style.FontSize(phoneTextRow), style.TextColor(p.ink), style.MaxLines(1))
 							if a.Name != a.Package {
-								ui.Text(a.Package).Style(style.FontSize(12), style.TextColor(p.mute), style.MaxLines(1))
+								ui.Text(a.Package).Style(style.FontSize(textMeta), style.TextColor(p.mute), style.MaxLines(1))
 							}
 						})
 						phoneFilterMark(p, on, false, func() style.Color { return p.ink }) // the box the activity filter's rows have
@@ -256,7 +260,7 @@ func (u *UI) vpnAppsCopyPaste(p *pal, had func() []string, apps []droidvpn.App) 
 	}
 	ui.Text(i18n.T("导入导出的是不走 Bowel 的包名，每行一个；别的客户端\"只代理选中 App\"的列表，在这里意思正好相反。",
 		"Import and export carry the package names that skip Bowel, one per line; another client's list of apps to proxy means the opposite here.")).
-		Style(style.FontSize(13), style.TextColor(p.mute), style.Padding(0, phoneX, space2, phoneX))
+		Style(style.FontSize(textBody), style.TextColor(p.mute), style.Padding(0, phoneX, space2, phoneX))
 	ui.Row().Style(style.NoShrink(true), style.Gap(space2), style.Padding(0, phoneX, space2, phoneX)).Children(func() {
 		u.provBtn(p, i18n.T("从剪贴板导入", "Import"), false).Key("vpn-import").OnClick(func() {
 			// Read on the tap only: Android tells the person each time an

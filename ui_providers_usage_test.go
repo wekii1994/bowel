@@ -17,14 +17,14 @@ import (
 func TestProviderUsageWords(t *testing.T) {
 	u, tt := provParts(t, 1060, 760, func(u *UI, p *pal) {
 		ui.Row().Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
-			u.provSide(p)
+			u.provSide(p, false)
 			provHeadParts(u, p)
 		})
 	})
 	u.prov.open.Set("a")
 	tt.Frame()
 	tt.Advance(time.Second)
-	for _, s := range []string{"69.0 GB · 48 天", "12.0 GB · 5 天"} {
+	for _, s := range []string{"69.0 GB · 48 天", "69.0 GB", "48 天", "12.0 GB", "5 天"} {
 		if !tt.HasText(s) {
 			t.Errorf("lacks %q: %q", s, tt.Texts())
 		}

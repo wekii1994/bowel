@@ -252,3 +252,89 @@ func TestMobilePageScaleSwipeBack(t *testing.T) {
 		})
 	}
 }
+
+func TestMobilePageScaleTabletAndTV(t *testing.T) {
+	t.Run("tablet-preserves-shell", func(t *testing.T) {
+		wasMobile, wasTablet := onMobile, tabletTest
+		onMobile, tabletTest = true, true
+		defer func() { onMobile, tabletTest = wasMobile, wasTablet }()
+
+		for _, tc := range []struct {
+			w, h      float32
+			scalePct  int
+			wantUnder bool
+		}{
+			{800, 600, 120, false},
+			{640, 960, 120, true},
+			{640, 960, 60, true},
+		} {
+			u := fixtureUI()
+			u.editSnap(func(s *Snapshot) { s.Settings.PageScale = tc.scalePct })
+			var c *ui.Context
+			var pad, under bool
+			tt := ui.NewTester(func() {
+				c = ui.Current()
+				u.view()
+				ui.Dynamic(func() {
+					pad = onPad()
+					under = railUnderNow()
+				})
+			}, tc.w, tc.h)
+			tt.SetInsets(24, 0, 16, 0)
+			tt.Advance(time.Second)
+
+			wantZoom := float32(tc.scalePct) / 100
+			if z := c.Zoom(); math.Abs(float64(z-wantZoom)) > 0.001 {
+				t.Fatalf("%gx%g@%d%%: Zoom() = %v, want %v", tc.w, tc.h, tc.scalePct, z, wantZoom)
+			}
+			if u.shell != "tablet" {
+				t.Fatalf("%gx%g@%d%%: shell = %q, want tablet", tc.w, tc.h, tc.scalePct, u.shell)
+			}
+			if !pad {
+				t.Fatalf("%gx%g@%d%%: onPad unexpectedly false", tc.w, tc.h, tc.scalePct)
+			}
+			if under != tc.wantUnder {
+				t.Fatalf("%gx%g@%d%%: railUnderNow = %v, want %v", tc.w, tc.h, tc.scalePct, under, tc.wantUnder)
+			}
+			if tc.w == 800 && tc.scalePct == 120 {
+				u.page.Set("settings")
+				tt.Advance(time.Second)
+				if err := tt.Click("外观"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Advance(time.Second)
+				if !tt.HasText("页面缩放") {
+					t.Fatalf("tablet appearance missing 页面缩放: %q", tt.Texts())
+				}
+			}
+			noUntracked(t, tt)
+			tt.Close()
+		}
+	})
+
+	t.Run("tv-hides-page-scale", func(t *testing.T) {
+		wasMobile, wasTV := onMobile, onTV
+		onMobile, onTV = true, true
+		defer func() { onMobile, onTV = wasMobile, wasTV }()
+
+		u := fixtureUI()
+		u.editSnap(func(s *Snapshot) { s.Settings.PageScale = 80 })
+		u.page.Set("settings")
+		var c *ui.Context
+		tt := ui.NewTester(func() { c = ui.Current(); u.view() }, 960, 540)
+		defer tt.Close()
+		tt.Advance(time.Second)
+
+		if z := c.Zoom(); z != 1 {
+			t.Fatalf("TV Zoom() = %v, want 1", z)
+		}
+		if err := tt.Click("外观"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+		if tt.HasText("页面缩放") {
+			t.Fatalf("TV settings should hide 页面缩放: %q", tt.Texts())
+		}
+		noUntracked(t, tt)
+	})
+}
