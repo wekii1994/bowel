@@ -17,7 +17,10 @@ func TestAPKUpdateArch(t *testing.T) {
 			t.Errorf("apkArch(%q) = %q, want %q", goarch, got, want)
 		}
 	}
-	r := "https://github.com/21stware/bowel/releases"
+	r := "https://github.com/wekii1994/bowel/releases"
+	if apkReleasesURL != r {
+		t.Errorf("apkReleasesURL = %q, want %q", apkReleasesURL, r)
+	}
 	if got, want := apkURL(r, "v0.4.14", "arm"), r+"/download/v0.4.14/bowel-0.4.14-android-armv7.apk"; got != want {
 		t.Errorf("apkURL = %q, want %q", got, want)
 	}
