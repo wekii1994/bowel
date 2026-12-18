@@ -10,7 +10,7 @@ Bowel; macOS, Windows, Linux ve Android için <a href="https://github.com/MetaCu
 
 <p align="center">
   <a href="https://github.com/21stware/bowel/releases/latest"><b>İndir</b></a> ·
-  <a href="https://bowel.dev/en/">Web Sitesi</a> ·
+  <a href="https://bowel.dev/">Web Sitesi</a> ·
   <a href="https://bowel.dev/en/docs/">Belgeler</a> ·
   <a href="https://t.me/+BI3KVgBn7SE3YjVh">Telegram</a> ·
   <a href="README.md">English</a> ·
@@ -23,6 +23,17 @@ Bowel; macOS, Windows, Linux ve Android için <a href="https://github.com/MetaCu
 <p align="center">
   <a href="https://github.com/21stware/bowel/releases/latest"><img src="https://img.shields.io/github/v/release/21stware/bowel?label=release" alt="Son sürüm"></a>
   <a href="https://github.com/21stware/bowel/releases"><img src="https://img.shields.io/github/downloads/21stware/bowel/total?label=downloads" alt="İndirmeler"></a>
+</p>
+
+<p align="center">
+  <a href="https://willingforce.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/willingforce/banner-dark.png">
+      <img src="assets/willingforce/banner.png" width="440" alt="Operated by willingforce">
+    </picture>
+  </a>
+  <br>
+  <sub>Willingforce LLC tarafından işletilmektedir (<a href="https://willingforce.com">https://willingforce.com</a>)</sub>
 </p>
 
 <p align="center">
@@ -68,7 +79,7 @@ Sistem vekil sunucusu (proxy) devralmasını açıp kapatın, vekil sunucu modla
 <img src="site/shots/panel-en.webp" width="300" alt="Menü çubuğu paneli">
 
 ### Temalar
-Tüm arayüzün görünümünü değiştiren on yedi tema.
+Tüm arayüzün görünümünü değiştiren on yedi tema; topluluğun yaptıkları [tema galerisinde](https://bowel.dev/skins/), Bowel tek tıkla açar.
 
 <table>
   <tr>
@@ -98,6 +109,7 @@ Tüm arayüzün görünümünü değiştiren on yedi tema.
   </tr>
   <tr>
     <td><img src="site/shots/skin-samaritan-en.webp" alt="Samaritan"><br><sub>Samaritan</sub></td>
+    <td><img src="site/shots/skin-christmas-en.webp" alt="Christmas"><br><sub>Christmas</sub></td>
   </tr>
 </table>
 
@@ -250,7 +262,7 @@ go tool mygo build -platform ios/simulator .   # the app, for the simulator
 
 - Nasıl çalıştığı ve kodun nerede olduğu: [docs/architecture.md](docs/architecture.md)
 - Ürünün bilgi mimarisi: [docs/product-ia.md](docs/product-ia.md)
-- Web sitesi statiktir ve `site/` içindedir; önizlemek için `site/index.html` dosyasını açın. Belgeleri `docs/guide/` içindeki Markdown dosyalarından (ve `docs/cli*.md`, `docs/gateway.md`) `docs-site/` içindeki Fumadocs uygulamasıyla oluşturulur; sayfaların sırası onun `pages.ts` dosyasındadır: Node.js 22 kuruluyken `python3 scripts/build-site.py` tüm siteyi `build/site/` içine yazar. Değişiklikler `main` dalına ulaştığında yayına girer. Bowel'ın nasıl kullanıldığına dair bir değişiklik, aynı pull request içinde her iki dildeki `docs/guide/` sayfasını da günceller.
+- Web sitesi statiktir ve `site/` içindedir: sayfalar İngilizce yazılır, Geleneksel Çince, Japonca ve Korece `scripts/site-i18n.json` içindedir. `python3 scripts/build-site.py --no-docs` sayfaları Node.js olmadan `build/site/` içine yazar; `python3 -m http.server -d build/site` ile önizleyin. Belgeleri `docs/guide/` içindeki Markdown dosyalarından (ve `docs/cli*.md`, `docs/gateway.md`) `docs-site/` içindeki Fumadocs uygulamasıyla oluşturulur; sayfaların sırası onun `pages.ts` dosyasındadır: Node.js 22 kuruluyken `python3 scripts/build-site.py` tüm siteyi `build/site/` içine yazar. Değişiklikler `main` dalına ulaştığında yayına girer. Bowel'ın nasıl kullanıldığına dair bir değişiklik, aynı pull request içinde her iki dildeki `docs/guide/` sayfasını da günceller.
 - Sürüm yayınlamak için `mygo.json` içinde sürümü ayarlayın ve `v0.2.0` gibi eşleşen bir etiket (tag) gönderin. GitHub Actions macOS, Windows, Linux ve Android sürümlerini derler ve tek bir sürüm olarak yayınlar. iOS yalnızca iş akışı elle çalıştırıldığında derlenir ve yayınlanmaz.
 
 Bowel eskiden Moho olarak adlandırılıyordu. Go modülü hâlâ `github.com/oboo/moho` ve paket kimliği `dev.moho.app` şeklindedir; bu da macOS'in kamera ve ekran kaydı izinlerini korur. İlk açılışta `~/Library/Application Support/Moho` içindeki veriler `…/bowel` konumuna taşınır.
@@ -267,7 +279,7 @@ Bowel eskiden Moho olarak adlandırılıyordu. Go modülü hâlâ `github.com/ob
 
 ## Lisans
 
-Bowel, yalnızca ticari olmayan kullanıma izin veren [PolyForm Noncommercial License 1.0.0](LICENSE) altında lisanslanmıştır. Ticari lisans için [bir issue açın](https://github.com/21stware/bowel/issues).
+Bowel, yalnızca ticari olmayan kullanıma izin veren [PolyForm Noncommercial License 1.0.0](LICENSE) altında lisanslanmıştır. Ticari lisansları, Bowel'ı işleten Willingforce LLC verir: [support@willingforce.com](mailto:support@willingforce.com) adresine yazın veya [bir issue açın](https://github.com/21stware/bowel/issues).
 
 Linux dağıtımları, paket depoları ve uygulama mağazaları, bir işletme olup olmadıklarına bakılmaksızın [paketleme istisnası](PACKAGING-EXCEPTION.md) kapsamında Bowel'ı kaynaktan derleyip dağıtabilir. Kullanıcıları yine Bowel'ı yalnızca ticari olmayan amaçlarla edinir.
 

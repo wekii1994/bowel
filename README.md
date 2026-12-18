@@ -10,7 +10,7 @@ Bowel is a <a href="https://github.com/MetaCubeX/mihomo">mihomo</a> (Clash Meta)
 
 <p align="center">
   <a href="https://github.com/21stware/bowel/releases/latest"><b>Download</b></a> ·
-  <a href="https://bowel.dev/en/">Website</a> ·
+  <a href="https://bowel.dev/">Website</a> ·
   <a href="https://bowel.dev/en/docs/">Docs</a> ·
   <a href="https://t.me/+BI3KVgBn7SE3YjVh">Telegram</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
@@ -20,6 +20,17 @@ Bowel is a <a href="https://github.com/MetaCubeX/mihomo">mihomo</a> (Clash Meta)
 <p align="center">
   <a href="https://github.com/21stware/bowel/releases/latest"><img src="https://img.shields.io/github/v/release/21stware/bowel?label=release" alt="Latest release"></a>
   <a href="https://github.com/21stware/bowel/releases"><img src="https://img.shields.io/github/downloads/21stware/bowel/total?label=downloads" alt="Downloads"></a>
+</p>
+
+<p align="center">
+  <a href="https://willingforce.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/willingforce/banner-dark.png">
+      <img src="assets/willingforce/banner.png" width="440" alt="Operated by willingforce">
+    </picture>
+  </a>
+  <br>
+  <sub>Operated by Willingforce LLC (<a href="https://willingforce.com">https://willingforce.com</a>)</sub>
 </p>
 
 <p align="center">
@@ -65,7 +76,7 @@ Toggle system proxy takeover, switch proxy modes, and pick the node for traffic 
 <img src="site/shots/panel-en.webp" width="300" alt="Menu bar panel">
 
 ### Skins
-Seventeen skins that change the look of the whole interface.
+Seventeen skins that change the look of the whole interface, and more made by the community in the [skin gallery](https://bowel.dev/skins/), which Bowel opens with a click.
 
 <table>
   <tr>
@@ -95,6 +106,7 @@ Seventeen skins that change the look of the whole interface.
   </tr>
   <tr>
     <td><img src="site/shots/skin-samaritan-en.webp" alt="Samaritan"><br><sub>Samaritan</sub></td>
+    <td><img src="site/shots/skin-christmas-en.webp" alt="Christmas"><br><sub>Christmas</sub></td>
   </tr>
 </table>
 
@@ -247,7 +259,7 @@ go tool mygo build -platform ios/simulator .   # the app, for the simulator
 
 - How it works and where the code is: [docs/architecture.md](docs/architecture.md)
 - The product's information architecture: [docs/product-ia.md](docs/product-ia.md)
-- The website is static, in `site/`; open `site/index.html` to preview it. Its docs are made from the Markdown in `docs/guide/` (and `docs/cli*.md`, `docs/gateway.md`) by the Fumadocs app in `docs-site/`, whose `pages.ts` lists them in order: with Node.js 22, `python3 scripts/build-site.py` writes the whole site to `build/site/`. Changes go live when they reach `main`. A change to how Bowel is used updates its page in `docs/guide/`, in both languages, in the same pull request.
+- The website is static, in `site/`: pages written in English, with Traditional Chinese, Japanese and Korean in `scripts/site-i18n.json`. `python3 scripts/build-site.py --no-docs` builds the pages into `build/site/` without Node.js, and `python3 -m http.server -d build/site` serves them. Its docs are made from the Markdown in `docs/guide/` (and `docs/cli*.md`, `docs/gateway.md`) by the Fumadocs app in `docs-site/`, whose `pages.ts` lists them in order: with Node.js 22, `python3 scripts/build-site.py` writes the whole site to `build/site/`. Changes go live when they reach `main`. A change to how Bowel is used updates its page in `docs/guide/`, in both languages, in the same pull request.
 - To release, set the version in `mygo.json` and push a matching tag, such as `v0.2.0`. GitHub Actions builds macOS, Windows, Linux and Android and publishes them as one release. iOS builds only when the workflow is run by hand, and isn't published.
 
 Bowel was called Moho. The Go module is still `github.com/oboo/moho` and the bundle identifier `dev.moho.app`, which keeps macOS's camera and screen-recording permissions. On first launch the data in `~/Library/Application Support/Moho` moves to `…/bowel`.
@@ -264,7 +276,7 @@ Bowel was called Moho. The Go module is still `github.com/oboo/moho` and the bun
 
 ## License
 
-Bowel is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE), which allows noncommercial use only. For a commercial license, [open an issue](https://github.com/21stware/bowel/issues).
+Bowel is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE), which allows noncommercial use only. Commercial licenses are issued by Willingforce LLC, which operates Bowel: write to [support@willingforce.com](mailto:support@willingforce.com) or [open an issue](https://github.com/21stware/bowel/issues).
 
 Linux distributions, package repositories and app stores may build Bowel from source and distribute it, whether or not they are a business, under the [packaging exception](PACKAGING-EXCEPTION.md). Its users still get Bowel for noncommercial use only.
 
