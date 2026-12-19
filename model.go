@@ -72,6 +72,8 @@ type Snapshot struct {
 	ConfigPath string            `json:"configPath"`
 	// OpenAtLogin: Moho is a login item.
 	OpenAtLogin bool `json:"openAtLogin"`
+	// ClashLinks is whether clash:// links open Bowel.
+	ClashLinks ClashLinksView `json:"clashLinks"`
 	// LoginNeedsAdmin: on Windows the program is marked to run as
 	// administrator, and Windows then skips it at login.
 	LoginNeedsAdmin bool `json:"loginNeedsAdmin,omitempty"`
@@ -390,8 +392,8 @@ type NodeView struct {
 // failed because the site answered and turned the node away, as the sites
 // that say so by their status do (routes.Expected), not because nothing
 // answered. Error is why a test that failed otherwise did, once that is
-// known: "dns", its server's name did not resolve; "tcp", it did, and the
-// node still did not answer.
+// known: "dns", the core could not resolve its server's name; "tcp", it
+// did, and the node still did not answer.
 type NodeTest struct {
 	Delay   int    `json:"delay"`
 	Tested  bool   `json:"tested"`
@@ -465,6 +467,9 @@ type ProviderView struct {
 	// NamesUnresolved: most of its nodes that failed did so because their
 	// servers' names did not resolve; its names may need its own DNS.
 	NamesUnresolved bool `json:"namesUnresolved,omitempty"`
+	// DNSSilent, with NamesUnresolved: most of them because the core's DNS
+	// servers gave no answer; it is those that need changing.
+	DNSSilent bool `json:"dnsSilent,omitempty"`
 }
 
 // ChainView is a composite node's two segments.
@@ -621,6 +626,9 @@ type Conn struct {
 	End      time.Time `json:"end,omitzero"`
 	Status   string    `json:"status"` // active, closed, failed, blocked
 	Error    string    `json:"error,omitempty"`
+	// Why is why a blocked one was refused (core.Why…): its Route is then
+	// the group it was refused for, and Rule that group's rule.
+	Why string `json:"why,omitempty"`
 	// Source is the client's address: this computer's own, or a device's
 	// on the LAN that goes through the gateway (DeviceView.IP).
 	Source string `json:"source,omitempty"`
@@ -631,4 +639,8 @@ type LogLine struct {
 	Time  time.Time `json:"time"`
 	Level string    `json:"level"` // debug, info, warning, error
 	Text  string    `json:"text"`
+	// Route and Why are whose connection a line says was refused, and why
+	// (core.Why…).
+	Route string `json:"route,omitempty"`
+	Why   string `json:"why,omitempty"`
 }

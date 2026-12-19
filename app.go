@@ -64,9 +64,10 @@ type App struct {
 	devs      devices  // the devices that use the gateway
 	loc       *locate.Locator
 	http      *http.Client
-	coreBin   string      // the bundled core
-	tunBin    string      // the copy TUN runs: setuid, or on Windows started elevated
-	tunStale  atomic.Bool // tunBin is another version than coreBin
+	coreBin   string                        // the bundled core
+	tunBin    string                        // the copy TUN runs: setuid, or on Windows started elevated
+	refusals  atomic.Pointer[core.Refusals] // the last config's, nil for an imported one (whyRefused)
+	tunStale  atomic.Bool                   // tunBin is another version than coreBin
 	// tunFault is why the core at tunBin did not start; while it is set
 	// the bundled core runs in its place, with TUN out of its config.
 	tunFault  atomic.Pointer[string]
@@ -100,6 +101,8 @@ type App struct {
 	// Mac asking for an administrator: the status then offers the
 	// authorization in place of another try (issue 189).
 	proxyAdmin, dnsAdmin atomic.Bool
+	// clash is whether clash:// links come to Bowel (app_clashlinks.go).
+	clash clashLinks
 	// openAtLogin is whether Moho is a login item, as last read.
 	openAtLogin bool
 	// loginNeedsAdmin: Windows won't start it at login, for the program is
@@ -159,8 +162,13 @@ type App struct {
 	monCancel   context.CancelFunc
 	lastHash    [32]byte
 	emitQueued  bool
-	win         *mygo.Window
-	ui          *UI
+	// win and ui are the interface: nil before start, in a daemon, and
+	// while 轻量模式 has let it go (app_lightweight.go). open makes it, its
+	// window hidden or shown: openWindow, set as the app starts with one, so
+	// nil says the app has no interface at all.
+	win  *mygo.Window
+	ui   *UI
+	open func(hidden bool)
 
 	// picks are what the scheduled download tests chose, by route id, and
 	// downloadTried when each was last started; downloading, that some are
@@ -173,7 +181,8 @@ type App struct {
 	// for goroutines that may not wait on the main thread to ask.
 	winShown atomic.Bool
 	// trayTrim releases baked canvases and trims process memory after all
-	// desktop windows stay hidden in the tray for trayTrimAfter.
+	// desktop windows stay hidden in the tray for trayTrimAfter; in 轻量模式
+	// it lets the whole interface go.
 	trayTrim *time.Timer
 	// showGen counts calls to showWindow, so a prompt does not hide a
 	// window the user brought back while it waited for an answer.
@@ -226,6 +235,7 @@ func newApp() (*App, error) {
 	}
 	migrateData(data)
 	migrateFlutter(data) // Android: the Flutter app's, which this one updates
+	dropExports(data)
 	fresh := !exists(filepath.Join(data, "settings.json"))
 	st, err := settings.Open(data)
 	if err != nil {
@@ -301,6 +311,7 @@ func newApp() (*App, error) {
 	a.keepRuleSets()
 	a.mon.SkipGroup = core.ProbeGroup // the location probe's own traffic
 	a.mon.FindProcess = procinfo.New().Find
+	a.mon.Why = a.whyRefused
 	a.mon.Mine = gateway.LocalAddrs
 	a.mon.Every = a.pollEvery
 	a.devs.path = filepath.Join(data, "gateway-devices.json")
@@ -442,9 +453,11 @@ func (a *App) start() {
 	registerFonts()
 	a.openAtLogin = mygo.App.OpenAtLogin()
 	a.loginNeedsAdmin = loginNeedsAdmin()
+	a.lookClashLinks()
 	a.upd.notify = a.emit
 	a.loadUpdateOutcome(mygo.App.Version())
-	a.openWindow()
+	a.startInterface(a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin())
+	startSkinDev()
 	if desktopServices() { // a phone has no tray: mygo would only log that it can't
 		a.setupTray()
 	}
@@ -473,12 +486,29 @@ func (a *App) start() {
 	a.startNearby()
 }
 
-func (a *App) openWindow() {
+// startInterface opens the main window as the app starts, or keeps it
+// hidden in the menu bar; in 轻量模式 a hidden one is not made until it is
+// asked for.
+func (a *App) startInterface(hidden bool) {
+	a.mu.Lock()
+	a.open = a.openWindow
+	a.mu.Unlock()
+	if hidden && a.lightweight() {
+		a.syncDock()
+		return
+	}
+	a.open(hidden)
+}
+
+// openWindow makes the interface, its window hidden or shown. On the main
+// thread.
+func (a *App) openWindow(hidden bool) {
 	u := newUI(a)
 	// Before the window, so that its first frame already knows what there
 	// is: nothing to list opens on the first-run screen.
 	u.setSnapshot(a.snapshot())
 	u.setup.on.Set(len(u.snap.Peek().Providers) == 0)
+	u.tick.Set(a.tick())
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title: "Bowel", Width: 1060, Height: 760, MinWidth: 960, MinHeight: 660,
 		TitleBarStyle: mygo.TitleBarHidden, StateKey: "main",
@@ -493,14 +523,17 @@ func (a *App) openWindow() {
 		BackgroundColor: "light-dark(#f6f4ef, #171615)",
 		Content:         ui.View(u.view),
 		// Opened at login, Moho can stay in the menu bar.
-		Hidden: a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin(),
+		Hidden: hidden,
 	})
 	u.win = win
 	skinsUI.Store(u)
-	startSkinDev()
 	// Files dropped on the window: a .bowel backup (with its password, if it
 	// has one) or a Clash config / node list.
-	win.OnFileDrop(func(e *mygo.FileDropEvent) { u.dropFiles(e.Paths) })
+	win.OnFileDrop(func(e *mygo.FileDropEvent) {
+		if u := a.uiRef(); u != nil {
+			u.dropFiles(e.Paths)
+		}
+	})
 	a.mu.Lock()
 	a.ui = u
 	a.mu.Unlock()
@@ -517,12 +550,11 @@ func (a *App) openWindow() {
 	// the menu bar alone.
 	win.OnShow(func() { a.winShown.Store(true); a.cancelTrayTrim(); a.mon.Wake(); a.syncDock() })
 	win.OnHide(func() { a.winShown.Store(false); a.armTrayTrim(); a.syncDock() })
-	startHidden := a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin()
-	a.winShown.Store(!startHidden)
+	a.winShown.Store(!hidden)
 	a.mu.Lock()
 	a.win = win
 	a.mu.Unlock()
-	if startHidden {
+	if hidden {
 		a.armTrayTrim()
 	}
 	a.syncDock()
@@ -561,6 +593,17 @@ func (a *App) runTrayTrim() {
 	a.trayTrim = nil
 	a.mu.Unlock()
 	if q || a.winShown.Load() {
+		return
+	}
+	if a.lightweight() {
+		var released, held bool
+		mygo.RunOnMain(func() { released, held = a.releaseInterface() })
+		switch {
+		case released:
+			trimProcessMemory()
+		case held:
+			a.armTrayTrim()
+		}
 		return
 	}
 	if u != nil && (u.set.win.Load() != nil || u.clog.win.Load() != nil) {
@@ -618,7 +661,10 @@ type promptWindow interface {
 	NativeHandle() uintptr
 }
 
+// showWindow brings the main window to the front, made anew if 轻量模式 let
+// it go. On the main thread.
 func (a *App) showWindow() {
+	a.interfaceUp()
 	a.mu.Lock()
 	win := a.win
 	a.mu.Unlock()
@@ -652,6 +698,18 @@ func (a *App) showMainWindow(win promptWindow, dock, focus func()) {
 // main thread. An app on its way out stays hidden.
 func (a *App) onSecondInstance([]string, string) {
 	if a.leaving || a.isQuitting() {
+		return
+	}
+	a.showWindow()
+}
+
+// onReopen is how macOS starts bowel again while it runs: Finder, Launchpad
+// and `open` ask the running app to reopen instead of starting a second
+// one, so onSecondInstance never hears of it. visible says whether a window
+// of the app is on the screen: with one there, or on its way out, the app
+// is left as it is. On the main thread.
+func (a *App) onReopen(visible bool) {
+	if visible || !desktopServices() || !a.hasGUI() || a.leaving || a.isQuitting() {
 		return
 	}
 	a.showWindow()
@@ -1114,6 +1172,7 @@ func (a *App) applyConfigKeep(keep, sameNodes bool) error {
 	a.nodesAt = time.Time{} // providers may hold other nodes now
 	a.mu.Unlock()
 	a.tests.Forget() // and the core has none of its results any more, but what carry holds
+	a.names.forget()
 	a.syncGateway()
 	a.tailnetApplied() // Android's built-in Tailscale (app_tailnet.go)
 	a.refresh()
@@ -1186,14 +1245,23 @@ func (a *App) buildConfig(s settings.Settings, dev devnet.Overlay, im *core.Impo
 	all := a.routes()
 	scopes, orders := a.nodeLists(all)
 	tun := a.tunOn(s)
-	return core.BuildConfig(core.Input{
-		Providers: refs, Entries: entries, RuleSets: a.ruleSetRefs(s), Routes: all, UserRules: routes.Active(all, s.Rules), Scopes: scopes, Orders: orders, Mode: s.Mode, MixedPort: s.MixedPort, AllowLan: s.AllowLan,
+	refused := core.Refusals{}
+	b, err := core.BuildConfig(core.Input{
+		Refused: refused, Providers: refs, Entries: entries, RuleSets: a.ruleSetRefs(s), Routes: all, UserRules: routes.Active(all, s.Rules), Scopes: scopes, Orders: orders, Mode: s.Mode, MixedPort: s.MixedPort, AllowLan: s.AllowLan,
 		Tun:     tun,
 		Guard:   a.guarding(s),
 		Gateway: a.gatewayOn(s), GatewayLAN: a.stunLAN(s), GatewayAddr: a.gatewayAddr(s),
 		LogLevel: s.LogLevel, TestURL: s.TestURL, MainURLs: mainURLs(s), ProbePort: a.probePort, Controller: a.core.ControllerFields(), Finish: coreFinish,
 		Options: tunOptions(s, tun), Dev: dev, IPv6Usable: a.devEnv().IPv6.Usable, Imported: im, Devices: a.deviceRoutes(s),
 	})
+	switch {
+	case err != nil: // the core keeps the one it has
+	case im != nil:
+		a.refusals.Store(nil)
+	default:
+		a.refusals.Store(&refused)
+	}
+	return b, err
 }
 
 // coreLoaded does what an apply left for a core that was still loading its
@@ -1832,12 +1900,13 @@ func migrateData(dir string) {
 }
 
 // appOnly says whether next differs from old only in what the core does
-// not see: the language, starting hidden, the menu bar's speed (and the
+// not see: the language, starting hidden, 轻量模式, the menu bar's speed (and the
 // VPN notification's), the theme
 // color, the appearance, the skin and whether it moves, the board's
 // borders and the route its first card shows.
 func appOnly(old, next settings.Settings) bool {
 	next.Language, next.StartHidden, next.Accent, next.Appearance = old.Language, old.StartHidden, old.Accent, old.Appearance
+	next.Lightweight = old.Lightweight
 	next.Skin, next.Borders, next.CommonRegions, next.HeroRoute = old.Skin, old.Borders, old.CommonRegions, old.HeroRoute
 	next.SkinStill, next.LargeText, next.PageScale = old.SkinStill, old.LargeText, old.PageScale
 	next.TraySpeed, next.TraySpeedTwoLines, next.NoNotifySpeed = old.TraySpeed, old.TraySpeedTwoLines, old.NoNotifySpeed
@@ -1944,6 +2013,9 @@ func (a *App) updateSettingsAnd(fn func(*settings.Settings), reapply bool) error
 	if next.TraySpeed != old.TraySpeed || next.TraySpeedTwoLines != old.TraySpeedTwoLines {
 		a.mon.Wake() // the rates beside the icon: now, and at their own pace
 		a.trayTick()
+	}
+	if next.Lightweight && !old.Lightweight && a.hasGUI() && !a.winShown.Load() {
+		a.armTrayTrim() // turned on from a command with the window hidden already
 	}
 	if !reapply && appOnly(old, next) { // the core does not care
 		var err error
@@ -2354,9 +2426,15 @@ func (a *App) detectProvider(input string) (string, error) {
 }
 
 func (a *App) addProvider(ctx context.Context, input string) (ProviderView, error) {
+	return a.addProviderNamed(ctx, input, "")
+}
+
+// addProviderNamed is addProvider under name, "" for the one the provider
+// has itself.
+func (a *App) addProviderNamed(ctx context.Context, input, name string) (ProviderView, error) {
 	done := a.begin("add")
 	defer done()
-	p, err := a.providers.Add(ctx, a.http, input)
+	p, err := a.providers.AddNamed(ctx, a.http, input, name)
 	if err != nil {
 		return ProviderView{}, err
 	}
@@ -2988,7 +3066,14 @@ func (a *App) convConn(c monitor.Conn) Conn {
 		v.Chain = append(v.Chain, a.groupTitle(a.display(c.Chains[i])))
 	}
 	if c.Status == "blocked" {
-		v.Chain = []string{routes.Title(a.route(routes.Reject))}
+		// The group it was refused for, by the group's own rule.
+		v.Node, v.Why = "", c.Why
+		if v.Route = c.Route; v.Route == "" {
+			v.Route = routes.Reject
+		}
+		v.Rule, v.Payload = core.OwnRule(c.Why, c.Rule, c.Payload)
+		v.Chain = []string{routes.Title(a.route(v.Route))}
+		return v
 	}
 	if len(c.Chains) > 1 || (len(c.Chains) == 1 && c.Chains[0] != "DIRECT" && group != c.Chains[0]) {
 		v.Node = a.display(c.Chains[0])
@@ -3025,7 +3110,7 @@ func (a *App) logs(after int64) []LogLine {
 	src := a.mon.Logs(after)
 	out := make([]LogLine, len(src))
 	for i, l := range src {
-		out[i] = LogLine{Seq: l.Seq, Time: l.Time, Level: l.Level, Text: l.Text}
+		out[i] = LogLine{Seq: l.Seq, Time: l.Time, Level: l.Level, Text: l.Text, Route: l.Route, Why: l.Why}
 	}
 	return out
 }
@@ -3245,7 +3330,7 @@ func (a *App) snapshot() Snapshot {
 	snap := Snapshot{
 		Update: a.updateView(), UpdateInfo: a.updateInfo(),
 		Mode: s.Mode, Pending: pending, Version: mygo.App.Version(), RuleCount: a.ruleCount(s),
-		Settings: s, ConfigPath: a.core.ConfigPath(), OpenAtLogin: openAtLogin, LoginNeedsAdmin: loginAdmin, RuleSets: a.ruleSetViews(s), Packs: a.packViews(s),
+		Settings: s, ConfigPath: a.core.ConfigPath(), OpenAtLogin: openAtLogin, LoginNeedsAdmin: loginAdmin, ClashLinks: a.clash.view(), RuleSets: a.ruleSetViews(s), Packs: a.packViews(s),
 		ControllerTCP: a.core.TCPAddr(),
 		CanUndoImport: a.canUndoImport(),
 		Core:          Core{State: string(cs.State), Version: cs.Version, Memory: a.mon.Now().Memory, Error: cs.Error},
@@ -3459,6 +3544,7 @@ func (a *App) snapshot() Snapshot {
 		v := a.providerView(p)
 		v.Nodes = len(provNodes[p.ID])
 		v.NamesUnresolved = namesUnresolved(snap.Nodes, p.ID)
+		v.DNSSilent = v.NamesUnresolved && a.dnsSilent(snap.Nodes, p.ID)
 		snap.Providers = append(snap.Providers, v)
 	}
 

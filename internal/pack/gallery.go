@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/oboo/moho/internal/i18n"
+	"github.com/oboo/moho/internal/routes"
 	"github.com/oboo/moho/internal/skingallery"
 )
 
@@ -142,11 +143,14 @@ func BuildIndex(root string, now time.Time) (*Build, error) {
 		if p != nil && p.ID != "" && p.ID != d.Name() {
 			fs = append(Findings{{Path: "id", Msg: fmt.Sprintf("%q, but the folder is %s: name the folder as the id", p.ID, d.Name())}}, fs...)
 		}
+		if _, taken := routes.ShippedAs(d.Name()); taken {
+			fs = append(Findings{{Path: "id", Msg: fmt.Sprintf("%q is a route group or service Bowel ships: choose another id", d.Name())}}, fs...)
+		}
 		if fs.Errors() > 0 {
 			bad = append(bad, fmt.Sprintf("%s:\n  %s", d.Name(), strings.ReplaceAll(fs.Err().Error(), "\n", "\n  ")))
 			continue
 		}
-		name := "files/" + p.ID + "-" + p.Version + ".yaml"
+		name := fileName(p.ID, p.Version)
 		b.Files[name] = data
 		b.Index.Packs = append(b.Index.Packs, entryOf(p, data, name))
 	}

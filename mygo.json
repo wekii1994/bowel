@@ -1,10 +1,13 @@
 {
   "name": "bowel",
   "identifier": "dev.moho.app",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "out": "build",
   "urlSchemes": [
     "bowel"
+  ],
+  "optionalUrlSchemes": [
+    "clash"
   ],
   "updates": {
     "publicKey": "swwtdEhMxc+h4Tt910EY87sEMQu3Oe3I+ZFScLiu4dE=",

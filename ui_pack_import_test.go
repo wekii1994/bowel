@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"github.com/oboo/moho/internal/pack"
 	"github.com/oboo/moho/internal/routes"
 )
@@ -162,12 +164,12 @@ func TestPackGoesWhereAsked(t *testing.T) {
 }
 
 // What can't be imported says why, and offers nothing to import: a file
-// with mistakes, a group pack, a source that can't be read.
+// with mistakes, a group pack without a service, a source that can't be read.
 func TestPackRefused(t *testing.T) {
-	group := "names: {en: Games}\ngroup: {names: {en: Games}}\nservices:\n  - {id: discord, names: {en: Discord}, domains: [discord.com]}\n"
+	group := "names: {en: Games}\ngroup: {names: {en: Games}}\nservices: []\n"
 	for data, want := range map[string]string{
 		"name: X\ndomains: [x.example]\nproxies: []\n": "不能导入这个服务包",
-		group: "这是分组包",
+		group: "不能导入这个服务包",
 	} {
 		u, _ := packUI(t, data)
 		u.askPack("https://packs.example.com/x.yaml")
@@ -206,7 +208,7 @@ func TestPackSourceInput(t *testing.T) {
 	u.openPackImport("ai")
 	tt := dialogParts(u.packDialog)
 	tt.Advance(time.Second)
-	if !hasTextPart(tt, "粘贴服务包的 https 链接") {
+	if !hasTextPart(tt, "粘贴服务包或分组包的 https 链接") {
 		t.Fatalf("%q", tt.Texts())
 	}
 	u.pack.text.Set("https://github.com/u/r/blob/main/chatgpt.yaml")
@@ -293,15 +295,23 @@ func TestPackGalleryList(t *testing.T) {
 			t.Errorf("no %q in %q", want, tt.Texts())
 		}
 	}
+	wantParts(t, tt, "路由组", "AI 服务", "Bowel 自带 · 19 个服务", "已有", "香港银行", "服务")
 	shot(t, tt, "pack-gallery")
-	if err := tt.Click("导入「Notion」"); err != nil {
+	size := tt.Image().Bounds()
+	err := tt.Click("导入「Notion」")
+	for i := 0; err != nil && i < 100; i++ { // the services are below the groups, however many there are
+		tt.Scroll(ui.Point{X: float32(size.Dx()) / 2, Y: float32(size.Dy()) * .4}, 0, 100)
+		tt.Frame()
+		err = tt.Click("导入「Notion」")
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	if e := <-asked; e.ID != "notion" {
 		t.Errorf("asked for %s", e.ID)
 	}
 	tt.Advance(time.Second)
-	for _, want := range []string{"导入服务包「Notion」", "来自 Bowel 服务包库，已核对签名。"} {
+	for _, want := range []string{"导入服务包「Notion」", "来自 Bowel 服务包库，已核对签名。", "版本 1.0.0。"} {
 		if !hasTextPart(tt, want) {
 			t.Errorf("no %q in %q", want, tt.Texts())
 		}
@@ -320,7 +330,7 @@ func TestPackGalleryUnreadable(t *testing.T) {
 	u.openPackImport("dev")
 	tt := dialogParts(u.packDialog)
 	tt.Advance(time.Second)
-	if !hasTextPart(tt, "读不到服务包库") || !hasTextPart(tt, "粘贴服务包的 https 链接") {
+	if !hasTextPart(tt, "读不到服务包库") || !hasTextPart(tt, "粘贴服务包或分组包的 https 链接") {
 		t.Fatalf("%q", tt.Texts())
 	}
 	if err := tt.Click("重试"); err != nil {
