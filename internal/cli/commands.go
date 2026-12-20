@@ -536,19 +536,24 @@ func runMode(c *Ctx) error {
 	return nil
 }
 
+// configGroups are the groups of a provider's config in use, alone or under
+// the user's rules.
+type configGroups struct {
+	Provider string `json:"provider"`
+	Groups   []struct {
+		Name       string `json:"name"`
+		Kind       string `json:"kind"`
+		Now        string `json:"now"`
+		Selectable bool   `json:"selectable"`
+	} `json:"groups"`
+	Unused []string `json:"unusedSettings"`
+}
+
 func runRoutes(c *Ctx) error {
 	var out struct {
-		Routes   []route `json:"routes"`
-		Imported *struct {
-			Provider string `json:"provider"`
-			Groups   []struct {
-				Name       string `json:"name"`
-				Kind       string `json:"kind"`
-				Now        string `json:"now"`
-				Selectable bool   `json:"selectable"`
-			} `json:"groups"`
-			Unused []string `json:"unusedSettings"`
-		} `json:"imported"`
+		Routes   []route       `json:"routes"`
+		Imported *configGroups `json:"imported"`
+		Below    *configGroups `json:"below"`
 	}
 	raw, err := c.get("list_routes", nil, &out)
 	if err != nil {
@@ -571,9 +576,13 @@ func runRoutes(c *Ctx) error {
 		rows = append(rows, []cell{t(r.ID), t(r.Name), c.nodeText(r), t(rules), {r.Summary, gray}})
 	}
 	c.table([]string{"ID", i18n.T("路由", "Route"), i18n.T("节点", "Node"), i18n.T("我的规则", "My rules"), i18n.T("说明", "About")}, rows)
-	if im := out.Imported; im != nil {
+	im, head := out.Imported, i18n.T("正在使用 %s 自带的路由组：", "Using %s's own groups:")
+	if im == nil {
+		im, head = out.Below, i18n.T("你的规则没命中的，按 %s 的规则走它的路由组：", "What your rules leave goes by %s's rules, to its groups:")
+	}
+	if im != nil {
 		fmt.Fprintln(c.out)
-		fmt.Fprintf(c.out, i18n.T("正在使用 %s 自带的路由组：", "Using %s's own groups:")+"\n", im.Provider)
+		fmt.Fprintf(c.out, head+"\n", im.Provider)
 		rows = nil
 		for _, g := range im.Groups {
 			sel := ""
@@ -961,8 +970,8 @@ func runRuleTest(c *Ctx) error {
 	}
 	if !out.Sure {
 		fmt.Fprintln(c.out, host+" → "+c.paint(yellow, i18n.T("不确定", "not sure")))
-		fmt.Fprintln(c.out, "  "+c.paint(gray, i18n.T("没有明确匹配的规则：由 GeoSite/GeoIP 数据决定，否则走默认路由。用 `bowel conns --filter <域名>` 看实际走向。",
-			"No rule matches for sure: GeoSite/GeoIP data decides, else the default route. See what happens with `bowel conns --filter <host>`.")))
+		fmt.Fprintln(c.out, "  "+c.paint(gray, i18n.T("没有明确匹配的规则，通常走默认路由；按应用、端口或解析到的 IP 匹配的规则，连接时才能确定。用 `bowel conns --filter <域名>` 看实际走向。",
+			"No rule matches for sure, so it usually takes the default route; rules for apps, ports or resolved IPs are only known once it connects. See what happens with `bowel conns --filter <host>`.")))
 		return nil
 	}
 	fmt.Fprintln(c.out, host+" → "+c.paint(bold, out.Route))
