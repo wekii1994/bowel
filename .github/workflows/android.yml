@@ -50,7 +50,7 @@ jobs:
           cp resources/fonts/*.ttf resources/linux/fonts/*.ttf ~/.local/share/fonts/
           command -v fc-cache >/dev/null && fc-cache -f || true
           go test ./internal/settings/... ./internal/i18n/... ./internal/routes/... ./internal/mihomo/...
-          go test -run 'Test.*PageScale|TestMobileHasNoDesktopFontSize|TestDesktopFontSize|TestLargeText|TestPhone|TestTablet|TestTVWindow|TestAPKUpdate' .
+          go test -run 'Test.*PageScale|TestMobileHasNoDesktopFontSize|TestDesktopFontSize|TestLargeText|TestPhone|TestTablet|TestTVWindow|TestAPKUpdate|TestCompositeEntryPhone' .
 
       - name: Install NDK
         run: |
