@@ -113,6 +113,7 @@ func tree() *Command {
 					{Name: "limit", Short: "n", Kind: "int", Help: words{"最多显示多少条（默认 30）", "At most this many (default 30)"}},
 				},
 				Examples: []string{"bowel conns", "bowel conns --filter github --status active", "bowel conns --watch --json"}, Run: runConns},
+			requestsCommand(), // requests.go
 			{Name: "logs", Short: words{"查看内核日志", "Show the core's logs"},
 				Flags: []Flag{
 					{Name: "follow", Short: "f", Kind: "bool", Help: words{"持续输出新日志", "Keep printing new lines"}},
@@ -127,8 +128,9 @@ func tree() *Command {
 					Examples: []string{"bowel settings set logLevel debug", "bowel settings set allowLan true", `bowel settings set bypass '["localhost","*.lan"]'`, "bowel settings set mcpPolicy deny", `bowel settings set extraPorts '[{"port":7901,"route":"ai"}]'`}, Run: runSettingsSet},
 			}},
 			configCommand(),
-			{Name: "tun", Args: "<on|off>", Min: 1, Max: 1, Choices: onOffChoices, Short: words{"打开或关闭 TUN（接管全部流量）", "Turn TUN on or off (it takes all traffic)"},
-				Examples: []string{"bowel tun on", "bowel tun off"}, Run: runTun},
+			{Name: "tun", Args: "<on|off|authorize>", Min: 1, Max: 1, Choices: []string{"on", "off", "authorize"},
+				Short:    words{"打开或关闭 TUN（接管全部流量）；authorize 在终端里用 sudo 完成它的授权，适合 SSH 和没有桌面的机器", "Turn TUN on or off (it takes all traffic); authorize gives it its authorization with sudo at the terminal, for SSH and machines with no desktop"},
+				Examples: []string{"bowel tun on", "bowel tun off", "bowel tun authorize"}, Run: runTun},
 			{Name: "gateway", Args: "<on|off|check|auto|manual|devices|device>", Min: 1, Max: 3, Choices: []string{"on", "off", "check", "auto", "manual", "devices", "device"},
 				Short:    words{"网关模式（让局域网其他设备经这台电脑上网）：开关、检测 DHCP、自动或手动接入、列出设备、给一台设备单独设路由", "Gateway mode (other devices on the LAN go out through this computer): on and off, check for DHCP, automatic or manual, list devices, give one device a route of its own"},
 				Examples: []string{"bowel gateway on", "bowel gateway check", "bowel gateway auto", "bowel gateway devices", "bowel gateway device 192.168.1.50 media", "bowel gateway off"}, Run: runGateway},
@@ -147,7 +149,8 @@ func tree() *Command {
 				Examples: []string{"bowel daemon", "BOWEL_DATA_DIR=/var/lib/bowel bowel daemon"}, Run: local("daemon")},
 			{Name: "stop", Short: words{"退出运行中的 Bowel（应用或 daemon）", "Quit the running Bowel (the app or the daemon)"}, Examples: []string{"bowel stop"}, Run: runStop},
 			{Name: "mcp", Raw: true, Short: words{"给 agent 用的 MCP 服务（stdio）", "The MCP server for agents (stdio)"},
-				Examples: []string{"claude mcp add --scope user bowel -- bowel mcp", "bowel mcp token", "docker exec bowel bowel mcp token -q"}, Run: local("mcp")},
+				Flags:    []Flag{{Name: "no-autostart", Kind: "bool", Help: words{"Bowel 没开时不启动它，agent 的调用会失败；不加时按设置 mcpAutoStart（默认会启动）", "Don't open Bowel when it isn't running: an agent's calls fail then; without it the setting mcpAutoStart decides (on by default)"}}},
+				Examples: []string{"claude mcp add --scope user bowel -- bowel mcp", "claude mcp add --scope user bowel -- bowel mcp --no-autostart", "bowel mcp token", "docker exec bowel bowel mcp token -q"}, Run: local("mcp")},
 			{Name: "devtools", Raw: true, Args: "off", Short: words{"撤销 Bowel 写进开发者工具的配置", "Undo what Bowel wrote into developer tools"},
 				Examples: []string{"bowel devtools off"}, Run: local("devtools")},
 			{Name: "skin", Raw: true, Args: "<list|use|back|remove|guide|new|check|render|export|submit> …",
@@ -160,6 +163,9 @@ func tree() *Command {
 			}},
 			{Name: "completion", Args: "<bash|zsh|fish|powershell>", Min: 1, Max: 1, Choices: shells, Short: words{"输出 shell 补全脚本", "Print a shell's completion script"},
 				Examples: []string{"bowel completion zsh > ~/.zfunc/_bowel", "bowel completion bash > /etc/bash_completion.d/bowel", "bowel completion fish > ~/.config/fish/completions/bowel.fish"}, Run: runCompletion},
+			{Name: "update", Short: words{"更新 Bowel 自己（更新订阅用 bowel providers update）", "Update Bowel itself (for subscriptions, bowel providers update)"},
+				Flags:    []Flag{{Name: "check", Kind: "bool", Help: words{"只看有没有新版本，不安装：退出码 0 没有，100 有，1 没查到", "Only say whether there is a new version: exits 0 for none, 100 for one, 1 when it couldn't tell"}}},
+				Examples: []string{"bowel update --check", "bowel update", "bowel update --check --json"}, Run: runUpdate},
 			{Name: "version", Short: words{"显示版本", "Show the version"}, Examples: []string{"bowel version"}, Run: runVersion},
 		},
 	}
@@ -224,6 +230,7 @@ type route struct {
 	Summary   string `json:"summary"`
 	Direct    bool   `json:"direct"`
 	Reject    bool   `json:"reject"`
+	Ends      string `json:"ends"` // a config's group switched to DIRECT, REJECT or PASS, not a node
 	Auto      bool   `json:"auto"`
 	Node      string `json:"node"`
 	NodeLabel string `json:"nodeLabel"`
@@ -288,10 +295,12 @@ func (c *Ctx) nodeText(r route) cell {
 		return e
 	}
 	switch {
-	case r.Reject:
+	case r.Reject || r.Ends == "REJECT":
 		return cell{i18n.T("拒绝", "Reject"), gray}
-	case r.Direct:
+	case r.Direct || r.Ends == "DIRECT":
 		return cell{i18n.T("直连", "Direct"), gray}
+	case r.Ends == "PASS":
+		return cell{i18n.T("按后面的规则", "By later rules"), gray}
 	case r.NodeLabel == "":
 		return cell{"—", gray}
 	case r.Auto:
@@ -1359,6 +1368,9 @@ func runSettingsSet(c *Ctx) error {
 }
 
 func runTun(c *Ctx) error {
+	if c.args[0] == "authorize" {
+		return runTunAuthorize(c) // update.go
+	}
 	on := c.args[0] == "on"
 	var out struct {
 		Takeover takeover `json:"takeover"`

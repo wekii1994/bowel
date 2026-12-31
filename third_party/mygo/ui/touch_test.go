@@ -2,10 +2,12 @@ package ui
 
 import (
 	"image/color"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/scene"
 	"github.com/egoist/mygo/style"
 )
 
@@ -262,6 +264,69 @@ func TestTouchOverscrolls(t *testing.T) {
 		t.Errorf("without overscroll it shows at %v", o)
 	}
 	tt.FingerUp(Point{100, 110})
+}
+
+// Content that fits is pulled past its ends too, on iOS alone: the page's,
+// not that of a box in it, and not in place of what does scroll.
+func TestTouchPullsWhatFits(t *testing.T) {
+	withOverscroll(t, overscrollBounce)
+	var page, box, inner Element
+	in := false
+	tt := NewTester(func() {
+		page = ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			box = ScrollView().Style(style.Width(style.Fill), style.Height(100)).Children(func() {
+				inner = Box().Style(style.Width(style.Fill), style.Height(40)).OnClick(func() { in = true })
+			})
+		})
+	}, 200, 200)
+	pull := func(to float32) {
+		tt.FingerDown(Point{100, 20})
+		tt.Advance(time.Millisecond)
+		tt.FingerMove(Point{100, 30})
+		tt.Advance(16 * time.Millisecond)
+		tt.FingerMove(Point{100, to})
+		tt.Advance(200 * time.Millisecond)
+	}
+	pull(120)
+	_, over := scrollOf(tt, page)
+	if over >= 0 || over <= -100 {
+		t.Errorf("pulled down: shows %v", over)
+	}
+	if _, o := scrollOf(tt, box); o != 0 {
+		t.Errorf("the box in the page shows %v past its top", o)
+	}
+	if r := inner.Bounds(); r.Y != -over {
+		t.Errorf("the content is at %v, pulled %v", r.Y, over)
+	}
+	tt.FingerUp(Point{100, 120})
+	for range 200 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if _, o := scrollOf(tt, page); o != 0 || in {
+		t.Errorf("let go: shows %v, pressed %v", o, in)
+	}
+	// What does scroll takes the finger first.
+	inner.Style(style.Height(400), style.NoShrink(true))
+	tt.Advance(16 * time.Millisecond)
+	pull(0)
+	if y, _ := scrollOf(tt, box); y <= 0 {
+		t.Errorf("the box with more in it than fits scrolled to %v", y)
+	}
+	if _, o := scrollOf(tt, page); o != 0 {
+		t.Errorf("the page around it shows %v past its end", o)
+	}
+	tt.FingerUp(Point{100, 0})
+	for range 200 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	// Android's stays still.
+	overscrollKind = overscrollStretch
+	inner.Style(style.Height(40))
+	tt.Advance(16 * time.Millisecond)
+	pull(120)
+	if _, o := scrollOf(tt, page); o != 0 {
+		t.Errorf("on Android the page shows %v past its top", o)
+	}
 }
 
 // A virtual list pans, flings and overscrolls as a scroll view does.
@@ -601,6 +666,61 @@ func TestTouchStretches(t *testing.T) {
 	}
 	if !red(tt.Image().RGBAAt(100, 101)) {
 		t.Error("back at rest, the stripe does not show at 100")
+	}
+}
+
+// Android's stretch draws the text it had, stretched, rather than
+// rasterizing every glyph at another size as it starts, changes or is held
+// (bowel #779), while text that is scaled within it takes the size it shows
+// at, as without the stretch.
+func TestTouchStretchKeepsGlyphs(t *testing.T) {
+	withOverscroll(t, overscrollStretch)
+	steps, buckets := glyphSteps, glyphBuckets
+	glyphSteps, glyphBuckets = 2, true // as on Android (rasterscale_android.go)
+	t.Cleanup(func() { glyphSteps, glyphBuckets = steps, buckets })
+	tt := NewTester(func() {
+		ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			Column().Children(func() {
+				Text("Stretched")
+				Box().Style(style.Opacity(.5)).Children(func() { Text("Faded") })
+				Box().Style(style.Scale(2)).Children(func() { Text("Twice") })
+				Box().Style(style.Height(600))
+			})
+		})
+	}, 200, 200)
+	tt.SetScale(3)
+	tt.Advance(time.Second)
+	sizes := func() (out [][2]int) {
+		for _, g := range tt.scene().Glyphs {
+			out = append(out, [2]int{int(g.UW), int(g.VH)})
+		}
+		return out
+	}
+	rest := sizes()
+	if len(rest) == 0 {
+		t.Fatal("no glyphs")
+	}
+	tt.FingerDown(Point{100, 50})
+	tt.Advance(time.Millisecond)
+	for y := float32(60); y < 160; y += 10 {
+		tt.FingerMove(Point{100, y})
+		tt.Advance(16 * time.Millisecond)
+		if got := sizes(); y > 70 && !slices.Equal(got, rest) {
+			t.Fatalf("pulled to %v, the glyphs are %v, not %v as at rest", y, got, rest)
+		}
+	}
+	stretched := false
+	for _, op := range tt.scene().Ops {
+		stretched = stretched || op.Kind == scene.OpGlyphs && op.Transform.D > 1.05
+	}
+	if !stretched {
+		t.Error("the text is not stretched")
+	}
+	for range 5 { // held where it is
+		tt.Advance(16 * time.Millisecond)
+		if got := sizes(); !slices.Equal(got, rest) {
+			t.Fatalf("held, the glyphs are %v, not %v as at rest", got, rest)
+		}
 	}
 }
 

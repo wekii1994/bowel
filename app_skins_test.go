@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
 
 	"github.com/oboo/moho/internal/cli"
 	"github.com/oboo/moho/internal/i18n"
@@ -30,7 +33,7 @@ func skinsApp(t *testing.T) (a *App, asks *int, run func(agent string, args ...s
 		for _, id := range []string{"frost", "mist"} {
 			skinpack.Unregister(id)
 		}
-		skins = makeSkins()
+		skinsMade.remake()
 		skinStoreOnce, skinStoreP, drawSkin = sync.Once{}, oldStore, oldDraw
 	})
 	drawSkin = func(_ context.Context, dir, surface, look string) ([]byte, error) {
@@ -98,7 +101,7 @@ func TestOwnSkin(t *testing.T) {
 	// A restart, the folder gone.
 	os.RemoveAll(frost)
 	skinpack.Unregister("frost")
-	skins = makeSkins()
+	skinsMade.remake()
 	skinStoreOnce, skinStoreP = sync.Once{}, nil
 	a.loadSkins()
 	if a.settings.Get().Skin != "frost" || skinpack.Get("frost") == nil {
@@ -132,6 +135,50 @@ func TestOwnSkin(t *testing.T) {
 	}
 	if code, _, _ := run("", "skin", "back"); code == 0 {
 		t.Error("back to a skin that is gone")
+	}
+}
+
+// TestPhoneKeepsLoadedSkin: a phone hands over a copy of the folder picked,
+// in its cache, so a skin loaded from one is kept: it is there, and worn,
+// after a restart with the copy gone, and can be removed.
+func TestPhoneKeepsLoadedSkin(t *testing.T) {
+	a, _, _, frost := skinsApp(t)
+	asIOS(t)
+	st := skinStoreFor(a)
+	u, _, pump := galleryParts(t, st)
+	defer func(f func() (string, error)) { pickSkinFolder = f }(pickSkinFolder)
+	pickSkinFolder = func() (string, error) { return frost, nil }
+
+	rev := skinGal.st.Peek().rev
+	u.loadSkinFolder(st)
+	pump("the folder", func() bool { return skinGal.st.Peek().rev != rev })
+	if pk := skinGal.installedPacks(st)["frost"]; !pk.Mine || pk.Dev {
+		t.Fatalf("not kept: %+v", pk)
+	}
+	if err := a.wearSkin("frost", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restart, the copy gone.
+	os.RemoveAll(frost)
+	skinpack.Unregister("frost")
+	skinsMade.remake()
+	skinStoreOnce, skinStoreP = sync.Once{}, nil
+	a.loadSkins()
+	if a.settings.Get().Skin != "frost" || skinpack.Get("frost") == nil {
+		t.Fatalf("the skin is gone after a restart: wearing %s", a.settings.Get().Skin)
+	}
+
+	// It is among the user's skins, and can be removed.
+	st = skinStoreFor(a)
+	i18n.Set("en")
+	tt := ui.NewTesterWith(func() { u.mySkins(palette(), st) }, 900, 3000, ui.TesterOptions{ReduceMotion: true})
+	tt.Advance(time.Second)
+	press(t, tt, "Remove")
+	press(t, tt, "Press again to remove")
+	pump("the removal", func() bool { return !st.IsMine("frost") && skinGal.st.Peek().busy["frost"] == "" })
+	if skinpack.Get("frost") != nil {
+		t.Error("still drawn after it was removed")
 	}
 }
 
@@ -183,6 +230,16 @@ func TestSkinTools(t *testing.T) {
 	b, _ := json.Marshal(mcp.Result(out))
 	if n := strings.Count(string(b), `"type":"image"`); n != 2 || !strings.Contains(string(b), base64.StdEncoding.EncodeToString([]byte("PNG app dark"))) {
 		t.Errorf("preview: %d images: %.300s", n, b)
+	}
+	// One Bowel has, by its id. What draws it checks that the folder is
+	// called what the skin is.
+	drawn := ""
+	drawSkin = func(_ context.Context, dir, _, _ string) ([]byte, error) {
+		drawn = filepath.Base(dir)
+		return []byte("PNG"), nil
+	}
+	if _, err := srvTool(srv, "preview_skin").Run(context.Background(), s, asJSON(map[string]any{"id": "paper"})); err != nil || drawn != "paper" {
+		t.Errorf("a built-in skin is drawn from the folder %q: %v", drawn, err)
 	}
 	if *asks != 0 {
 		t.Error("reading and drawing asked the user")

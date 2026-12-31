@@ -142,6 +142,7 @@ func (a *App) shutdown() {
 		a.mu.Lock()
 		a.quitting = true
 		a.mu.Unlock()
+		a.endBandwidths(bandwidthQuit)
 		a.stopDevWatch()
 		stopMCP()
 		stopCLI()
@@ -161,6 +162,7 @@ func (a *App) shutdown() {
 			{"system proxy", a.quitSystemProxy},
 			{"system dns", a.quitSystemDNS},
 			{"core", a.quitCore},
+			{"requests", func(context.Context) { a.quitProcessing() }},
 			{"update", a.quitUpdate},
 		})
 	})

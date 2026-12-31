@@ -35,8 +35,7 @@ type Settings struct {
 	// Skin is the interface's look as a whole: its paper and ink, faces,
 	// corners and texture (Skins). "" is the first, paper.
 	Skin string `json:"skin"`
-	// LargeText enlarges this machine's text: to 125% on a desktop, to 大字
-	// on a TV.
+	// LargeText enlarges this machine's text to 125%, on a desktop.
 	LargeText bool `json:"largeText"`
 	// PageScale scales the mobile interface proportionally as a percentage
 	// between 60 and 120; 0 means 100 (unscaled).
@@ -141,6 +140,11 @@ type Settings struct {
 	// something: "ask" the user each time, "allow" it, or "deny" it.
 	// Reading is always allowed. "" is ask.
 	MCPPolicy string `json:"mcpPolicy"`
+	// MCPAutoStart: `bowel mcp`, which an agent's client runs as it starts,
+	// opens the app when it isn't running (#789). Off, the client can still
+	// connect, and calls fail until the user opens the app. On unless turned
+	// off, and always written: a file from before it leaves it out.
+	MCPAutoStart bool `json:"mcpAutoStart"`
 
 	// SubscriptionUserAgent identifies the client when downloading providers.
 	SubscriptionUserAgent string `json:"subscriptionUserAgent,omitempty"`
@@ -172,6 +176,11 @@ type Settings struct {
 	// network returns or changes (断线后自动接管), from the next time the
 	// VPN is turned on.
 	VPNOnDemand bool `json:"vpnOnDemand,omitempty"`
+
+	// Processing is which sites' requests Bowel reads and what it changes in
+	// them (请求处理), and ProcessingOn whether it does.
+	Processing   Processing `json:"processing,omitzero"`
+	ProcessingOn bool       `json:"processingOn,omitempty"`
 
 	// The core's options, the 设置 window's; their keys sit at this level.
 	core.Options
@@ -284,8 +293,7 @@ var Appearances = []string{"system", "light", "dark"}
 // BuiltinSkins are the skin packs built into the app (skins/<id>/skin.json),
 // in the order they are offered: the choices of Skin for what has no packs
 // of its own, as the phone's bridge.
-var BuiltinSkins = []string{"paper", "broadsheet", "phosphor", "neon", "blueprint", "sakura",
-	"shanshui", "celadon", "dunhuang", "dusk", "aurora", "obsidian", "riso", "mrrobot", "machine", "samaritan", "christmas"}
+var BuiltinSkins = []string{"paper"}
 
 // Skins are the choices of Skin: the built-in packs and those installed.
 // The desktop sets them from its packs (SetSkins).
@@ -364,6 +372,7 @@ var Defaults = Settings{
 	Borders:               "straight",
 	Skin:                  "paper",
 	MCPPolicy:             "ask",
+	MCPAutoStart:          true,
 	SubscriptionUserAgent: "clash.meta/v1.19.35",
 	ToggleShortcut:        DefaultToggleShortcut(runtime.GOOS),
 	SystemProxy:           true,
@@ -411,6 +420,18 @@ func Open(dir string) (*Store, error) {
 		_ = os.WriteFile(brokenPath(st.path), b, 0o600)
 	}
 	return st, nil
+}
+
+// Peek is Open for a process beside the app, which only reads: it makes no
+// folder, and leaves a file it can't read for the app to keep.
+func Peek(dir string) *Store {
+	st := &Store{path: filepath.Join(dir, "settings.json")}
+	b, err := os.ReadFile(st.path)
+	if err != nil {
+		b = []byte("{}")
+	}
+	st.s, _ = Decode(b)
+	return st
 }
 
 // brokenPath is where a settings file that could not be read is kept.
@@ -461,6 +482,9 @@ func Decode(b []byte) (Settings, error) {
 	if slices.Equal(s.DefaultNameservers, []string{"1.1.1.1", "8.8.8.8"}) {
 		s.DefaultNameservers = slices.Clone(core.DefaultOptions.DefaultNameservers)
 	}
+	if slices.Equal(s.FakeIPFilter, []string{"*.lan", "*.local", "localhost.ptlogin2.qq.com", "+.stun.*.*", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "+.ntp.org"}) {
+		s.FakeIPFilter = slices.Clone(core.DefaultOptions.FakeIPFilter)
+	}
 	if s.LogLevel == "" {
 		s.LogLevel = Defaults.LogLevel
 	}
@@ -473,7 +497,7 @@ func Decode(b []byte) (Settings, error) {
 // has no business in a configuration carried to another. They are the
 // takeover and the gateway, the ports and the LAN's access, the interface
 // and the TUN device's name, the developer networks, the dashboards'
-// controller, what agents may change, the tailnet node, whose key is this
+// controller, what agents may change or open, the tailnet node, whose key is this
 // device's, 轻量模式, and the global shortcut. The rest travels (see the test's
 // list of every key).
 func (s *Settings) takeMachine(from Settings) {
@@ -482,7 +506,7 @@ func (s *Settings) takeMachine(from Settings) {
 	s.GatewayAuto, s.GatewayAutoLAN, s.GatewayDevices = from.GatewayAuto, from.GatewayAutoLAN, from.GatewayDevices
 	s.WebDAVKeepBackups = from.WebDAVKeepBackups // goes with webdav.json, which stays on this machine
 	s.MixedPort, s.AllowLan = from.MixedPort, from.AllowLan
-	s.MCPPolicy = from.MCPPolicy
+	s.MCPPolicy, s.MCPAutoStart = from.MCPPolicy, from.MCPAutoStart
 	s.HTTPPort, s.SocksPort, s.ExtraPorts = from.HTTPPort, from.SocksPort, from.ExtraPorts
 	s.Authentication, s.LanAllowedIPs = from.Authentication, from.LanAllowedIPs
 	s.Interface, s.TunDevice = from.Interface, from.TunDevice
@@ -499,6 +523,7 @@ func (s *Settings) takeMachine(from Settings) {
 	s.VPNExcluded, s.HideFromRecents, s.NoBootStart = from.VPNExcluded, from.HideFromRecents, from.NoBootStart
 	s.NoNotifySpeed = from.NoNotifySpeed
 	s.VPNOnDemand = from.VPNOnDemand
+	s.ProcessingOn = from.ProcessingOn // it takes this machine's certificate; the sites and the rules travel
 }
 
 // Portable is s as it is exported: the settings of the machine are the
@@ -552,6 +577,7 @@ func (s Settings) Clone() Settings {
 	s.CommonRegions = slices.Clone(s.CommonRegions)
 	s.GatewayDevices = slices.Clone(s.GatewayDevices)
 	s.VPNExcluded = slices.Clone(s.VPNExcluded)
+	s.Processing = s.Processing.Clone()
 	if s.WebDAVKeepBackups != nil {
 		n := *s.WebDAVKeepBackups
 		s.WebDAVKeepBackups = &n
@@ -694,6 +720,9 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if err := validDevices(s.GatewayDevices); err != nil {
+		return err
+	}
+	if err := s.Processing.validate(); err != nil {
 		return err
 	}
 	for _, b := range s.Bypass {

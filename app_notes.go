@@ -22,7 +22,7 @@ import (
 // The kinds of a Note.
 const (
 	noteFail     = "fail"     // Name (a host) could not be reached by From (an app)
-	noteSwitch   = "switch"   // Route moved by itself from node From to Name; Bad: From failed
+	noteSwitch   = "switch"   // Route moved by itself from node From to Name; Bad: From failed; Slow: it took so many ms, over the group's limit
 	noteNode     = "node"     // Route was given node Name by hand
 	notePolicy   = "policy"   // Route was given strategy Name by hand
 	noteLock     = "lock"     // Route's exit was locked (On) or let go
@@ -41,6 +41,7 @@ type Note struct {
 	From    string    `json:"from,omitempty"`
 	On      bool      `json:"on,omitempty"`
 	Bad     bool      `json:"bad,omitempty"`
+	Slow    int       `json:"slow,omitempty"`
 	Added   int       `json:"added,omitempty"`
 	Removed int       `json:"removed,omitempty"`
 }
@@ -65,9 +66,10 @@ type notedProvider struct {
 
 // journal is what the notes are told by; App.mu guards it.
 type journal struct {
-	look     sync.Mutex // held by noteChanges, taken before App.mu
-	notes    []Note     // newest first
-	settings *settings.Settings
+	look     sync.Mutex         // held by noteChanges, taken before App.mu
+	notes    []Note             // newest first
+	settings *settings.Settings // as of gen
+	gen      uint64             // settings.Store.Gen
 	provs    map[string]notedProvider
 }
 
@@ -98,24 +100,27 @@ func (a *App) noteChanges() {
 	j := &a.journal
 	j.look.Lock() // each look compares with the one before it
 	defer j.look.Unlock()
-	s := a.settings.Get()
+	gen := a.settings.Gen() // before what it counts: a change in between is seen by the next look
 	provs := a.providers.List()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if j.settings == nil {
-		j.settings, j.provs = &s, map[string]notedProvider{}
+		s := a.settings.Get()
+		j.settings, j.gen, j.provs = &s, gen, map[string]notedProvider{}
 		for _, p := range provs {
 			j.provs[p.ID] = notedProvider{at: p.UpdatedAt, err: p.Error, nodes: a.provNodes[p.ID]}
 		}
 		return
 	}
-	old := *j.settings
-	j.settings = &s
-	for _, n := range settingsNotes(old, s) {
-		if n.Kind == noteNode {
-			n.Name = a.label(a.provNodes, n.Name)
+	if gen != j.gen {
+		old, s := *j.settings, a.settings.Get()
+		j.settings, j.gen = &s, gen
+		for _, n := range settingsNotes(old, s) {
+			if n.Kind == noteNode {
+				n.Name = a.label(a.provNodes, n.Name)
+			}
+			a.addNote(n)
 		}
-		a.addNote(n)
 	}
 
 	seen := map[string]bool{}
@@ -230,8 +235,9 @@ func settingsNotes(old, now settings.Settings) []Note {
 }
 
 // noteSwitched tells that route moved by itself; a.mu is held. failed says
-// the node it left no longer answers.
-func (a *App) noteSwitched(route, from, to string, failed bool) {
+// the node it left no longer answers; slow, if not 0, is the delay in ms
+// that was over the group's limit.
+func (a *App) noteSwitched(route, from, to string, failed bool, slow int) {
 	now := time.Now()
 	for _, n := range a.journal.notes {
 		if now.Sub(n.Time) > noteOwn {
@@ -241,7 +247,7 @@ func (a *App) noteSwitched(route, from, to string, failed bool) {
 			return
 		}
 	}
-	a.addNote(Note{Time: now, Kind: noteSwitch, Route: route, Name: a.label(a.provNodes, to), From: a.label(a.provNodes, from), Bad: failed})
+	a.addNote(Note{Time: now, Kind: noteSwitch, Route: route, Name: a.label(a.provNodes, to), From: a.label(a.provNodes, from), Bad: failed, Slow: slow})
 }
 
 // notes are the lines of 最近事件, newest first: the journal's and the
@@ -254,6 +260,9 @@ func (a *App) notes(evs []monitor.Event, routeOf func(group, rule string) string
 	type key struct{ app, host string }
 	seen := map[key]bool{}
 	for _, e := range evs {
+		if !namesApps() {
+			e.App = ""
+		}
 		k := key{e.App, e.Host}
 		if !e.Failed || seen[k] {
 			continue

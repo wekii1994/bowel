@@ -650,7 +650,7 @@ func TestAgent(t *testing.T) {
 func TestCompletion(t *testing.T) {
 	for _, sh := range shells {
 		code, out, _ := run(t, Env{}, "completion", sh)
-		if code != 0 || !strings.Contains(out, "providers") || !strings.Contains(out, "rule global direct") || !strings.Contains(out, "--watch") {
+		if code != 0 || !strings.Contains(out, "providers") || !strings.Contains(out, "rule global direct") || !strings.Contains(out, "--watch") || !strings.Contains(out, "--no-autostart") {
 			t.Errorf("%s:\n%s", sh, out)
 		}
 	}
@@ -670,5 +670,16 @@ func TestRuleTestPortOnly(t *testing.T) {
 	code, out, errOut := run(t, Env{Socket: sock}, "rules", "test", "udp :3478")
 	if code != 0 || !strings.HasPrefix(out, "udp :3478 → AI") {
 		t.Fatalf("%d %q %q", code, out, errOut)
+	}
+}
+
+// TestNodeTextEnds: a config's group switched to a word of the core's own
+// says what becomes of its traffic, and "—" only with no node left.
+func TestNodeTextEnds(t *testing.T) {
+	c := &Ctx{flags: map[string]string{}}
+	for ends, want := range map[string]string{"DIRECT": "直连", "REJECT": "拒绝", "PASS": "按后面的规则", "": "—"} {
+		if got := c.nodeText(route{Ends: ends}).text; got != want {
+			t.Errorf("%q: %q, want %q", ends, got, want)
+		}
 	}
 }

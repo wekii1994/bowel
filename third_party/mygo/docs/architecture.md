@@ -5017,6 +5017,10 @@ closed window is retained.
   the corners are as many as pay for their draw calls (`bandCost`). With
   continuous corners they draw around one rectangle. These scissors never
   change a clip mask's sampling coordinates. Both transformations are shared by all GPU backends.
+  A rounded clip scaled by different amounts across and down, as Android's
+  stretch past a list's end scales every card in it, is cut by OpenGL's
+  shader as well (`Builder.StretchClips`), which takes the ratio of the two
+  in `Instance.Transform2.w`; the other renderers rasterize a mask for it.
   Large fills, shadows and images with continuous corners (negative radii,
   which only Metal gets) draw as nine-patches (`gpu/corners.go`): their
   corners' boxes as they are, and the cross between them as a twin with
@@ -6227,8 +6231,8 @@ make it work, and phones a fourth:
   architecture, that installs the archive for the user in
   `~/.local/<name>.app` (which updates can replace), links
   `~/.local/bin/<command>` for each name of `linux.command` that no other
-  program has (and removes a `~/.local/bin/<name>` link of its own, which
-  earlier scripts made), and registers the app's `<name>.desktop`, with
+  program has (and leaves links to the app of other names, which the user
+  may have made), and registers the app's `<name>.desktop`, with
   absolute `Exec` and `Icon` paths, and `<name>.xml`, the shared-mime-info
   package of the types it defines, under `$XDG_DATA_HOME`. It then warns
   when `ldconfig -p` lists no WebKitGTK (4.1 or 4.0, the libraries

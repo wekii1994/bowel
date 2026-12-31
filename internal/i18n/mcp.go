@@ -4,14 +4,7 @@ package i18n
 // agent's change), kept apart from the main tables so that work on other
 // parts merges cleanly.
 
-func init() {
-	for k, v := range jaMCP {
-		jaTable[k] = v
-	}
-	for k, v := range hantMCP {
-		hantTable[k] = v
-	}
-}
+func init() { add(jaMCP, hantMCP) }
 
 var jaMCP = map[string]string{
 	"链接里隐藏的部分已修改":     "リンク内の非表示部分を変更しました",
@@ -42,7 +35,7 @@ var jaMCP = map[string]string{
 	"接入 agent":  "エージェントを接続",
 	"在终端运行这条命令": "ターミナルでこのコマンドを実行します",
 	"其他客户端":     "その他のクライアント",
-	"加到客户端的 MCP 配置里（stdio）；Bowel 没开时会自己打开": "クライアントの MCP 設定（stdio）に追加します。Bowel が起動していなければ自動で開きます",
+	"加到客户端的 MCP 配置里（stdio）": "クライアントの MCP 設定（stdio）に追加します",
 	"服务":           "サーバー",
 	"套接字":          "ソケット",
 	"最近的 agent 变更": "最近のエージェントによる変更",
@@ -85,7 +78,7 @@ var hantMCP = map[string]string{
 	"接入 agent":  "連接 agent",
 	"在终端运行这条命令": "在終端機執行這條指令",
 	"其他客户端":     "其他用戶端",
-	"加到客户端的 MCP 配置里（stdio）；Bowel 没开时会自己打开": "加到用戶端的 MCP 設定中（stdio）；Bowel 沒開啟時會自行開啟",
+	"加到客户端的 MCP 配置里（stdio）": "加到用戶端的 MCP 設定中（stdio）",
 	"服务":           "服務",
 	"套接字":          "通訊端",
 	"最近的 agent 变更": "最近的 agent 變更",

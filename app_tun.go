@@ -41,6 +41,42 @@ func attachTun(bin string, pid int) core.Process {
 	return nil
 }
 
+// tunHeld is tunFault's value while TUN's core waits for the user to
+// authorize it (holdTun): nothing failed. Whatever clears or replaces the
+// fault ends the wait. What it points at is never shown (tunHeldSay is),
+// and is not empty, as tunEntry takes that for no fault.
+var tunHeld = func() *string { s := "held"; return &s }()
+
+// authorizeTun is the action of the buttons that start a TUN that is held.
+const authorizeTun = "authorize-tun"
+
+// holdTun has an app that started hidden at login run the bundled core
+// where TUN's own would ask for its authorization (asks: Windows), so that
+// no prompt comes up that nobody is there to answer: Windows cancels one
+// after about two minutes, with TUN lost all the same (#780). TUN then says
+// that it waits, and starts, asking, once the user turns it or takeover on,
+// or clicks 授权. A core that runs already, which the last run of the app
+// left, needs no prompt and stays.
+func (a *App) holdTun(asks bool) {
+	if !asks || a.tunBin == a.coreBin || !a.tunWanted(a.settings.Get()) || a.core.Status().State == core.Running {
+		return
+	}
+	log.Println("tun: started hidden at login, its core waits for the user to authorize it")
+	a.tunFault.Store(tunHeld)
+	a.core.SetBin(a.coreBin)
+}
+
+// tunHeldSay is what TUN says while it is held.
+func tunHeldSay() string {
+	return i18n.T("静默启动时没有弹出授权请求，TUN 还没有启动；授权后生效", "Started hidden without asking for the authorization, so TUN hasn't started yet; it starts once you authorize it")
+}
+
+// tunHeldIssue is the light's word for a TUN that is held.
+func tunHeldIssue() *Issue {
+	return &Issue{Level: "warn", Short: tunShort(), Text: i18n.T("TUN 在等你授权", "TUN is waiting for your authorization"), Detail: tunHeldSay(),
+		Action: authorizeTun, Label: i18n.T("授权", "Authorize")}
+}
+
 // tunPrompt is told that Windows is about to show the UAC prompt for an
 // elevated start of TUN's core (tun.OnPrompt), and returns the window the
 // prompt is to belong to. A prompt asked for with no window of the app's
@@ -482,7 +518,7 @@ func (a *App) tunDNSIssue(s settings.Settings, cs core.Status, tk Takeover) *Iss
 	}
 	noRule, unpointed := a.tunDNSState(cs)
 	what := i18n.T("域名解析没有经过 Bowel，所以按域名的规则对不走代理端口的流量不生效（走代理端口的不受影响）。", "Lookups don't go through Bowel, so rules by domain don't apply to traffic that doesn't use the proxy port (what uses the port is not affected).")
-	fix := i18n.T("这次安装缺少让 TUN 设置系统 DNS 的授权（Bowel 0.4.0 起需要）。授权一次就能补上，网络会中断几秒；没有窗口时运行 bowel tun on。", "This installation lacks the authorization that lets TUN set the system DNS (needed since Bowel 0.4.0). One authorization adds it; the network drops for a few seconds. With no window, run bowel tun on.")
+	fix := i18n.T("这次安装缺少让 TUN 设置系统 DNS 的授权（Bowel 0.4.0 起需要）。授权一次就能补上，网络会中断几秒；没有窗口时在终端里运行 bowel tun authorize。", "This installation lacks the authorization that lets TUN set the system DNS (needed since Bowel 0.4.0). One authorization adds it; the network drops for a few seconds. With no window, run bowel tun authorize in a terminal.")
 	switch {
 	case noRule && unpointed:
 		return &Issue{Level: "warn", Text: i18n.T("系统 DNS 没有指向 TUN", "System DNS isn't pointed at TUN"), Detail: what + fix, Action: "tun-update", Label: i18n.T("授权", "Authorize")}

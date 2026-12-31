@@ -2,6 +2,8 @@ package settings
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -20,9 +22,10 @@ var machineKeys = []string{
 	"interface", "tunDevice",
 	"devNetOff", "devNetOffScenarios", "devNetExtra",
 	"extController", "extSecret",
-	"mcpPolicy", "tailnet", "toggleShortcut", "skinStill", "largeText", "pageScale", "nearby",
+	"mcpPolicy", "mcpAutoStart", "tailnet", "toggleShortcut", "skinStill", "largeText", "pageScale", "nearby",
 	"webdavKeepBackups", "lightweight",
 	"vpnExcluded", "hideFromRecents", "noBootStart", "noNotifySpeed", "vpnOnDemand",
+	"processingOn",
 }
 
 // portableKeys are the settings that travel. A new setting belongs in one
@@ -42,6 +45,7 @@ var portableKeys = []string{
 	"tunStack", "strictRoute", "tunMtu", "autoDetectInterface", "dnsHijack", "endpointIndependentNat", "blockStun", "tunKeepSystemDns",
 	"sniff", "sniffHttp", "sniffTls", "sniffQuic", "sniffOverride", "sniffForceDnsMapping",
 	"sniffParsePureIp", "sniffSkip",
+	"processing",
 	"geoAutoUpdate", "geoUpdateInterval", "geoipUrl", "geositeUrl", "mmdbUrl",
 }
 
@@ -190,5 +194,67 @@ func TestDecode(t *testing.T) {
 	}
 	if _, err := Decode([]byte(`{"mode":`)); err == nil {
 		t.Fatal("half a file was read without a word")
+	}
+}
+
+// TestTunnelEdgeIsReal: cloudflared looks the names of Cloudflare's edge up
+// once, as it starts, and keeps what it got for as long as it runs. A fake
+// address means nothing once the core has forgotten it, or stands for
+// another name, so these get their real ones (#740). The whole file is
+// written on every save, so a list as the older versions had it is brought
+// up to date, and one the user changed is left alone.
+func TestTunnelEdgeIsReal(t *testing.T) {
+	const edge = "+.argotunnel.com"
+	if !slices.Contains(Defaults.FakeIPFilter, edge) {
+		t.Errorf("the default: %v", Defaults.FakeIPFilter)
+	}
+	for file, want := range map[string][]string{
+		`{}`: Defaults.FakeIPFilter,
+		`{"fakeIpFilter":["*.lan","*.local","localhost.ptlogin2.qq.com","+.stun.*.*","+.msftconnecttest.com","+.msftncsi.com","time.*.com","+.ntp.org"]}`: Defaults.FakeIPFilter,
+		`{"fakeIpFilter":["*.lan","+.corp.example"]}`: {"*.lan", "+.corp.example"},
+		`{"fakeIpFilter":[]}`:                         {},
+	} {
+		if s, err := Decode([]byte(file)); err != nil || !slices.Equal(s.FakeIPFilter, want) {
+			t.Errorf("%s: %v %v, want %v", file, s.FakeIPFilter, err, want)
+		}
+	}
+}
+
+// TestPeek: a process beside the app reads the settings as the app would,
+// and leaves the folder as it is, a file it can't read too.
+func TestPeek(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if s := Peek(dir).Get(); !s.MCPAutoStart || s.MixedPort != Defaults.MixedPort {
+		t.Errorf("no folder: %+v", s)
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Error("Peek made the folder")
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for saved, on := range map[string]bool{`{"mixedPort":7000}`: true, `{"mcpAutoStart":false}`: false, `broken`: true} {
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(saved), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Peek(dir).Get().MCPAutoStart; got != on {
+			t.Errorf("%s: %v, want %v", saved, got, on)
+		}
+		left, _ := os.ReadDir(dir)
+		b, _ := os.ReadFile(filepath.Join(dir, "settings.json"))
+		if len(left) != 1 || string(b) != saved {
+			t.Errorf("%s: Peek left %v, %q", saved, left, b)
+		}
+	}
+	// Turned off, it is off when the app opens the file again.
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Update(func(s *Settings) { s.MCPAutoStart = false }); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := Open(filepath.Dir(st.path)); err != nil || again.Get().MCPAutoStart {
+		t.Errorf("opened again: %v", err)
 	}
 }

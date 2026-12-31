@@ -35,6 +35,7 @@ import (
 	"github.com/oboo/moho/internal/i18n"
 	"github.com/oboo/moho/internal/mcp"
 	"github.com/oboo/moho/internal/nowindow"
+	"github.com/oboo/moho/internal/provider"
 	"github.com/oboo/moho/internal/routes"
 	"github.com/oboo/moho/internal/settings"
 )
@@ -89,10 +90,11 @@ var mcpCommand = func() string {
 }
 
 // runMCPBridge is `bowel mcp`: it carries the agent's stdio to the running
-// app, opening the app first when it is not running. An app older than
-// this command, which an update has not restarted yet, is reached where
-// it serves.
-func runMCPBridge() error {
+// app, opening the app first when it is not running, unless the user turned
+// that off (autoStart: the registration's --no-autostart; or 设置 > MCP). An
+// app older than this command, which an update has not restarted yet, is
+// reached where it serves.
+func runMCPBridge(autoStart bool) error {
 	data, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {
 		return err
@@ -101,14 +103,38 @@ func runMCPBridge() error {
 	if p := olderMCPSocket(data); p != "" {
 		paths = append(paths, p)
 	}
+	if st := settings.Peek(data); !autoStart || !st.Get().MCPAutoStart {
+		return mcp.Relay(peekMCPServer(data, st), paths, os.Stdin, os.Stdout, mcpAway())
+	}
 	return mcp.Bridge(paths, os.Stdin, os.Stdout, startOwnApp)
+}
+
+// peekMCPServer is the server the app on the data folder would serve, for
+// what it says of itself: its name, its instructions and its tools. Its
+// tools can't run, as there is no app behind them. It only reads the folder.
+func peekMCPServer(data string, st *settings.Store) *mcp.Server {
+	a := &App{dataDir: data, settings: st, providers: provider.Peek(peekStoreDir(data, "providers", runtime.GOOS))}
+	return a.mcpServer()
+}
+
+// mcpAway is what an agent's call is told while it may not open Bowel and
+// Bowel isn't there.
+func mcpAway() mcp.Away {
+	return mcp.Away{
+		Closed: i18n.T("Bowel 没有打开，而且设置为不由 MCP 启动。请让用户先打开 Bowel，再调用一次。",
+			"Bowel isn't open, and is set not to be opened by MCP. Ask the user to open Bowel, then make this call again."),
+		Quit: i18n.T("Bowel 还没回答就退出了，不确定这次调用有没有生效。请让用户重新打开 Bowel，先看看现在的状态，再决定要不要重试。",
+			"Bowel quit before it answered, so this call may or may not have taken effect. Ask the user to open Bowel again, and look at the state before you retry."),
+		Silent: i18n.T("Bowel 开着，但没有应答。请让用户退出 Bowel，重新打开后再调用一次。",
+			"Bowel is open but doesn't answer. Ask the user to quit and reopen it, then make this call again."),
+	}
 }
 
 // startOwnApp opens this executable's app in the background: the .app on
 // macOS, or the executable itself (which opens its window with no command)
 // on Windows and Linux. Outside a bundle (go run, mygo dev) on macOS there
-// is nothing to open.
-func startOwnApp() error {
+// is nothing to open. Tests replace it.
+var startOwnApp = func() error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -611,6 +637,9 @@ type mcpRoute struct {
 	Direct  bool   `json:"direct"`
 	// Reject: what this route gets is refused, not sent anywhere.
 	Reject bool `json:"reject,omitempty"`
+	// Ends is what the config group it is was switched to in place of a
+	// node: "DIRECT", "REJECT" or "PASS", on to the config's later rules.
+	Ends string `json:"ends,omitempty"`
 	// Auto: the route picks its fastest node by itself.
 	Auto bool `json:"auto,omitempty"`
 	// Node is the node it uses now (a node's name), "" for direct.
@@ -659,7 +688,7 @@ type mcpSite struct {
 func (a *App) mcpRoutes(snap Snapshot) []mcpRoute {
 	out := make([]mcpRoute, 0, len(snap.Routes))
 	for _, r := range snap.Routes {
-		v := mcpRoute{ID: r.ID, Name: r.Name, Summary: r.Summary, Direct: r.Direct, Reject: r.Reject, Auto: r.Auto, Node: r.Node, UserRules: r.Mine, Locked: r.Locked, Refused: r.Refused, Unheld: r.Unheld}
+		v := mcpRoute{ID: r.ID, Name: r.Name, Summary: r.Summary, Direct: r.Direct, Reject: r.Reject, Ends: r.Ends, Auto: r.Auto, Node: r.Node, UserRules: r.Mine, Locked: r.Locked, Refused: r.Refused, Unheld: r.Unheld}
 		if r.Node != "" {
 			v.NodeLabel = a.display(r.Node)
 			v.Sites = mcpSites(snap, r)
@@ -721,6 +750,26 @@ type mcpRule struct {
 	Route   string `json:"route"`
 	Mihomo  string `json:"mihomo"`
 	Matches string `json:"matches"`
+}
+
+// underSplitDNS makes out, what explain says of host, unsure when host is
+// under a Split DNS domain: the address it resolves to decides whether it
+// leaves by the tunnel, and what out said is where it goes if not.
+func underSplitDNS(dev devnet.Overlay, host string, out map[string]any) map[string]any {
+	r, ok := dev.MatchSplit(host)
+	if !ok {
+		return out
+	}
+	note := fmt.Sprintf("Under a Split DNS domain, so the address the name resolves to decides: one in the tunnel's networks leaves by %s and never reaches a proxy (see get_dev_network). Any other address goes as if there were no such domain", r.Target)
+	if route, _ := out["route"].(string); route != "" {
+		note += fmt.Sprintf(": route %s, by %v", route, out["rule"])
+	}
+	note += "."
+	if was, _ := out["note"].(string); was != "" {
+		note += " " + was
+	}
+	out["sure"], out["note"] = false, note
+	return out
 }
 
 func mcpRules(rs []routes.UserRule) []mcpRule {
@@ -897,27 +946,29 @@ func (a *App) mcpServer() *mcp.Server {
 					// everything by the default route's node. A locked group keeps
 					// the core in rule mode, so the mode does not change anything
 					// then. Developer networks still never reach a proxy.
-					if st := a.settings.Get(); st.ImportedRouting == "" && !st.Routing.AnyLocked() && st.Mode != "rule" {
-						if r, ok := overlayOf(st, a.devEnv()).Match(host); ok {
-							return map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
+					st := a.settings.Get()
+					dev := overlayOf(st, a.devEnv())
+					if st.ImportedRouting == "" && !st.Routing.AnyLocked() && st.Mode != "rule" {
+						if r, ok := dev.Match(host); ok {
+							return underSplitDNS(dev, host, map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
 								"route": "direct", "rule": r.Text, "leavesBy": r.Target,
-								"note": "A developer network: it never reaches a proxy. See get_dev_network."}, nil
+								"note": "A developer network: it never reaches a proxy. See get_dev_network."}), nil
 						}
 						if st.Mode == "direct" {
-							return map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
+							return underSplitDNS(dev, host, map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
 								"route": "direct", "rule": "mode direct",
-								"note": "The proxy mode is direct: every connection goes out without a proxy."}, nil
+								"note": "The proxy mode is direct: every connection goes out without a proxy."}), nil
 						}
-						return map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
+						return underSplitDNS(dev, host, map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
 							"route": routes.Default, "rule": "mode global",
-							"note": "The proxy mode is global: every connection uses the default route's node."}, nil
+							"note": "The proxy mode is global: every connection uses the default route's node."}), nil
 					}
 					id, rule, _, mine, sure := routes.ExplainConn(conn, routes.Active(a.routes(), a.settings.Get().Rules), a.routes(), a.matchRuleSet)
-					if st := a.settings.Get(); !mine {
-						if r, ok := overlayOf(st, a.devEnv()).Match(host); ok {
-							return map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
+					if !mine {
+						if r, ok := dev.Match(host); ok {
+							return underSplitDNS(dev, host, map[string]any{"host": host, "site": routes.Site(host), "sure": true, "userRule": false,
 								"route": "direct", "rule": r.Text, "leavesBy": r.Target,
-								"note": "A developer network: it never reaches a proxy. See get_dev_network."}, nil
+								"note": "A developer network: it never reaches a proxy. See get_dev_network."}), nil
 						}
 					}
 					out := map[string]any{"host": host, "site": routes.Site(host), "sure": sure, "userRule": mine}
@@ -931,7 +982,12 @@ func (a *App) mcpServer() *mcp.Server {
 					} else {
 						out["note"] = "No rule matches the host itself, so the default route usually takes it; a rule for an app, a port or the address the name resolves to can still decide."
 					}
-					return out, nil
+					// The core tries a rule of the user's for the domain itself, or
+					// a name under it, before developer networks'.
+					if mine && dev.Covers(rule) {
+						return out, nil
+					}
+					return underSplitDNS(dev, host, out), nil
 				},
 			},
 			{
@@ -944,7 +1000,7 @@ func (a *App) mcpServer() *mcp.Server {
 			},
 			{
 				Name: "list_connections", Title: "Connections", ReadOnly: true,
-				Description: "Recent connections, newest first: app, host, route (its id and routeName), node, rule (ruleName as the window words it), traffic, and for a blocked one why it was refused: rule (a blocking rule), quic (its group blocks QUIC), udp (its group is locked and the node carries no UDP), off (locked, takeover is off), node (its group has no usable node), stun or device. Filter by a part of the host or app.",
+				Description: "Recent connections, newest first: app, host, route (its id and routeName), node (empty when it went direct; with exitUnknown, a failed one whose group is known but not the node it tried), rule (ruleName as the window words it), traffic, and for a blocked one why it was refused: rule (a blocking rule), quic (its group blocks QUIC), udp (its group is locked and the node carries no UDP), off (locked, takeover is off), node (its group has no usable node), stun or device. Filter by a part of the host or app.",
 				Input: obj(map[string]any{
 					"filter": str("Only connections whose host or app contains this."),
 					"status": str("Only these: active, closed, failed or blocked (refused by a rule).", "active", "closed", "failed", "blocked"),
@@ -1362,7 +1418,7 @@ func (a *App) mcpServer() *mcp.Server {
 				Name: "update_settings", Title: "Change settings", Destructive: true,
 				Description: "Changes saved settings, by their keys as get_settings gives them (as {\"logLevel\": \"debug\", \"ipv6\": false}). A list replaces the whole list. The change is checked, then the core reloads; when the core refuses it, nothing is kept. Not here: mode (set_mode), takeover (set_takeover), rules (add_rule, remove_rule) and the agent policy (only the user sets it).",
 				Input: obj(map[string]any{
-					"changes": map[string]any{"type": "object", "description": "Keys and their new values.", "minProperties": 1},
+					"changes": map[string]any{"type": "object", "description": "Keys and their new values."},
 				}, "changes"),
 				Run: func(ctx context.Context, s *mcp.Session, raw json.RawMessage) (any, error) {
 					var p struct {
@@ -1441,7 +1497,11 @@ func (a *App) mcpServer() *mcp.Server {
 	srv.Instructions += "\n\n" + gatewayInstructions
 	srv.Tools = append(srv.Tools, a.routeGroupTools()...) // app_mcp_groups.go
 	srv.Tools = append(srv.Tools, a.skinTools()...)       // app_mcp_skins.go
-	return srv
+	if tools := a.processTools(); len(tools) > 0 {        // app_mcp_process.go
+		srv.Tools = append(srv.Tools, tools...)
+		srv.Instructions += "\n\n" + processInstructions
+	}
+	return a.answered(srv)
 }
 
 // ruleFor is the user's rule a target names: one with that value (and
