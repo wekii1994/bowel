@@ -165,9 +165,10 @@ type agentChange struct {
 	At     time.Time
 	Client string
 	What   words
-	// Outcome: "applied", "denied", "failed".
+	// Outcome: "applied", "denied", "failed", "undone".
 	Outcome string
 	Error   string
+	undo    *agentUndo // nil when it can't be taken back (app_mcp_undo.go)
 }
 
 var agentLog struct {
@@ -202,7 +203,7 @@ func (w words) String() string { return i18n.T(w.zh, w.en) }
 // askAgent asks the user whether client may make the change what (detail
 // says more). remember lets the rest of the connection through. Tests
 // replace it.
-var askAgent = func(ctx context.Context, client, what, detail string) (ok, remember bool, err error) {
+var askAgent = func(ctx context.Context, client, what, detail string) (ok, again bool, err error) {
 	askMu.Lock() // one dialog at a time
 	defer askMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -213,6 +214,10 @@ var askAgent = func(ctx context.Context, client, what, detail string) (ok, remem
 		err error
 	}
 	ch := make(chan answer, 1)
+	remember := i18n.T("这次连接里不再询问", "Don't ask again for this connection")
+	if ctx.Value(askEachTime{}) != nil {
+		remember = ""
+	}
 	go func() {
 		mygo.App.Focus() // from the menu bar, the dialog must come to the front
 		r, err := mygo.Dialog.Message(mygo.MessageOptions{
@@ -221,7 +226,7 @@ var askAgent = func(ctx context.Context, client, what, detail string) (ok, remem
 			Detail:        detail,
 			Buttons:       []string{i18n.T("允许", "Allow"), i18n.T("拒绝", "Deny")},
 			DefaultButton: 0, CancelButton: 1,
-			CheckboxLabel: i18n.T("这次连接里不再询问", "Don't ask again for this connection"),
+			CheckboxLabel: remember,
 		})
 		ch <- answer{r, err}
 	}()
@@ -240,6 +245,10 @@ var askMu sync.Mutex
 
 var errDenied = errors.New("denied")
 
+// askEachTime is set in the context of what is asked about every time: the
+// dialog doesn't offer to remember.
+type askEachTime struct{}
+
 // approve lets a change through as the policy says, asking when it is ask.
 func (a *App) approve(ctx context.Context, s *mcp.Session, what words, detail string) error {
 	if isLocal(s) { // the user's own command (app_cli.go): nothing to ask
@@ -253,7 +262,8 @@ func (a *App) approve(ctx context.Context, s *mcp.Session, what words, detail st
 		return unattendedNote(s, errors.New(i18n.T("Bowel 设置为不允许 agent 做变更（设置 > MCP）。请让用户自己修改，或请用户改这项设置。",
 			"Bowel is set not to let agents make changes (Settings > MCP). Ask the user to make the change, or to change that setting.")))
 	}
-	if s.Get("allowed") == true {
+	each := ctx.Value(askEachTime{}) != nil
+	if s.Get("allowed") == true && !each {
 		return nil
 	}
 	ok, remember, err := askAgent(ctx, s.Name(), what.String(), detail)
@@ -267,7 +277,7 @@ func (a *App) approve(ctx context.Context, s *mcp.Session, what words, detail st
 		}
 		return unattendedNote(s, err) // the daemon's, which can't ask
 	}
-	if remember {
+	if remember && !each {
 		s.Set("allowed", true)
 	}
 	return nil
@@ -305,16 +315,21 @@ func (a *App) change(ctx context.Context, s *mcp.Session, what words, detail str
 // changeOnly is change without looking at the nodes again, for one that
 // can't move a route (a skin). ran says whether do was run.
 func (a *App) changeOnly(ctx context.Context, s *mcp.Session, what words, detail string, do func() error) (ran bool, err error) {
+	return a.changeUndo(ctx, s, what, detail, func() (*agentUndo, error) { return nil, do() })
+}
+
+// changeUndo is changeOnly for a change that do says how to take back.
+func (a *App) changeUndo(ctx context.Context, s *mcp.Session, what words, detail string, do func() (*agentUndo, error)) (ran bool, err error) {
 	if err := a.approve(ctx, s, what, detail); err != nil {
 		return false, err
 	}
-	err = do()
+	undo, err := do()
 	if isLocal(s) { // the list is of what agents asked for
 		return true, err
 	}
-	ch := agentChange{At: time.Now(), Client: s.Name(), What: what, Outcome: "applied"}
+	ch := agentChange{At: time.Now(), Client: s.Name(), What: what, Outcome: "applied", undo: undo}
 	if err != nil {
-		ch.Outcome, ch.Error = "failed", err.Error()
+		ch.Outcome, ch.Error, ch.undo = "failed", err.Error(), nil
 	}
 	a.noteAgentChange(ch)
 	return true, err
@@ -337,11 +352,20 @@ func (a *App) changeSettings(ctx context.Context, s *mcp.Session, what words, ed
 	if len(diff) == 0 {
 		return nil, nil
 	}
-	err := a.change(ctx, s, what, strings.Join(diff, "\n"), func() error {
+	ran, err := a.changeUndo(ctx, s, what, strings.Join(diff, "\n"), func() (*agentUndo, error) {
 		var editErr error
-		err := a.updateSettings(func(st *settings.Settings) { editErr = edit(st) })
-		return errors.Join(editErr, err)
+		var before, after settings.Settings
+		err := a.updateSettings(func(st *settings.Settings) {
+			before = st.Clone()
+			editErr = edit(st)
+			after = st.Clone()
+			after.Tidy() // as it is saved
+		})
+		return newAgentUndo(before, after), errors.Join(editErr, err)
 	})
+	if ran && err == nil {
+		go a.relocateAfterChange() // as change does
+	}
 	return diff, err
 }
 

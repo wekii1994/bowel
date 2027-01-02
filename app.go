@@ -334,7 +334,8 @@ func newApp() (*App, error) {
 	a.mon.SkipGroup = core.ProbeGroup // the location probe's own traffic
 	a.mon.FindProcess = procinfo.New().Find
 	a.mon.Why = a.whyRefused
-	a.mon.Mine = gateway.LocalAddrs
+	a.mon.Mine = ownAddrs
+	a.mon.Self = selfListener
 	a.mon.Every = a.pollEvery
 	a.devs.path = filepath.Join(data, "gateway-devices.json")
 	nets := asn.New(filepath.Join(data, "ASN.mmdb"), a.http)
@@ -349,6 +350,7 @@ func newApp() (*App, error) {
 	a.revive = &reviver{state: func() core.State { return cm.Status().State }, quitting: a.isQuitting, apply: a.applyConfig, sleep: time.Sleep}
 	cm.OnStatus = func(s core.Status) { a.onCoreStatus(s) }
 	cm.OnListenError = func() { a.emit() }
+	cm.PortHolder = procinfo.Holder
 	cm.ProbeTurn = a.loc.Hold
 	cm.OnLoaded = func() { go a.coreLoaded() }
 	cm.OnLog = a.mon.Feed // the log of a core Spawn started: see onCoreStatus
@@ -497,6 +499,9 @@ func (a *App) start() {
 	a.upd.notify = a.emit
 	a.loadUpdateOutcome(mygo.App.Version())
 	hidden := a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin()
+	for _, fn := range extraStart {
+		fn(a)
+	}
 	a.startInterface(hidden)
 	startSkinDev()
 	if desktopServices() { // a phone has no tray: mygo would only log that it can't
@@ -2120,6 +2125,9 @@ func (a *App) updateSettingsAnd(fn func(*settings.Settings), reapply bool) error
 		a.nearbyYield(p) // 附近的 Bowel listens anywhere: the core's port comes first
 		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
 		if err != nil {
+			if name, pid, ok := procinfo.Holder(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(p))); ok {
+				return fmt.Errorf(i18n.T("端口 %d 被 %s（PID %d）占用", "Port %d is taken by %s (PID %d)"), p, name, pid)
+			}
 			return fmt.Errorf(i18n.T("端口 %d 被其他程序占用", "Port %d is taken by another program"), p)
 		}
 		l.Close()
@@ -4181,6 +4189,17 @@ func lanHost() string {
 		}
 	}
 	return ""
+}
+
+// ownAddrs are the addresses this device's own connections come to the core
+// from, besides loopback. Where the system made the TUN device, that is its
+// address alone: only through it do apps reach the core, and Android 11 and
+// later refuse apps the netlink request of Go's net.InterfaceAddrs (#804).
+func ownAddrs() []netip.Addr {
+	if core.TunFD > 0 {
+		return []netip.Addr{netip.MustParseAddr(core.SystemTunAddr)}
+	}
+	return gateway.LocalAddrs()
 }
 
 // lanIP is an interface's first private IPv4 address, "" when the

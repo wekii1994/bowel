@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Builds the website from site/ into build/site/: every page in English at
-its own address (/, /features/, /download/, /skins/, /packs/), and the same pages in
+its own address (/, /features/, /download/, /skins/, /packs/, /pro/, /terms/, /refund/),
+and the same pages in
 Traditional Chinese under /zh-tw/, Japanese under /ja/ and Korean under /ko/.
 
 The pages are written in English, and mark what is translated:
@@ -29,6 +30,7 @@ package-lock.json pins them. To build the whole site into build/site/:
 To serve the result: python3 -m http.server -d build/site.
 """
 import json
+import os
 import re
 import shutil
 import sys
@@ -53,11 +55,11 @@ LANGS = {
 SOURCE = "en"
 
 # The pages, as their directory under a language's: site/<page>index.html.
-PAGES = ["", "features/", "download/", "skins/", "packs/"]
+PAGES = ["", "features/", "download/", "skins/", "packs/", "pro/", "terms/", "refund/"]
 
 # Addresses the site had before, sent on to where their page is now: English
 # used to live under /en/.
-MOVED = {"en/" + p: p for p in PAGES}
+MOVED = {"en/" + p: p for p in ("", "features/", "download/", "skins/", "packs/")}
 
 T_TEXT = re.compile(r"<t>(.*?)</t>", re.S)
 T_ATTR = re.compile(r'\st-([\w-]+)="([^"]*)"')
@@ -111,6 +113,18 @@ def url(lang, page):
     return "/" + LANGS[lang]["dir"] + page
 
 
+def checkout(html, lang):
+    links = [os.getenv("PRO_CHECKOUT_" + n, "") for n in ("1", "5")]
+    if not any(links):
+        return re.sub(r"<!--plan:[15]-->.*?<!--/plan-->", "", html)
+    if links[0] == links[1] or not all(re.fullmatch(r"https://buy\.stripe\.com/[a-zA-Z0-9]+", link) for link in links):
+        sys.exit("Set two distinct live Stripe payment links for Pro")
+    ref = "zh-tw" if lang == "zh-Hant" else lang
+    for n, link in zip(("1", "5"), links):
+        html = html.replace("CHECKOUT" + n, link + "?client_reference_id=" + ref)
+    return re.sub(r"<!--soon-->.*?<!--/soon-->", "", html)
+
+
 def render(html, page, lang, tr):
     info = LANGS[lang]
     html = parts(html)
@@ -121,14 +135,19 @@ def render(html, page, lang, tr):
     html = html.replace("<!--alternates-->\n", alts)
     menu = "".join('<a href="%s" hreflang="%s" lang="%s"%s>%s</a>' % (
         url(l, page), v["html"], v["html"], ' aria-current="page"' if l == lang else "", v["name"]) for l, v in LANGS.items())
-    html = html.replace("<!--langs-->", menu).replace("<!--lang-name-->", info["name"])
+    html = html.replace("<!--lang-name-->", info["name"])
     html = NAV_PAGE.sub(lambda m: m.group(1) + (' aria-current="page"' if m.group(2) == page else ""), html)
 
     html = T_TEXT.sub(lambda m: tr(m.group(1), lang), html)
     html = T_ATTR.sub(lambda m: ' %s="%s"' % (m.group(1), tr(m.group(2), lang)), html)
 
+    if page == "pro/":
+        html = checkout(html, lang)
+
     # Links between the pages stay in this language; the page says where it is.
     html = PAGE_LINK.sub(lambda m: 'href="/%s%s"' % (info["dir"], m.group(1)), html)
+    # Only now: the menu's links to the other languages must stay as they are.
+    html = html.replace("<!--langs-->", menu)
     html = html.replace('"%s%s"' % (SITE, page), '"%s%s%s"' % (SITE, info["dir"], page))
     html = html.replace("og-en.png", "og-%s.png" % info["shots"])
     html = SHOT.sub(lambda m: "-%s%s.webp" % (info["shots"], m.group(1) or ""), html)
